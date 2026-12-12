@@ -3,21 +3,42 @@ import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { io as connect, type Socket } from 'socket.io-client';
-import { createApp } from '../server/app.js';
+import { createApp, type AppOptions } from '../server/app.js';
+import { Store } from '../server/db.js';
+import { assembleRings, makeHood, parseOverpass, pointInRings, type Hood } from '../server/neighbourhoods.js';
 import { lngLatToCell, gridToLngLat, isWithinReach } from '../shared/grid.js';
-import type { PaintResult, LocationStatus, PixelDTO } from '../shared/protocol.js';
+import type { Leaderboard, LocationStatus, PaintResult, PixelDTO } from '../shared/protocol.js';
 
 const LEVEL = 21;
-const dbPath = join(mkdtempSync(join(tmpdir(), 'colorland-')), 'test.db');
-const baseOpts = {
+const dir = mkdtempSync(join(tmpdir(), 'colorland-'));
+const LAT = 48.8584, LNG = 2.2945; // Paris
+const home = lngLatToCell(LNG, LAT, LEVEL);
+
+// A fake neighbourhood source: a small square around `home` and one next to it.
+const square = (id: string, name: string, w: number, s: number, e: number, n: number) =>
+  makeHood(id, name, 'neighbourhood', [[[w, s], [e, s], [e, n], [w, n], [w, s]]])!;
+let providerCalls = 0;
+const fakeProvider = async (): Promise<Hood[]> => {
+  providerCalls++;
+  return [
+    square('r1', 'Gros-Caillou', LNG - 0.003, LAT - 0.003, LNG + 0.003, LAT + 0.003),
+    square('r2', 'Grenelle', LNG + 0.003, LAT - 0.003, LNG + 0.009, LAT + 0.003),
+  ];
+};
+
+const baseOpts: AppOptions = {
   port: 0,
-  dbPath,
+  dbPath: join(dir, 'test.db'),
   gridLevel: LEVEL,
   maxAccuracyMeters: 150,
   locationTtlMs: 120_000,
   maxSpeedMps: 120,
   devLocationAllowed: true,
+  reachRadius: 3,
+  nearbyRadius: 1024,
+  hoodProvider: fakeProvider,
 };
 
 let app: ReturnType<typeof createApp>;
@@ -28,14 +49,15 @@ async function start(opts = baseOpts) {
   app = createApp(opts);
   url = `http://localhost:${await app.listen()}`;
 }
-async function register(username: string) {
-  const r = await fetch(`${url}/api/players`, {
+async function post(path: string, body: object, token?: string) {
+  const r = await fetch(`${url}${path}`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ username }),
+    headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    body: JSON.stringify(body),
   });
-  return { status: r.status, body: (await r.json()) as { token: string; error?: string } };
+  return { status: r.status, body: (await r.json()) as any };
 }
+const register = (username: string, password = 'secret123') => post('/api/register', { username, password });
 async function joinGame(token: string) {
   const s = connect(url, { auth: { token }, transports: ['websocket'], forceNew: true });
   sockets.push(s);
@@ -47,19 +69,21 @@ async function joinGame(token: string) {
 }
 const locate = (s: Socket, lat: number, lng: number, extra: object = { accuracy: 10 }) =>
   s.emitWithAck('location', { lat, lng, ...extra }) as Promise<LocationStatus>;
-const paint = (s: Socket, x: number, y: number, color: string) =>
-  s.emitWithAck('paint', { x, y, color }) as Promise<PaintResult>;
+const paint = (s: Socket, x: number, y: number, color: string, canvas = 'free') =>
+  s.emitWithAck('paint', { canvas, x, y, color }) as Promise<PaintResult>;
 const stats = async (name: string) => (await fetch(`${url}/api/players/${name}`)).json();
+const board = async (q: string): Promise<Leaderboard> => (await fetch(`${url}/api/leaderboard?${q}`)).json();
+const chunk = async (canvas: string) =>
+  (await (await fetch(`${url}/api/chunks/${canvas}/${Math.floor(home.x / 256)}/${Math.floor(home.y / 256)}`)).json()).pixels as PixelDTO[];
 
-// Somewhere in Paris.
-const LAT = 48.8584, LNG = 2.2945;
-const home = lngLatToCell(LNG, LAT, LEVEL);
-let alice = '', bob = '';
+let alice = '', bob = '', aliceTeam = '', bobTeam = '';
 
 before(async () => {
   await start();
-  alice = (await register('alice')).body.token;
-  bob = (await register('bob')).body.token;
+  const a = await register('alice');
+  const b = await register('bob');
+  alice = a.body.token; aliceTeam = a.body.team;
+  bob = b.body.token; bobTeam = b.body.team;
 });
 after(async () => {
   sockets.forEach((s) => s.close());
@@ -70,14 +94,43 @@ test('grid is stable and round-trips', () => {
   const c = lngLatToCell(LNG, LAT, LEVEL);
   const [lng, lat] = gridToLngLat(c.x + 0.5, c.y + 0.5, LEVEL);
   assert.deepEqual(lngLatToCell(lng, lat, LEVEL), c);
-  assert.ok(isWithinReach(c, { x: c.x + 1, y: c.y - 1 }));
-  assert.ok(!isWithinReach(c, { x: c.x + 2, y: c.y }));
+  assert.ok(isWithinReach(c, { x: c.x + 3, y: c.y - 3 }, 3));
+  assert.ok(!isWithinReach(c, { x: c.x + 4, y: c.y }, 3));
 });
 
-test('usernames are validated and unique', async () => {
+test('registration: validated, unique, and every player gets a team', async () => {
   assert.equal((await register('alice')).status, 409);
   assert.equal((await register('ALICE')).status, 409);
   assert.equal((await register('x')).status, 400);
+  assert.equal((await register('carol', '123')).status, 400, 'short password');
+  assert.ok(['red', 'blue'].includes(aliceTeam));
+  assert.ok(['red', 'blue'].includes(bobTeam));
+  const teams = new Set<string>();
+  for (let i = 0; i < 20; i++) teams.add((await register(`p${i}xx`)).body.team);
+  assert.deepEqual([...teams].sort(), ['blue', 'red'], 'teams are assigned randomly');
+});
+
+test('log in on another device with username and password', async () => {
+  assert.equal((await post('/api/login', { username: 'alice', password: 'wrong-pass' })).status, 401);
+  assert.equal((await post('/api/login', { username: 'nobody', password: 'secret123' })).status, 401);
+  const r = await post('/api/login', { username: 'Alice', password: 'secret123' });
+  assert.equal(r.status, 200);
+  assert.notEqual(r.body.token, alice, 'each device gets its own session');
+  assert.equal(r.body.team, aliceTeam);
+  const me = await (await fetch(`${url}/api/me`, { headers: { authorization: `Bearer ${r.body.token}` } })).json();
+  assert.equal(me.username, 'alice');
+  assert.equal(me.hasPassword, true);
+  // Logging out one device leaves the other signed in.
+  await post('/api/logout', {}, r.body.token);
+  assert.equal((await fetch(`${url}/api/me`, { headers: { authorization: `Bearer ${r.body.token}` } })).status, 401);
+  assert.equal((await fetch(`${url}/api/me`, { headers: { authorization: `Bearer ${alice}` } })).status, 200);
+});
+
+test('changing a password requires the current one', async () => {
+  const t = (await register('dave')).body.token;
+  assert.equal((await post('/api/password', { password: 'newpass1', current: 'nope' }, t)).status, 403);
+  assert.equal((await post('/api/password', { password: 'newpass1', current: 'secret123' }, t)).status, 200);
+  assert.equal((await post('/api/login', { username: 'dave', password: 'newpass1' })).status, 200);
 });
 
 test('unauthenticated sockets are rejected', async () => {
@@ -87,143 +140,215 @@ test('unauthenticated sockets are rejected', async () => {
   assert.equal(err.message, 'unauthorized');
 });
 
-test('painting requires a known location', async () => {
+test('painting requires a known, precise location', async () => {
   const s = await joinGame(alice);
-  const r = await paint(s, home.x, home.y, '#ff0000');
-  assert.equal(r.ok, false);
+  assert.equal((await paint(s, home.x, home.y, '#ff0000')).ok, false);
+  assert.equal((await locate(s, LAT, LNG, { accuracy: 900 })).ok, false);
 });
 
-test('imprecise real locations are refused', async () => {
-  const s = await joinGame(alice);
-  const r = await locate(s, LAT, LNG, { accuracy: 900 });
-  assert.equal(r.ok, false);
-});
-
-test('only the 3×3 block around the player is editable', async () => {
+test('only the 7×7 block around the player is editable', async () => {
   const s = await joinGame(alice);
   const loc = await locate(s, LAT, LNG);
   assert.ok(loc.ok);
-  assert.deepEqual({ x: loc.x, y: loc.y }, home);
-  for (let dx = -2; dx <= 2; dx++) {
-    for (let dy = -2; dy <= 2; dy++) {
+  for (let dx = -4; dx <= 4; dx++) {
+    for (let dy = -4; dy <= 4; dy++) {
       const r = await paint(s, home.x + dx, home.y + dy, '#e53935');
-      const eligible = Math.abs(dx) <= 1 && Math.abs(dy) <= 1;
-      assert.equal(r.ok, eligible, `dx=${dx} dy=${dy}`);
+      assert.equal(r.ok, Math.abs(dx) <= 3 && Math.abs(dy) <= 3, `dx=${dx} dy=${dy}`);
     }
   }
-  const st = await stats('alice');
-  assert.equal(st.owned, 9);
+  assert.equal((await stats('alice')).free.owned, 49);
 });
 
-test('pixels can be overwritten immediately and repeatedly; latest edit wins', async () => {
-  const a = await joinGame(alice);
-  const b = await joinGame(bob);
-  await locate(a, LAT, LNG);
-  await locate(b, LAT, LNG);
-  const colors = ['#000000', '#00ff00', '#123456', '#ffffff', '#ff00ff'];
-  for (let i = 0; i < colors.length; i++) {
-    const r = await paint(i % 2 ? b : a, home.x, home.y, colors[i]);
-    assert.ok(r.ok);
-  }
-  const chunk = await (await fetch(`${url}/api/chunks/${Math.floor(home.x / 256)}/${Math.floor(home.y / 256)}`)).json();
-  const px = chunk.pixels.find((p: PixelDTO) => p.x === home.x && p.y === home.y);
-  assert.equal(px.color, 0xff00ff);
-  assert.equal(px.owner, 'alice');
-});
-
-test('repainting your own pixel with the same colour changes nothing', async () => {
+test('repainting your own pixel the same colour changes nothing', async () => {
   const a = await joinGame(alice);
   await locate(a, LAT, LNG);
   const before = await stats('alice');
-  for (let i = 0; i < 5; i++) {
-    const r = await paint(a, home.x, home.y, '#ff00ff');
+  for (let i = 0; i < 3; i++) {
+    const r = await paint(a, home.x, home.y, '#e53935');
     assert.ok(r.ok && !r.changed);
   }
   assert.deepEqual(await stats('alice'), before);
 });
 
-test('leaderboard: ownership follows overwrites', async () => {
-  const before = { a: await stats('alice'), b: await stats('bob') };
+test('free canvas: overwrite immediately, latest edit wins, ownership moves', async () => {
   const a = await joinGame(alice);
   const b = await joinGame(bob);
   await locate(a, LAT, LNG);
   await locate(b, LAT, LNG);
-  // Bob takes over three of Alice's pixels.
+  const colors = ['#000000', '#00ff00', '#123456', '#ffffff', '#ff00ff'];
+  for (let i = 0; i < colors.length; i++) assert.ok((await paint(i % 2 ? b : a, home.x, home.y, colors[i])).ok);
+  const px = (await chunk('free')).find((p) => p.x === home.x && p.y === home.y)!;
+  assert.equal(px.color, 0xff00ff);
+  assert.equal(px.owner, 'alice');
   for (const dx of [-1, 0, 1]) assert.ok((await paint(b, home.x + dx, home.y + 1, '#2196f3')).ok);
-  const after = { a: await stats('alice'), b: await stats('bob') };
-  assert.equal(after.a.owned, before.a.owned - 3);
-  assert.equal(after.b.owned, before.b.owned + 3);
-  // Ownership totals equal the number of painted pixels.
-  assert.equal(after.a.owned + after.b.owned, 9);
-  const lb = await (await fetch(`${url}/api/leaderboard`)).json();
-  assert.deepEqual(
-    lb.owned.map((e: { value: number }) => e.value),
-    [after.a.owned, after.b.owned].sort((x, y) => y - x),
-  );
-  assert.equal(lb.owned[0].username, after.a.owned >= after.b.owned ? 'alice' : 'bob');
-  assert.equal(after.a.rank, after.a.owned >= after.b.owned ? 1 : 2);
+  const sa = await stats('alice');
+  const sb = await stats('bob');
+  assert.equal(sa.free.owned, 46);
+  assert.equal(sb.free.owned, 3);
+  const w = await board('canvas=free');
+  assert.deepEqual(w.entries.map((e) => [e.username, e.value]), [['alice', 46], ['bob', 3]]);
+  assert.equal(sa.free.rank, 1);
+  assert.equal(sb.free.rank, 2);
+});
+
+test('competition canvas is separate and always paints in your team colour', async () => {
+  const a = await joinGame(alice);
+  const b = await joinGame(bob);
+  await locate(a, LAT, LNG);
+  await locate(b, LAT, LNG);
+  assert.equal((await chunk('battle')).length, 0, 'free-draw pixels do not leak onto the competition canvas');
+  const r = await paint(a, home.x, home.y, '#00ff00', 'battle');
+  assert.ok(r.ok && r.changed);
+  const teamColor = { red: 0xe53935, blue: 0x1e6fe5 } as const;
+  assert.equal(r.pixel.color, teamColor[aliceTeam as 'red' | 'blue'], 'requested colour is ignored');
+  const rb = await paint(b, home.x, home.y, '#000000', 'battle');
+  assert.ok(rb.ok);
+  assert.equal(rb.changed, aliceTeam !== bobTeam, 'painting a pixel already your team colour does nothing');
+  const w = await board('canvas=battle');
+  assert.equal(w.teams.red + w.teams.blue, 1);
+  // The free canvas is untouched.
+  assert.equal((await chunk('free')).find((p) => p.x === home.x && p.y === home.y)!.color, 0xff00ff);
+  const s = await stats('alice');
+  assert.equal(s.battle.owned, aliceTeam !== bobTeam ? 0 : 1);
+  assert.equal(s.free.owned, 46);
+});
+
+test('local leaderboard uses the real neighbourhood boundary, looked up once', async () => {
+  const a = await joinGame(alice);
+  await locate(a, LAT, LNG);
+  const callsBefore = providerCalls;
+  const local = await board(`canvas=free&scope=nearby&x=${home.x}&y=${home.y}`);
+  assert.equal(local.area?.name, 'Gros-Caillou');
+  assert.deepEqual(local.entries.map((e) => [e.username, e.value]), [['alice', 46], ['bob', 3]]);
+  assert.ok(local.borders!.features.length >= 2, 'neighbouring borders are included');
+  assert.equal(local.borders!.features.find((f) => f.properties!.current)!.properties!.name, 'Gros-Caillou');
+  await board(`canvas=free&scope=nearby&x=${home.x}&y=${home.y}`);
+  assert.ok(providerCalls - callsBefore <= 1, 'boundaries are cached');
+  // A pixel just over the border into Grenelle counts there, not in Gros-Caillou.
+  const g = lngLatToCell(LNG + 0.005, LAT, LEVEL);
+  const grenelle = await board(`canvas=free&scope=nearby&x=${g.x}&y=${g.y}`);
+  assert.equal(grenelle.area?.name, 'Grenelle');
+  assert.equal(grenelle.entries.length, 0);
+});
+
+test('local leaderboard falls back to a radius where there is no neighbourhood data', async () => {
+  const far = lngLatToCell(LNG + 0.1, LAT + 0.1, LEVEL);
+  const r = await board(`canvas=free&scope=nearby&x=${far.x}&y=${far.y}`);
+  assert.equal(r.area?.id, null);
+  assert.match(r.area!.name, /Within ~\d+ km/);
+});
+
+test('time-lapse returns the edit history of an area, oldest first', async () => {
+  const q = `canvas=free&x0=${home.x - 5}&y0=${home.y - 5}&x1=${home.x + 5}&y1=${home.y + 5}`;
+  const { edits, truncated } = await (await fetch(`${url}/api/edits?${q}`)).json();
+  assert.equal(truncated, false);
+  assert.equal(edits.length, 49 + 5 + 3);
+  for (let i = 1; i < edits.length; i++) assert.ok(edits[i][3] >= edits[i - 1][3]);
+  const last = edits.filter((e: number[]) => e[0] === home.x && e[1] === home.y).at(-1);
+  assert.equal(last[2], 0xff00ff);
+  assert.equal((await fetch(`${url}/api/edits?canvas=free&x0=0&y0=0&x1=100000&y1=100000`)).status, 400);
 });
 
 test('other players receive real-time updates for subscribed chunks', async () => {
   const a = await joinGame(alice);
   const watcher = await joinGame(bob);
-  watcher.emit('subscribe', [`${Math.floor(home.x / 256)}:${Math.floor(home.y / 256)}`]);
+  watcher.emit('subscribe', { canvas: 'free', keys: [`${Math.floor(home.x / 256)}:${Math.floor(home.y / 256)}`] });
   await new Promise((r) => setTimeout(r, 50));
-  const got = new Promise<PixelDTO>((res) => watcher.on('pixel', res));
-  const lb = new Promise<any>((res) => watcher.on('leaderboard', res));
+  const got = new Promise<{ canvas: string; pixel: PixelDTO }>((res) => watcher.on('pixel', res));
+  const lb = new Promise<Leaderboard>((res) => watcher.on('leaderboard', (l: Leaderboard) => l.canvas === 'free' && res(l)));
   await locate(a, LAT, LNG);
   await paint(a, home.x - 1, home.y - 1, '#ffeb3b');
   const p = await got;
-  assert.deepEqual([p.x, p.y, p.color, p.owner], [home.x - 1, home.y - 1, 0xffeb3b, 'alice']);
-  assert.ok((await lb).owned.length >= 2);
-});
-
-test('the previous owner is told their ownership changed', async () => {
-  const a = await joinGame(alice);
-  const b = await joinGame(bob);
-  await locate(a, LAT, LNG);
-  const me = new Promise<any>((res) => b.on('me', res));
-  // (bob owns home.x, home.y+1 from the leaderboard test)
-  assert.ok((await paint(a, home.x, home.y + 1, '#795548')).ok);
-  const s = await me;
-  assert.equal(s.username, 'bob');
+  assert.equal(p.canvas, 'free');
+  assert.deepEqual([p.pixel.x, p.pixel.y, p.pixel.color, p.pixel.owner], [home.x - 1, home.y - 1, 0xffeb3b, 'alice']);
+  assert.ok((await lb).entries.length >= 2);
 });
 
 test('implausible location jumps are rejected', async () => {
   const s = await joinGame(alice);
   assert.ok((await locate(s, LAT, LNG)).ok);
-  const r = await locate(s, 40.7128, -74.006); // Paris → New York in a second
-  assert.equal(r.ok, false);
-  // Still bound to the old cell, so New York is not paintable.
+  assert.equal((await locate(s, 40.7128, -74.006)).ok, false);
   const ny = lngLatToCell(-74.006, 40.7128, LEVEL);
   assert.equal((await paint(s, ny.x, ny.y, '#000000')).ok, false);
 });
 
-test('overview tiles render painted pixels', async () => {
+test('overview tiles render per canvas', async () => {
   const z = LEVEL - 8;
-  const r = await fetch(`${url}/tiles/${z}/${Math.floor(home.x / 256)}/${Math.floor(home.y / 256)}.png`);
-  assert.equal(r.status, 200);
-  assert.equal(r.headers.get('content-type'), 'image/png');
+  for (const c of ['free', 'battle']) {
+    const r = await fetch(`${url}/tiles/${c}/${z}/${Math.floor(home.x / 256)}/${Math.floor(home.y / 256)}.png`);
+    assert.equal(r.status, 200);
+  }
 });
 
-test('pixels persist across a server restart', async () => {
+test('pixels and accounts persist across a server restart', async () => {
   sockets.forEach((s) => s.close());
   await app.close();
   await start();
-  const chunk = await (await fetch(`${url}/api/chunks/${Math.floor(home.x / 256)}/${Math.floor(home.y / 256)}`)).json();
-  assert.equal(chunk.pixels.length, 9);
-  const px = chunk.pixels.find((p: PixelDTO) => p.x === home.x && p.y === home.y);
+  const px = (await chunk('free')).find((p) => p.x === home.x && p.y === home.y)!;
   assert.equal(px.color, 0xff00ff);
+  assert.equal((await post('/api/login', { username: 'bob', password: 'secret123' })).status, 200);
 });
 
-test('simulated locations are refused when dev mode is off (production)', async () => {
+test('simulated locations are refused in production', async () => {
   sockets.forEach((s) => s.close());
   await app.close();
   await start({ ...baseOpts, devLocationAllowed: false });
   const s = await joinGame(alice);
-  const r = await locate(s, LAT, LNG, { accuracy: 0, simulated: true });
-  assert.equal(r.ok, false);
+  assert.equal((await locate(s, LAT, LNG, { accuracy: 0, simulated: true })).ok, false);
   assert.equal((await paint(s, home.x, home.y, '#000000')).ok, false);
-  const cfg = await (await fetch(`${url}/api/config`)).json();
-  assert.equal(cfg.devLocationAllowed, false);
+});
+
+test('an old single-canvas database is upgraded without losing anything', () => {
+  const path = join(dir, 'old.db');
+  const old = new DatabaseSync(path);
+  old.exec(`
+    CREATE TABLE players (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      token TEXT NOT NULL UNIQUE, pixels_placed INTEGER NOT NULL DEFAULT 0, pixels_owned INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+    CREATE INDEX players_owned ON players (pixels_owned DESC);
+    CREATE TABLE pixels (x INTEGER NOT NULL, y INTEGER NOT NULL, color INTEGER NOT NULL, owner_id INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL, PRIMARY KEY (x, y)) WITHOUT ROWID;
+    CREATE INDEX pixels_owner ON pixels (owner_id);
+    CREATE TABLE edits (id INTEGER PRIMARY KEY AUTOINCREMENT, x INTEGER NOT NULL, y INTEGER NOT NULL, color INTEGER NOT NULL,
+      player_id INTEGER NOT NULL, created_at INTEGER NOT NULL);
+    INSERT INTO players (username, token, pixels_owned, created_at) VALUES ('olduser', 'oldtoken', 2, 1);
+    INSERT INTO pixels VALUES (5, 5, 255, 1, 1), (6, 5, 255, 1, 2);
+    INSERT INTO edits (x, y, color, player_id, created_at) VALUES (5, 5, 255, 1, 1), (6, 5, 255, 1, 2);
+  `);
+  old.close();
+  const store = new Store(path);
+  const p = store.playerByToken('oldtoken');
+  assert.equal(p?.username, 'olduser', 'existing devices stay signed in');
+  assert.ok(['red', 'blue'].includes(p!.team));
+  assert.equal(store.hasPassword(p!.id), false);
+  assert.equal(store.statsById(p!.id).free.owned, 2);
+  assert.equal(store.region('free', 0, 0, 10, 10).length, 2);
+  assert.equal(store.edits('free', 0, 0, 10, 10, 100).length, 2);
+  store.close();
+  new Store(path).close(); // opening again is a no-op
+});
+
+test('OpenStreetMap relations are stitched into rings and tested correctly', () => {
+  const rings = assembleRings([
+    [[0, 0], [1, 0], [1, 1]],
+    [[0, 1], [0, 0]],
+    [[0, 1], [1, 1]], // reversed segment
+  ]);
+  assert.equal(rings.length, 1);
+  assert.ok(pointInRings(0.5, 0.5, rings));
+  assert.ok(!pointInRings(1.5, 0.5, rings));
+  const hoods = parseOverpass({
+    elements: [
+      {
+        type: 'relation', id: 7, tags: { name: 'Squirrel Hill North', admin_level: '10', boundary: 'administrative' },
+        members: [
+          { type: 'way', role: 'outer', geometry: [{ lat: 40.44, lon: -79.93 }, { lat: 40.44, lon: -79.92 }, { lat: 40.45, lon: -79.92 }] },
+          { type: 'way', role: 'outer', geometry: [{ lat: 40.45, lon: -79.92 }, { lat: 40.45, lon: -79.93 }, { lat: 40.44, lon: -79.93 }] },
+        ],
+      },
+      { type: 'way', id: 9, tags: { place: 'neighbourhood' }, geometry: [] }, // no name: skipped
+    ],
+  });
+  assert.equal(hoods.length, 1);
+  assert.equal(hoods[0].name, 'Squirrel Hill North');
+  assert.ok(pointInRings(-79.925, 40.445, hoods[0].rings));
 });

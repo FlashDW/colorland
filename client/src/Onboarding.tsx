@@ -1,24 +1,46 @@
 import { useState } from 'react';
+import { TEAM_NAMES, type AuthResult } from '../../shared/protocol';
 import { api } from './api';
 import { Logo } from './icons';
 
-export function Onboarding({ onDone }: { onDone: (username: string, token: string) => void }) {
+export function Onboarding({ onDone }: { onDone: (r: AuthResult) => void }) {
+  const [mode, setMode] = useState<'create' | 'login'>('create');
   const [name, setName] = useState('');
+  const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [joined, setJoined] = useState<AuthResult | null>(null);
+
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
     setError('');
     try {
-      const r = await api.register(name.trim());
-      onDone(r.username, r.token);
+      if (mode === 'create') setJoined(await api.register(name.trim(), password));
+      else onDone(await api.login(name.trim(), password));
     } catch (err) {
       setError((err as Error).message);
     } finally {
       setBusy(false);
     }
   };
+
+  if (joined) {
+    return (
+      <div className="modal-backdrop">
+        <div className="modal team-reveal">
+          <div className={`team-swatch ${joined.team}`} />
+          <h2>You're on Team {TEAM_NAMES[joined.team]}</h2>
+          <p className="lead">
+            On the <b>Competition</b> canvas you paint in {joined.team} and battle the other team for territory.
+            On <b>Free draw</b> you can paint anything, in any colour.
+          </p>
+          <button className="primary" onClick={() => onDone(joined)}>Start painting</button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="modal-backdrop">
       <form className="modal" onSubmit={submit}>
@@ -27,25 +49,43 @@ export function Onboarding({ onDone }: { onDone: (username: string, token: strin
           <span>Colorland</span>
         </div>
         <p className="lead">
-          One canvas covering the whole planet. You can paint the 9 pixels around where you're standing —
+          One canvas covering the whole planet. You can paint the pixels around where you're standing —
           go somewhere new to paint somewhere new.
         </p>
+        <div className="tabs" role="tablist">
+          <button type="button" role="tab" aria-selected={mode === 'create'} className={mode === 'create' ? 'active' : ''} onClick={() => { setMode('create'); setError(''); }}>
+            Create account
+          </button>
+          <button type="button" role="tab" aria-selected={mode === 'login'} className={mode === 'login' ? 'active' : ''} onClick={() => { setMode('login'); setError(''); }}>
+            Log in
+          </button>
+        </div>
         <label className="field">
-          <span>Choose a username</span>
+          <span>Username</span>
           <input
             autoFocus
             value={name}
             onChange={(e) => setName(e.target.value)}
-            placeholder="e.g. pixelwalker"
+            placeholder={mode === 'create' ? 'e.g. pixelwalker' : 'Your username'}
             maxLength={20}
-            autoComplete="nickname"
+            autoComplete="username"
             autoCapitalize="off"
             spellCheck={false}
           />
         </label>
+        <label className="field">
+          <span>Password</span>
+          <input
+            type="password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            placeholder={mode === 'create' ? 'At least 6 characters' : 'Your password'}
+            autoComplete={mode === 'create' ? 'new-password' : 'current-password'}
+          />
+        </label>
         {error && <p className="error">{error}</p>}
-        <button className="primary" disabled={busy || name.trim().length < 3}>
-          {busy ? 'Joining…' : 'Start painting'}
+        <button className="primary" disabled={busy || name.trim().length < 3 || password.length < (mode === 'create' ? 6 : 1)}>
+          {busy ? 'Please wait…' : mode === 'create' ? 'Create account' : 'Log in'}
         </button>
         <ul className="fineprint">
           <li>Your exact location is never shown to other players. Pixels you paint are public.</li>

@@ -1,0 +1,226 @@
+/**
+ * Real-world neighbourhoods for local leaderboards, from OpenStreetMap via the Overpass API.
+ *
+ * The world is split into lookup tiles (grid level 12, roughly 7–10 km across). The first time
+ * someone asks about a place, every neighbourhood polygon touching that tile is downloaded once
+ * and cached in the database; after that, lookups are local point-in-polygon tests.
+ * Where OpenStreetMap has no neighbourhood polygons, callers fall back to a fixed radius.
+ */
+import { gridToLngLat, lngLatToCell } from '../shared/grid.js';
+import type { Store, StoredHood } from './db.js';
+
+export type Ring = [number, number][]; // [lng, lat]
+
+export interface Hood {
+  id: string;
+  name: string;
+  kind: string;
+  area: number; // m², approximate
+  west: number;
+  south: number;
+  east: number;
+  north: number;
+  rings: Ring[];
+}
+
+export type HoodProvider = (bbox: { south: number; west: number; north: number; east: number }) => Promise<Hood[]>;
+
+const TILE_LEVEL = 12;
+const RETRY_AFTER_FAILURE_MS = 2 * 60_000;
+const REFRESH_AFTER_MS = 30 * 24 * 3600_000;
+
+// ---------- geometry ----------
+
+/** Even-odd point-in-polygon over all rings, so inner rings (holes) are handled. */
+export function pointInRings(lng: number, lat: number, rings: Ring[]): boolean {
+  let inside = false;
+  for (const ring of rings) {
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      const [xi, yi] = ring[i];
+      const [xj, yj] = ring[j];
+      if (yi > lat !== yj > lat && lng < ((xj - xi) * (lat - yi)) / (yj - yi) + xi) inside = !inside;
+    }
+  }
+  return inside;
+}
+
+function ringArea(ring: Ring): number {
+  if (ring.length < 3) return 0;
+  const lat0 = (ring[0][1] * Math.PI) / 180;
+  const kx = 111320 * Math.cos(lat0);
+  const ky = 110540;
+  let a = 0;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    a += ring[j][0] * kx * (ring[i][1] * ky) - ring[i][0] * kx * (ring[j][1] * ky);
+  }
+  return Math.abs(a / 2);
+}
+
+const samePt = (a: [number, number], b: [number, number]) => a[0] === b[0] && a[1] === b[1];
+
+/** Joins the way segments of a multipolygon relation into closed rings. */
+export function assembleRings(segments: Ring[]): Ring[] {
+  const pool = segments.filter((s) => s.length >= 2).map((s) => s.slice());
+  const rings: Ring[] = [];
+  while (pool.length) {
+    let ring = pool.shift()!;
+    let grew = true;
+    while (!samePt(ring[0], ring[ring.length - 1]) && grew) {
+      grew = false;
+      const end = ring[ring.length - 1];
+      for (let i = 0; i < pool.length; i++) {
+        const s = pool[i];
+        if (samePt(s[0], end)) ring = ring.concat(s.slice(1));
+        else if (samePt(s[s.length - 1], end)) ring = ring.concat(s.slice(0, -1).reverse());
+        else continue;
+        pool.splice(i, 1);
+        grew = true;
+        break;
+      }
+    }
+    if (ring.length >= 4) {
+      if (!samePt(ring[0], ring[ring.length - 1])) ring.push(ring[0]);
+      rings.push(ring);
+    }
+  }
+  return rings;
+}
+
+export function makeHood(id: string, name: string, kind: string, rings: Ring[], outerRings = rings): Hood | null {
+  if (!rings.length) return null;
+  let west = 180, south = 90, east = -180, north = -90;
+  for (const r of rings)
+    for (const [x, y] of r) {
+      if (x < west) west = x;
+      if (x > east) east = x;
+      if (y < south) south = y;
+      if (y > north) north = y;
+    }
+  const area = outerRings.reduce((a, r) => a + ringArea(r), 0);
+  return { id, name, kind, area, west, south, east, north, rings };
+}
+
+// ---------- OpenStreetMap (Overpass) ----------
+
+interface OsmGeomPoint { lat: number; lon: number }
+interface OsmElement {
+  type: 'way' | 'relation';
+  id: number;
+  tags?: Record<string, string>;
+  geometry?: OsmGeomPoint[];
+  members?: { type: string; role: string; geometry?: OsmGeomPoint[] }[];
+}
+
+const toRing = (g: OsmGeomPoint[] = []): Ring => g.map((p) => [p.lon, p.lat]);
+
+function kindOf(tags: Record<string, string>): string {
+  if (tags.place) return tags.place;
+  if (tags.admin_level === '10') return 'neighbourhood';
+  if (tags.admin_level === '9') return 'district';
+  return 'neighbourhood';
+}
+
+export function parseOverpass(json: { elements?: OsmElement[] }): Hood[] {
+  const out: Hood[] = [];
+  for (const el of json.elements ?? []) {
+    const tags = el.tags ?? {};
+    const name = tags['name:en'] || tags.name;
+    if (!name) continue;
+    let hood: Hood | null = null;
+    if (el.type === 'way') {
+      const ring = toRing(el.geometry);
+      if (ring.length >= 4 && samePt(ring[0], ring[ring.length - 1])) hood = makeHood(`w${el.id}`, name, kindOf(tags), [ring]);
+    } else {
+      const outer = assembleRings((el.members ?? []).filter((m) => m.type === 'way' && m.role !== 'inner').map((m) => toRing(m.geometry)));
+      const inner = assembleRings((el.members ?? []).filter((m) => m.type === 'way' && m.role === 'inner').map((m) => toRing(m.geometry)));
+      hood = makeHood(`r${el.id}`, name, kindOf(tags), [...outer, ...inner], outer);
+    }
+    // Ignore implausibly large "neighbourhoods" (bad tagging); 250 km² is bigger than any real one.
+    if (hood && hood.area > 0 && hood.area < 250e6) out.push(hood);
+  }
+  return out;
+}
+
+export function overpassProvider(url = process.env.OVERPASS_URL ?? 'https://overpass-api.de/api/interpreter'): HoodProvider {
+  return async ({ south, west, north, east }) => {
+    const b = `${south},${west},${north},${east}`;
+    const query = `[out:json][timeout:40];
+(
+  relation["boundary"="administrative"]["admin_level"~"^(9|10)$"](${b});
+  relation["place"~"^(neighbourhood|suburb|quarter|borough)$"](${b});
+  way["place"~"^(neighbourhood|suburb|quarter|borough)$"](${b});
+  relation["boundary"~"^(neighbourhood|neighborhood|place)$"](${b});
+);
+out geom;`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        'user-agent': 'Colorland/0.1 (prototype game; neighbourhood leaderboards)',
+      },
+      body: 'data=' + encodeURIComponent(query),
+      signal: AbortSignal.timeout(60_000),
+    });
+    if (!res.ok) throw new Error(`Overpass HTTP ${res.status}`);
+    return parseOverpass(await res.json());
+  };
+}
+
+// ---------- cache + lookup ----------
+
+const fromStored = (h: StoredHood): Hood => ({ ...h, rings: JSON.parse(h.rings) });
+
+export class Neighbourhoods {
+  private inFlight = new Map<string, Promise<void>>();
+  private failedAt = new Map<string, number>();
+
+  constructor(private store: Store, private provider: HoodProvider | null) {}
+
+  private tileOf(lng: number, lat: number) {
+    const c = lngLatToCell(lng, lat, TILE_LEVEL);
+    return { key: `${TILE_LEVEL}:${c.x}:${c.y}`, ...c };
+  }
+
+  /** Makes sure the lookup tile containing this point has been downloaded (once). */
+  private async ensure(lng: number, lat: number) {
+    if (!this.provider) return;
+    const t = this.tileOf(lng, lat);
+    const fetched = this.store.coverage(t.key);
+    if (fetched && Date.now() - fetched < REFRESH_AFTER_MS) return;
+    if (Date.now() - (this.failedAt.get(t.key) ?? 0) < RETRY_AFTER_FAILURE_MS) return;
+    let job = this.inFlight.get(t.key);
+    if (!job) {
+      const [west, north] = gridToLngLat(t.x, t.y, TILE_LEVEL);
+      const [east, south] = gridToLngLat(t.x + 1, t.y + 1, TILE_LEVEL);
+      job = this.provider({ south, west, north, east })
+        .then((hoods) => this.store.saveHoods(t.key, hoods))
+        .catch((e) => {
+          this.failedAt.set(t.key, Date.now());
+          console.warn(`[neighbourhoods] lookup failed (${(e as Error).message}); using radius fallback`);
+        })
+        .finally(() => this.inFlight.delete(t.key));
+      this.inFlight.set(t.key, job);
+    }
+    await job;
+  }
+
+  /** The smallest known neighbourhood containing the point, or null. */
+  async at(lng: number, lat: number): Promise<Hood | null> {
+    await this.ensure(lng, lat);
+    const matches = this.store
+      .hoodsAt(lng, lat)
+      .map(fromStored)
+      .filter((h) => pointInRings(lng, lat, h.rings))
+      .sort((a, b) => a.area - b.area);
+    return matches[0] ?? null;
+  }
+
+  /** Neighbourhoods whose bounding box overlaps the given box (for drawing borders). */
+  near(west: number, south: number, east: number, north: number, limit = 150): Hood[] {
+    return this.store
+      .hoodsIn(west, south, east, north)
+      .map(fromStored)
+      .sort((a, b) => a.area - b.area)
+      .slice(0, limit);
+  }
+}

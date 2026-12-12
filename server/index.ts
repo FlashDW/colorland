@@ -8,8 +8,13 @@ process.on('warning', (w) => {
 
 const { config } = await import('./config.js');
 const { createApp } = await import('./app.js');
+const { overpassProvider } = await import('./neighbourhoods.js');
 
-const app = createApp({ ...config, staticDir: 'dist' });
+const app = createApp({
+  ...config,
+  hoodProvider: config.neighbourhoods ? overpassProvider() : null,
+  staticDir: 'dist',
+});
 const port = await app.listen();
 console.log(
   `Colorland server on http://localhost:${port}  (grid level ${config.gridLevel}, ` +

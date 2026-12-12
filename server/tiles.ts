@@ -5,12 +5,13 @@
  */
 import { PNG } from 'pngjs';
 import type { Store } from './db.js';
+import type { CanvasId } from '../shared/protocol.js';
 
 export class TileRenderer {
   private cache = new Map<string, { version: number; png: Buffer }>();
   version = 0;
 
-  constructor(private store: Store, private level: number) {}
+  constructor(private store: Store, private level: number, private canvas: CanvasId) {}
 
   get maxZoom() {
     return this.level - 8;
@@ -36,7 +37,7 @@ export class TileRenderer {
     const y0 = ty * span;
     const png = new PNG({ width: 256, height: 256 });
     // Ordered oldest → newest so the latest edit wins inside an aggregated tile pixel.
-    for (const p of this.store.regionColors(x0, y0, x0 + span - 1, y0 + span - 1)) {
+    for (const p of this.store.regionColors(this.canvas, x0, y0, x0 + span - 1, y0 + span - 1)) {
       const px = Math.floor((p.x - x0) / per);
       const py = Math.floor((p.y - y0) / per);
       const i = (py * 256 + px) * 4;

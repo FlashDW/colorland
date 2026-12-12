@@ -1,4 +1,4 @@
-import type { Leaderboards, PixelDTO, PlayerStats, ServerConfig } from '../../shared/protocol';
+import type { AuthResult, CanvasId, EditTuple, Leaderboard, PixelDTO, PlayerStats, ServerConfig } from '../../shared/protocol';
 
 const TOKEN_KEY = 'colorland.token';
 
@@ -12,19 +12,31 @@ async function json<T>(r: Response): Promise<T> {
   return body as T;
 }
 
+const post = (path: string, body: object, token?: string | null) =>
+  fetch(path, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    body: JSON.stringify(body),
+  });
+
 export const api = {
   config: () => fetch('/api/config').then((r) => json<ServerConfig>(r)),
-  register: (username: string) =>
-    fetch('/api/players', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ username }),
-    }).then((r) => json<{ username: string; token: string }>(r)),
+  register: (username: string, password: string) => post('/api/register', { username, password }).then((r) => json<AuthResult>(r)),
+  login: (username: string, password: string) => post('/api/login', { username, password }).then((r) => json<AuthResult>(r)),
+  logout: (token: string) => post('/api/logout', {}, token).catch(() => undefined),
+  setPassword: (token: string, password: string, current?: string) =>
+    post('/api/password', { password, current }, token).then((r) => json<{ ok: true }>(r)),
   me: (token: string) =>
     fetch('/api/me', { headers: { authorization: `Bearer ${token}` } }).then((r) => json<PlayerStats>(r)),
   player: (username: string) =>
     fetch(`/api/players/${encodeURIComponent(username)}`).then((r) => json<PlayerStats>(r)),
-  leaderboard: () => fetch('/api/leaderboard').then((r) => json<Leaderboards>(r)),
-  chunk: (cx: number, cy: number, signal?: AbortSignal) =>
-    fetch(`/api/chunks/${cx}/${cy}`, { signal }).then((r) => json<{ pixels: PixelDTO[] }>(r)),
+  worldLeaderboard: (canvas: CanvasId) => fetch(`/api/leaderboard?canvas=${canvas}`).then((r) => json<Leaderboard>(r)),
+  nearbyLeaderboard: (canvas: CanvasId, x: number, y: number, signal?: AbortSignal) =>
+    fetch(`/api/leaderboard?canvas=${canvas}&scope=nearby&x=${x}&y=${y}`, { signal }).then((r) => json<Leaderboard>(r)),
+  chunk: (canvas: CanvasId, cx: number, cy: number, signal?: AbortSignal) =>
+    fetch(`/api/chunks/${canvas}/${cx}/${cy}`, { signal }).then((r) => json<{ pixels: PixelDTO[] }>(r)),
+  edits: (canvas: CanvasId, a: { x0: number; y0: number; x1: number; y1: number }) =>
+    fetch(`/api/edits?canvas=${canvas}&x0=${a.x0}&y0=${a.y0}&x1=${a.x1}&y1=${a.y1}`).then((r) =>
+      json<{ edits: EditTuple[]; truncated: boolean }>(r),
+    ),
 };

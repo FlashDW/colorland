@@ -11,7 +11,7 @@ import {
   type StyleSpecification,
 } from 'maplibre-gl';
 import { CHUNK_SIZE, cellRing, chunkKey, colorToHex, gridToLngLat, lngLatToCell, type Cell } from '../../shared/grid';
-import type { PixelDTO, ServerConfig } from '../../shared/protocol';
+import type { CanvasId, EditTuple, PixelDTO, ServerConfig } from '../../shared/protocol';
 import { api } from './api';
 // MapLibre 6 ships its worker as a separate ES module; let Vite bundle it.
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
@@ -71,13 +71,30 @@ export class CanvasMap {
   private ready = false;
   private destroyed = false;
   private flashTimer = 0;
+  private radius: number;
 
   constructor(
     private container: HTMLElement,
     private cfg: ServerConfig,
     private ev: CanvasMapEvents,
+    private canvas: CanvasId,
   ) {
     this.level = cfg.gridLevel;
+    this.radius = cfg.reachRadius;
+  }
+
+  /** Switch between the free-draw and competition canvases. */
+  setCanvas(canvas: CanvasId) {
+    if (canvas === this.canvas) return;
+    this.canvas = canvas;
+    for (const c of this.loading.values()) c.abort();
+    this.loading.clear();
+    this.chunks.clear();
+    this.visible = [];
+    if (!this.ready) return;
+    (this.map.getSource('overview') as RasterTileSource).setTiles([this.tileUrl()]);
+    this.queueRender();
+    this.updateViewport();
   }
 
   async init(center?: [number, number], zoom?: number) {
@@ -162,6 +179,27 @@ export class CanvasMap {
         'line-width': 1,
       },
     });
+    // Neighbourhood borders: only shown while the local leaderboard is open.
+    m.addSource('hoods', { type: 'geojson', data: fc() });
+    m.addLayer({
+      id: 'hoods',
+      type: 'line',
+      source: 'hoods',
+      paint: {
+        'line-color': '#111111',
+        'line-opacity': ['case', ['get', 'current'], 0.45, 0.18],
+        'line-width': ['case', ['get', 'current'], 2, 1],
+        'line-dasharray': [3, 2],
+      },
+    });
+    m.addSource('replay', { type: 'geojson', data: fc(), buffer: 0, tolerance: 0 });
+    m.addLayer({
+      id: 'replay',
+      type: 'fill',
+      source: 'replay',
+      layout: { visibility: 'none' },
+      paint: { 'fill-color': ['get', 'c'], 'fill-antialias': false },
+    });
     m.addSource('reach', { type: 'geojson', data: fc() });
     m.addLayer({
       id: 'reach-inner',
@@ -222,11 +260,12 @@ export class CanvasMap {
   }
 
   private tileUrl() {
-    return `${location.origin}/tiles/{z}/{x}/{y}.png?v=${this.overviewVersion}`;
+    return `${location.origin}/tiles/${this.canvas}/{z}/{x}/{y}.png?v=${this.overviewVersion}`;
   }
 
   /** The server tells us when overview tiles changed; reload only while they're on screen. */
-  refreshOverview(version: number) {
+  refreshOverview(canvas: CanvasId, version: number) {
+    if (canvas !== this.canvas) return;
     this.overviewVersion = version;
     this.pendingOverview = true;
     this.maybeReloadOverview();
@@ -280,12 +319,13 @@ export class CanvasMap {
   private async loadChunk(key: string) {
     const [cx, cy] = key.split(':').map(Number);
     const ctrl = new AbortController();
+    const canvas = this.canvas;
     this.loading.set(key, ctrl);
     const store = new Map<number, PixelDTO>();
     this.chunks.set(key, store); // live updates arriving meanwhile are kept
     try {
-      const { pixels } = await api.chunk(cx, cy, ctrl.signal);
-      if (this.loading.get(key) !== ctrl) return;
+      const { pixels } = await api.chunk(canvas, cx, cy, ctrl.signal);
+      if (this.loading.get(key) !== ctrl || canvas !== this.canvas) return;
       for (const p of pixels) {
         const i = this.localIndex(p.x, p.y);
         const cur = store.get(i);
@@ -384,10 +424,13 @@ export class CanvasMap {
       features.push({
         type: 'Feature',
         properties: { k: 'area' },
-        geometry: { type: 'Polygon', coordinates: [cellRing(cell.x - 1, cell.y - 1, this.level, 3, 3)] },
+        geometry: {
+          type: 'Polygon',
+          coordinates: [cellRing(cell.x - this.radius, cell.y - this.radius, this.level, 2 * this.radius + 1, 2 * this.radius + 1)],
+        },
       });
-      for (let dy = -1; dy <= 1; dy++)
-        for (let dx = -1; dx <= 1; dx++)
+      for (let dy = -this.radius; dy <= this.radius; dy++)
+        for (let dx = -this.radius; dx <= this.radius; dx++)
           features.push({
             type: 'Feature',
             properties: { k: 'cell' },
@@ -411,7 +454,7 @@ export class CanvasMap {
     if (!this.ready) return;
     const ok =
       cell && this.reach && this.map.getZoom() >= PAINT_MIN_ZOOM &&
-      Math.abs(cell.x - this.reach.x) <= 1 && Math.abs(cell.y - this.reach.y) <= 1;
+      Math.abs(cell.x - this.reach.x) <= this.radius && Math.abs(cell.y - this.reach.y) <= this.radius;
     const key = ok ? `${cell!.x}:${cell!.y}:${this.color}` : '';
     this.map.getCanvas().style.cursor = ok ? 'pointer' : '';
     if (key === this.hoverKey) return;
@@ -444,6 +487,14 @@ export class CanvasMap {
 
   private pendingFly: [Cell, number] | null = null;
 
+  /** Zoom at which your whole reach area fits comfortably on screen. */
+  homeZoom() {
+    const rect = this.container.getBoundingClientRect();
+    const fit = (0.62 * Math.min(rect.width, rect.height - 200)) / (2 * this.radius + 1); // px per cell
+    // MapLibre: a level-L cell is 512·2^(z-L) px wide.
+    return Math.max(15.5, Math.min(this.level - 2.5, this.level - 9 + Math.log2(fit)));
+  }
+
   flyToCell(cell: Cell, zoom = 19) {
     if (!this.ready) {
       this.pendingFly = [cell, zoom]; // performed once the map has loaded
@@ -455,6 +506,71 @@ export class CanvasMap {
       speed: 1.6,
       essential: true,
     });
+  }
+
+  setBorders(borders: GeoJSON.FeatureCollection | null) {
+    if (!this.ready) return;
+    (this.map.getSource('hoods') as GeoJSONSource).setData(borders ?? fc());
+  }
+
+  /** Cell rectangle currently on screen (for time-lapse requests). */
+  visibleCells() {
+    const b = this.map.getBounds();
+    const nw = lngLatToCell(b.getWest(), b.getNorth(), this.level);
+    const se = lngLatToCell(b.getEast(), b.getSouth(), this.level);
+    return { x0: nw.x, y0: nw.y, x1: se.x, y1: se.y };
+  }
+
+  centerCell(): Cell {
+    const c = this.map.getCenter();
+    return lngLatToCell(c.lng, c.lat, this.level);
+  }
+
+  // ---------- time-lapse replay ----------
+  private replayState = new Map<number, [number, number, number]>();
+  private replayShown = 0;
+  private replayEdits: EditTuple[] = [];
+
+  startReplay(edits: EditTuple[]) {
+    if (!this.ready) return;
+    this.replayEdits = edits;
+    this.replayState.clear();
+    this.replayShown = 0;
+    for (const id of ['pixels', 'overview']) this.map.setLayoutProperty(id, 'visibility', 'none');
+    this.map.setLayoutProperty('replay', 'visibility', 'visible');
+    this.showReplay(0);
+  }
+
+  /** Show the canvas as it was after the first `count` edits. */
+  showReplay(count: number) {
+    if (!this.ready) return;
+    if (count < this.replayShown) {
+      this.replayState.clear();
+      this.replayShown = 0;
+    }
+    for (let i = this.replayShown; i < count; i++) {
+      const [x, y, color] = this.replayEdits[i];
+      this.replayState.set(y * 2 ** this.level + x, [x, y, color]);
+    }
+    this.replayShown = count;
+    const features: GeoJSON.Feature[] = [];
+    for (const [x, y, color] of this.replayState.values()) {
+      features.push({
+        type: 'Feature',
+        properties: { c: colorToHex(color) },
+        geometry: { type: 'Polygon', coordinates: [cellRing(x, y, this.level)] },
+      });
+    }
+    (this.map.getSource('replay') as GeoJSONSource).setData(fc(features));
+  }
+
+  endReplay() {
+    if (!this.ready) return;
+    for (const id of ['pixels', 'overview']) this.map.setLayoutProperty(id, 'visibility', 'visible');
+    this.map.setLayoutProperty('replay', 'visibility', 'none');
+    (this.map.getSource('replay') as GeoJSONSource).setData(fc());
+    this.replayEdits = [];
+    this.replayState.clear();
   }
 
   center(): { lat: number; lng: number } {

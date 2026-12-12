@@ -22,3 +22,12 @@ export const Logo = ({ size = 18 }: { size?: number }) => (
     <rect x="2" y="2" width="1" height="1" fill="#3690ea" />
   </svg>
 );
+export const IconReplay = () => (
+  <svg {...base}><path d="M3 12a9 9 0 1 0 3-6.7L3 8" /><path d="M3 3v5h5" /><path d="M12 7v5l3 2" /></svg>
+);
+export const IconPlay = () => (
+  <svg {...base}><path d="M7 4.5v15l12-7.5z" fill="currentColor" /></svg>
+);
+export const IconPause = () => (
+  <svg {...base}><path d="M8 5v14M16 5v14" strokeWidth={3} /></svg>
+);

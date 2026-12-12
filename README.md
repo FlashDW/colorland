@@ -3,8 +3,21 @@
 > **Disclaimer:** This project was made using AI. The code was written with Claude Code, Anthropic's AI coding assistant.
 
 One persistent pixel canvas covering the whole planet. Every geographic grid cell is a pixel.
-You can paint the pixel you're standing in and its 8 neighbours — nothing else. No cooldowns,
+You can paint the 7×7 block of pixels around where you're standing — nothing else. No cooldowns,
 no limits: anyone can overwrite anyone, and the latest edit wins.
+
+There are two canvases, switched with the toggle at the top:
+
+- **Free draw** — paint anything, in any colour.
+- **Competition** — every player is randomly put on **Team Red** or **Team Blue** when they join and
+  paints only in their team's colour. Teams fight over territory; painting a pixel that is already
+  your team's colour does nothing.
+
+Leaderboards rank pixels currently owned, for the **world** and for your **neighbourhood**
+(real neighbourhood boundaries from OpenStreetMap, shown as faint borders while the local
+leaderboard is open; places without neighbourhood data use a ~15 km area). The **time-lapse**
+button replays how the area on screen was painted. Accounts have a username and password, so you
+can log in on several devices.
 
 ## Run locally
 
@@ -56,9 +69,13 @@ npm test           # server gameplay tests (reach, overwrite, persistence, realt
   (> 2 min), imprecise and implausibly fast-moving fixes, and refuses simulated locations in production.
   The precision limit (`MAX_ACCURACY_M`) is 150 m in production and 5 km in development, because
   laptops locate by Wi-Fi and are often hundreds of metres off. Locations are kept in memory per connection and never sent to other players.
-- **Storage** (`server/db.ts`): `pixels` (current colour + owner; unpainted pixels are implicitly white),
-  `edits` (append-only history), `players` (an owned-pixel counter updated in the same transaction as
-  each edit). Repainting your own pixel the colour it already is changes nothing. All SQL lives in one class to ease a move to PostgreSQL/PostGIS.
+- **Storage** (`server/db.ts`): `players` (scrypt-hashed passwords, team), `sessions` (one per
+  device), `pixels` and `edits` per canvas (unpainted pixels are implicitly white; edits are the
+  time-lapse history), `ownership` (pixels owned per player per canvas, updated in the same transaction
+  as each edit). Older databases are upgraded automatically on start.
+- **Neighbourhoods** (`server/neighbourhoods.ts`): boundaries are fetched from the free Overpass API
+  the first time an area is asked about, then cached in the database. Set `NEIGHBOURHOODS=off` to
+  disable lookups, or `OVERPASS_URL` to use another Overpass server. All SQL lives in one class to ease a move to PostgreSQL/PostGIS.
 - **Map** (`client/src/canvasMap.ts`): MapLibre GL with the free OpenFreeMap Positron style (no API key).
   Zoomed out, the canvas comes from server-rendered PNG tiles (one tile pixel = one cell at z13,
   nearest-neighbour overzoom). Zoomed in, the client loads 256×256-cell chunks for the viewport only,

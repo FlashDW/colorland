@@ -56,9 +56,9 @@ export function cellSizeMeters(lat: number, level: number) {
   return (40075016.686 / cellsPerSide(level)) * Math.cos((lat * Math.PI) / 180);
 }
 
-/** True when `target` is in the 3×3 block centred on `center`. */
-export function isWithinReach(center: Cell, target: Cell) {
-  return Math.abs(center.x - target.x) <= 1 && Math.abs(center.y - target.y) <= 1;
+/** True when `target` is in the (2r+1)×(2r+1) block centred on `center` (r = 3 → 7×7). */
+export function isWithinReach(center: Cell, target: Cell, radius: number) {
+  return Math.abs(center.x - target.x) <= radius && Math.abs(center.y - target.y) <= radius;
 }
 
 /** Chunks group CHUNK_SIZE × CHUNK_SIZE cells; they are the unit of loading and subscription. */

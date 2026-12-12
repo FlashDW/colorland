@@ -1,30 +1,50 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { io, type Socket } from 'socket.io-client';
-import { cellSizeMeters, gridToLngLat, lngLatToCell, type Cell } from '../../shared/grid';
-import type { Leaderboards, LocationStatus, PaintResult, PixelDTO, PlayerStats, ServerConfig } from '../../shared/protocol';
+import { cellSizeMeters, colorToHex, gridToLngLat, lngLatToCell, type Cell } from '../../shared/grid';
+import {
+  TEAM_COLORS,
+  TEAM_NAMES,
+  type CanvasId,
+  type EditTuple,
+  type Leaderboard,
+  type LocationStatus,
+  type PaintResult,
+  type PixelDTO,
+  type PlayerStats,
+  type ServerConfig,
+} from '../../shared/protocol';
 import { api, clearToken, getToken, setToken } from './api';
-import { CanvasMap, PAINT_MIN_ZOOM } from './canvasMap';
+import { CanvasMap, LIVE_MIN_ZOOM, PAINT_MIN_ZOOM } from './canvasMap';
 import { DevPanel } from './DevPanel';
-import { IconBoard, IconLocate, Logo } from './icons';
+import { IconBoard, IconClose, IconLocate, IconPause, IconPlay, IconReplay, Logo } from './icons';
 import { Onboarding } from './Onboarding';
 import { Palette } from './Palette';
-import { LeaderboardPanel, ProfilePanel } from './Panels';
+import { CANVAS_NAMES, LeaderboardPanel, ProfilePanel, TeamScore, type Scope } from './Panels';
 import { useLocation } from './useLocation';
 
 type Panel = null | { kind: 'leaderboard' } | { kind: 'profile'; username: string };
 type Toast = { id: number; text: string; tone: 'ok' | 'info' | 'error' };
+type Replay = { edits: EditTuple[]; truncated: boolean; pos: number; playing: boolean };
 
 const DEV_TOOLS = import.meta.env.DEV;
 const SIM_KEY = 'colorland.sim';
 const COLOR_KEY = 'colorland.color';
 const CUSTOM_KEY = 'colorland.custom';
+const CANVAS_KEY = 'colorland.canvas';
+const SCOPE_KEY = 'colorland.scope';
+/** Replays take 0.25 s per edit, between 4 and 12 seconds in total. */
+const replayMs = (edits: number) => Math.max(4000, Math.min(12_000, edits * 250));
 
 export function App() {
   const [config, setConfig] = useState<ServerConfig | null>(null);
   const [configError, setConfigError] = useState(false);
   const [token, setTok] = useState<string | null>(getToken());
   const [me, setMe] = useState<PlayerStats | null>(null);
-  const [board, setBoard] = useState<Leaderboards | null>(null);
+  const [world, setWorld] = useState<Record<CanvasId, Leaderboard | null>>({ free: null, battle: null });
+  const [nearby, setNearby] = useState<Leaderboard | null>(null);
+  const [nearbyState, setNearbyState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [scope, setScope] = useState<Scope>(() => (localStorage.getItem(SCOPE_KEY) as Scope) || 'nearby');
+  const [canvas, setCanvas] = useState<CanvasId>(() => (localStorage.getItem(CANVAS_KEY) === 'battle' ? 'battle' : 'free'));
   const [connected, setConnected] = useState(false);
   const [color, setColor] = useState(() => localStorage.getItem(COLOR_KEY) ?? '#e53935');
   const [custom, setCustom] = useState<string | null>(() => localStorage.getItem(CUSTOM_KEY));
@@ -33,6 +53,7 @@ export function App() {
   const [zoom, setZoom] = useState(2);
   const [reach, setReach] = useState<Cell | null>(null);
   const [reachError, setReachError] = useState('');
+  const [replay, setReplay] = useState<Replay | null>(null);
   const [sim, setSim] = useState<{ lat: number; lng: number } | null>(() => {
     if (!DEV_TOOLS) return null;
     const raw = sessionStorage.getItem(SIM_KEY);
@@ -41,6 +62,7 @@ export function App() {
 
   const devEnabled = DEV_TOOLS && !!config?.devLocationAllowed;
   const geo = useLocation(!!token, devEnabled ? sim : null);
+  const paintColor = canvas === 'battle' && me ? colorToHex(TEAM_COLORS[me.team]) : color;
 
   const mapEl = useRef<HTMLDivElement>(null);
   const cm = useRef<CanvasMap | null>(null);
@@ -49,13 +71,13 @@ export function App() {
   const flewHome = useRef(false);
 
   // Latest values for map callbacks.
-  const live = useRef({ reach, color, me, geo, reachError });
-  live.current = { reach, color, me, geo, reachError };
+  const live = useRef({ reach, paintColor, me, geo, reachError, canvas, replay });
+  live.current = { reach, paintColor, me, geo, reachError, canvas, replay };
 
   const say = useCallback((text: string, tone: Toast['tone'] = 'info') => setToast({ id: Date.now(), text, tone }), []);
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => setToast(null), toast.tone === 'error' ? 3200 : 2200);
+    const t = setTimeout(() => setToast(null), toast.tone === 'error' ? 3200 : 2400);
     return () => clearTimeout(t);
   }, [toast]);
 
@@ -64,35 +86,50 @@ export function App() {
     api.config().then(setConfig, () => setConfigError(true));
   }, []);
 
-  useEffect(() => {
-    if (!token) return;
-    api.me(token).then(setMe, (e: Error) => {
-      if (/Unknown player/.test(e.message)) {
-        clearToken();
-        setTok(null);
-      }
-    });
+  const signOut = useCallback(() => {
+    if (token) api.logout(token);
+    clearToken();
+    setTok(null);
+    setMe(null);
+    setPanel(null);
+    setReach(null);
+    flewHome.current = false;
   }, [token]);
 
   useEffect(() => {
-    localStorage.setItem(COLOR_KEY, color);
-    cm.current?.setColor(color);
-  }, [color]);
+    if (!token) return;
+    api.me(token).then(setMe, (e: Error) => {
+      if (/Unknown player/.test(e.message)) signOut();
+    });
+  }, [token]);
+
+  useEffect(() => localStorage.setItem(COLOR_KEY, color), [color]);
+  useEffect(() => cm.current?.setColor(paintColor), [paintColor]);
+  useEffect(() => localStorage.setItem(SCOPE_KEY, scope), [scope]);
+  useEffect(() => {
+    localStorage.setItem(CANVAS_KEY, canvas);
+    cm.current?.setCanvas(canvas);
+  }, [canvas]);
 
   // ---- map ----
   useEffect(() => {
     if (!config || !mapEl.current) return;
-    const m = new CanvasMap(mapEl.current, config, {
-      onZoom: setZoom,
-      onVisibleChunks: (keys) => {
-        subs.current = keys;
-        socket.current?.emit('subscribe', keys);
+    const m = new CanvasMap(
+      mapEl.current,
+      config,
+      {
+        onZoom: setZoom,
+        onVisibleChunks: (keys) => {
+          subs.current = keys;
+          socket.current?.emit('subscribe', { canvas: live.current.canvas, keys });
+        },
+        onCellClick: (cell, z) => handleCellClick(cell, z),
       },
-      onCellClick: (cell, z) => handleCellClick(cell, z),
-    });
+      live.current.canvas,
+    );
     cm.current = m;
     if (DEV_TOOLS) (window as unknown as { __colorland: CanvasMap }).__colorland = m; // for e2e tests
-    m.setColor(live.current.color);
+    m.setColor(live.current.paintColor);
     m.init().then(() => {
       if (live.current.reach) m.setReach(live.current.reach);
     });
@@ -109,19 +146,18 @@ export function App() {
     socket.current = s;
     s.on('connect', () => {
       setConnected(true);
-      if (subs.current.length) s.emit('subscribe', subs.current);
+      if (subs.current.length) s.emit('subscribe', { canvas: live.current.canvas, keys: subs.current });
     });
     s.on('disconnect', () => setConnected(false));
     s.on('connect_error', (e) => {
-      if (e.message === 'unauthorized') {
-        clearToken();
-        setTok(null);
-      }
+      if (e.message === 'unauthorized') signOut();
     });
-    s.on('pixel', (p: PixelDTO) => cm.current?.applyPixel(p));
-    s.on('me', setMe);
-    s.on('leaderboard', setBoard);
-    s.on('overview', ({ version }: { version: number }) => cm.current?.refreshOverview(version));
+    s.on('pixel', ({ canvas, pixel }: { canvas: CanvasId; pixel: PixelDTO }) => {
+      if (canvas === live.current.canvas) cm.current?.applyPixel(pixel);
+    });
+    s.on('me', (m: PlayerStats) => setMe((prev) => ({ ...m, hasPassword: m.hasPassword ?? prev?.hasPassword })));
+    s.on('leaderboard', (l: Leaderboard) => setWorld((w) => ({ ...w, [l.canvas]: l })));
+    s.on('overview', ({ canvas, version }: { canvas: CanvasId; version: number }) => cm.current?.refreshOverview(canvas, version));
     return () => {
       s.close();
       socket.current = null;
@@ -129,7 +165,12 @@ export function App() {
     };
   }, [token, config]);
 
-  // Report our position to the server, which decides which 9 pixels we may paint.
+  // Resubscribe to the right rooms when switching canvas.
+  useEffect(() => {
+    if (subs.current.length) socket.current?.emit('subscribe', { canvas, keys: subs.current });
+  }, [canvas]);
+
+  // Report our position to the server, which decides which pixels we may paint.
   const geoKey = geo.status === 'ok' ? `${geo.lat},${geo.lng},${geo.accuracy},${geo.simulated}` : geo.status;
   useEffect(() => {
     if (!connected || geo.status !== 'ok') {
@@ -159,15 +200,91 @@ export function App() {
     cm.current?.setReach(reach);
     if (reach && !flewHome.current && cm.current) {
       flewHome.current = true;
-      setTimeout(() => cm.current?.flyToCell(reach, 18.5), 300);
+      setTimeout(() => cm.current && cm.current.flyToCell(reach, cm.current.homeZoom()), 300);
     }
   }, [reach]);
 
-  // ---- painting ----
-  function handleCellClick(cell: Cell, z: number) {
-    const { reach, color, me, geo, reachError } = live.current;
+  // ---- local leaderboard + neighbourhood borders ----
+  const boardOpen = panel?.kind === 'leaderboard';
+  const nearbyKey = reach ? `${reach.x >> 6}:${reach.y >> 6}` : 'none';
+  useEffect(() => {
+    if (!boardOpen || scope !== 'nearby' || !cm.current) {
+      cm.current?.setBorders(null);
+      return;
+    }
+    const ctrl = new AbortController();
+    const load = () => {
+      const at = live.current.reach ?? cm.current?.centerCell();
+      if (!at) return;
+      api.nearbyLeaderboard(canvas, at.x, at.y, ctrl.signal).then(
+        (l) => {
+          setNearby(l);
+          setNearbyState('ready');
+          cm.current?.setBorders(l.borders ?? null);
+        },
+        (e: Error) => e.name !== 'AbortError' && setNearbyState('error'),
+      );
+    };
+    setNearbyState('loading');
+    load();
+    const t = setInterval(load, 10_000);
+    return () => {
+      ctrl.abort();
+      clearInterval(t);
+      cm.current?.setBorders(null);
+    };
+  }, [boardOpen, scope, canvas, nearbyKey]);
+
+  // ---- time-lapse ----
+  const startReplay = async () => {
     const m = cm.current;
     if (!m) return;
+    if (zoom < LIVE_MIN_ZOOM - 1.5) return say('Zoom in closer to replay an area.');
+    try {
+      const { edits, truncated } = await api.edits(canvas, m.visibleCells());
+      if (!edits.length) return say('Nothing has been painted here yet.');
+      setPanel(null);
+      m.startReplay(edits);
+      setReplay({ edits, truncated, pos: 0, playing: true });
+    } catch (e) {
+      say((e as Error).message, 'error');
+    }
+  };
+  const stopReplay = () => {
+    cm.current?.endReplay();
+    setReplay(null);
+  };
+  useEffect(() => {
+    if (!replay?.playing) return;
+    let raf = 0;
+    let last = performance.now();
+    const perMs = replay.edits.length / replayMs(replay.edits.length);
+    const tick = (now: number) => {
+      const dt = now - last;
+      last = now;
+      setReplay((r) => {
+        if (!r || !r.playing) return r;
+        const pos = Math.min(r.edits.length, r.pos + dt * perMs);
+        return { ...r, pos, playing: pos < r.edits.length };
+      });
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [replay?.playing, replay?.edits]);
+  const replayCount = replay ? Math.floor(replay.pos) : 0;
+  useEffect(() => {
+    if (replay) cm.current?.showReplay(replayCount);
+  }, [replayCount, replay?.edits]);
+  useEffect(() => {
+    if (replay) stopReplay();
+  }, [canvas]);
+
+  // ---- painting ----
+  function handleCellClick(cell: Cell, z: number) {
+    const { reach, paintColor, me, geo, reachError, canvas, replay } = live.current;
+    const m = cm.current;
+    if (!m || replay || !config) return;
     if (!reach) {
       if (!getToken()) return;
       if (geo.status === 'denied') say('Allow location access to paint the pixels around you.', 'error');
@@ -175,43 +292,41 @@ export function App() {
       else say('Still finding your location…');
       return;
     }
-    const inReach = Math.abs(cell.x - reach.x) <= 1 && Math.abs(cell.y - reach.y) <= 1;
+    const r = config.reachRadius;
+    const inReach = Math.abs(cell.x - reach.x) <= r && Math.abs(cell.y - reach.y) <= r;
     if (z < PAINT_MIN_ZOOM) {
       if (inReach || z < 12) {
-        m.flyToCell(reach, 18.5);
+        m.flyToCell(reach, m.homeZoom());
         say('Zoomed to your pixels');
       }
       return;
     }
     if (!inReach) {
       const p = m.getPixel(cell.x, cell.y);
-      say(
-        p?.owner
-          ? `Painted by ${p.owner}. Out of reach — you can paint the 9 squares around you.`
-          : 'Out of reach — you can paint the 9 squares around you.',
-      );
+      const who = p?.owner ? (canvas === 'battle' && p.team ? `Team ${TEAM_NAMES[p.team]} · ${p.owner}` : `Painted by ${p.owner}`) : '';
+      say(`${who ? who + '. ' : ''}Out of reach — you can paint the squares inside the outline.`);
       return;
     }
     const s = socket.current;
     if (!s?.connected) return say('Reconnecting…', 'error');
-    const value = parseInt(color.slice(1), 16);
+    const value = parseInt(paintColor.slice(1), 16);
     const prev = m.getPixel(cell.x, cell.y);
     // Optimistic: show it now (t = 0 so any real server update supersedes it).
-    m.applyPixel({ x: cell.x, y: cell.y, color: value, owner: me?.username ?? null, t: 0 }, true);
+    m.applyPixel({ x: cell.x, y: cell.y, color: value, owner: me?.username ?? null, team: me?.team, t: 0 }, true);
     m.flash(cell);
-    s.emit('paint', { x: cell.x, y: cell.y, color }, (r: PaintResult) => {
-      if (r.ok) {
-        m.applyPixel(r.pixel);
-        setMe(r.stats);
+    s.emit('paint', { canvas, x: cell.x, y: cell.y, color: paintColor }, (res: PaintResult) => {
+      if (res.ok) {
+        m.applyPixel(res.pixel, true);
+        setMe((prev) => ({ ...res.stats, hasPassword: prev?.hasPassword }));
       } else {
         m.restorePixel(cell.x, cell.y, prev);
-        say(r.error, 'error');
+        say(res.error, 'error');
       }
     });
   }
 
   const goHome = () => {
-    if (reach) cm.current?.flyToCell(reach, 18.5);
+    if (reach && cm.current) cm.current.flyToCell(reach, cm.current.homeZoom());
     else if (geo.status === 'denied') say('Allow location access to find your pixels.', 'error');
     else say(reachError || 'Still finding your location…');
   };
@@ -236,7 +351,7 @@ export function App() {
 
   // ---- status line ----
   let status: { text: string; action?: () => void } | null = null;
-  if (token && config) {
+  if (token && config && !replay) {
     if (geo.status === 'denied') status = { text: 'Location is off — allow it to paint' };
     else if (geo.status === 'unavailable') status = { text: 'Location unavailable on this device' };
     else if (!connected) status = { text: 'Connecting…' };
@@ -248,6 +363,7 @@ export function App() {
   }
 
   const pixelMeters = config && geo.status === 'ok' ? Math.round(cellSizeMeters(geo.lat, config.gridLevel)) : null;
+  const replayEdit = replay && replayCount > 0 ? replay.edits[replayCount - 1] : replay?.edits[0];
 
   if (configError) {
     return (
@@ -260,18 +376,31 @@ export function App() {
   }
 
   return (
-    <div className="app">
+    <div className={`app canvas-${canvas}`}>
       <div ref={mapEl} className="map" />
 
       <header className="topbar">
         <div className="brand">
           <Logo />
-          <span>Colorland</span>
+          <span className="hide-sm">Colorland</span>
+        </div>
+        <div className="canvas-toggle" role="tablist" aria-label="Canvas">
+          {(['free', 'battle'] as const).map((c) => (
+            <button key={c} role="tab" aria-selected={canvas === c} className={canvas === c ? 'active' : ''} onClick={() => setCanvas(c)}>
+              {c === 'battle' && me && <span className={`team-dot ${me.team}`} />}
+              {c === 'free' ? 'Free draw' : (
+                <>
+                  <span className="hide-sm">Competition</span>
+                  <span className="show-sm">Compete</span>
+                </>
+              )}
+            </button>
+          ))}
         </div>
         <div className="top-actions">
-          <button className="pill-btn" onClick={() => setPanel(panel?.kind === 'leaderboard' ? null : { kind: 'leaderboard' })} aria-label="Leaderboard">
+          <button className="pill-btn" onClick={() => setPanel(boardOpen ? null : { kind: 'leaderboard' })} aria-label="Leaderboard">
             <IconBoard />
-            <span className="hide-sm">Leaderboard</span>
+            <span className="hide-md">Leaderboard</span>
           </button>
           {me && (
             <button
@@ -279,9 +408,9 @@ export function App() {
               onClick={() => setPanel(panel?.kind === 'profile' && panel.username === me.username ? null : { kind: 'profile', username: me.username })}
               aria-label="Your profile"
             >
-              <span className="me-avatar">{me.username[0].toUpperCase()}</span>
-              <span className="me-name hide-sm">{me.username}</span>
-              <span className="me-count" title="Pixels owned">{me.owned.toLocaleString()}</span>
+              <span className={`me-avatar ${me.team}`}>{me.username[0].toUpperCase()}</span>
+              <span className="me-name hide-md">{me.username}</span>
+              <span className="me-count" title={`Pixels owned · ${CANVAS_NAMES[canvas]}`}>{me[canvas].owned.toLocaleString()}</span>
             </button>
           )}
         </div>
@@ -300,57 +429,109 @@ export function App() {
       )}
 
       <div className="bottom">
-        <div className="bottom-row">
-          {pixelMeters !== null && reach && zoom >= PAINT_MIN_ZOOM && (
-            <span className="scale-note">1 pixel ≈ {pixelMeters} m</span>
-          )}
-          <button className="icon-btn locate" onClick={goHome} aria-label="Go to your pixels" title="Go to your pixels">
-            <IconLocate />
-          </button>
-        </div>
-        <Palette
-          color={color}
-          custom={custom}
-          onPick={setColor}
-          onCustom={(c) => {
-            setCustom(c);
-            localStorage.setItem(CUSTOM_KEY, c);
-            setColor(c);
-          }}
-        />
+        {!replay && (
+          <div className="bottom-row">
+            {pixelMeters !== null && reach && zoom >= PAINT_MIN_ZOOM && <span className="scale-note">1 pixel ≈ {pixelMeters} m</span>}
+            <button className="icon-btn" onClick={startReplay} aria-label="Time-lapse" title="Time-lapse of this area">
+              <IconReplay />
+            </button>
+            <button className="icon-btn locate" onClick={goHome} aria-label="Go to your pixels" title="Go to your pixels">
+              <IconLocate />
+            </button>
+          </div>
+        )}
+        {replay ? (
+          <div className="replay-bar">
+            <button
+              className="icon-btn ghost"
+              aria-label={replay.playing ? 'Pause' : 'Play'}
+              onClick={() =>
+                setReplay((r) => r && { ...r, playing: !r.playing, pos: !r.playing && r.pos >= r.edits.length ? 0 : r.pos })
+              }
+            >
+              {replay.playing ? <IconPause /> : <IconPlay />}
+            </button>
+            <div className="replay-track">
+              <input
+                type="range"
+                min={0}
+                max={replay.edits.length}
+                value={replayCount}
+                aria-label="Time-lapse position"
+                onChange={(e) => setReplay((r) => r && { ...r, pos: Number(e.target.value), playing: false })}
+              />
+              <div className="replay-meta">
+                <span>{replayEdit ? new Date(replayEdit[3]).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : ''}</span>
+                <span>
+                  {replayCount.toLocaleString()} / {replay.edits.length.toLocaleString()} edits{replay.truncated ? ' (latest only)' : ''}
+                </span>
+              </div>
+            </div>
+            <button className="icon-btn ghost" aria-label="Close time-lapse" onClick={stopReplay}>
+              <IconClose />
+            </button>
+          </div>
+        ) : canvas === 'battle' && me ? (
+          <div className="team-bar">
+            <div className="team-bar-me">
+              <span className={`palette-chip team ${me.team}`} />
+              <span>
+                You paint for <b>Team {TEAM_NAMES[me.team]}</b>
+              </span>
+            </div>
+            {world.battle && <TeamScore teams={world.battle.teams} />}
+          </div>
+        ) : (
+          <Palette
+            color={color}
+            custom={custom}
+            onPick={setColor}
+            onCustom={(c) => {
+              setCustom(c);
+              localStorage.setItem(CUSTOM_KEY, c);
+              setColor(c);
+            }}
+          />
+        )}
       </div>
 
-      {devEnabled && token && (
-        <DevPanel
-          active={!!sim}
-          onToggle={(on) => (on ? simHere() : updateSim(null))}
-          onHere={simHere}
-          onStep={simStep}
-          cell={reach}
-        />
+      {devEnabled && token && !replay && (
+        <DevPanel active={!!sim} onToggle={(on) => (on ? simHere() : updateSim(null))} onHere={simHere} onStep={simStep} cell={reach} />
       )}
 
-      {panel?.kind === 'leaderboard' && (
+      {boardOpen && (
         <LeaderboardPanel
-          data={board}
+          canvas={canvas}
+          scope={scope}
+          onScope={setScope}
+          world={world[canvas]}
+          nearby={nearby?.canvas === canvas ? nearby : null}
+          nearbyState={nearbyState}
           me={me}
           onClose={() => setPanel(null)}
           onOpenPlayer={(u) => setPanel({ kind: 'profile', username: u })}
         />
       )}
       {panel?.kind === 'profile' && (
-        <ProfilePanel username={panel.username} me={me} players={board?.players} onClose={() => setPanel(null)} />
+        <ProfilePanel
+          username={panel.username}
+          me={me}
+          token={token}
+          players={world.free?.players}
+          onClose={() => setPanel(null)}
+          onSignOut={signOut}
+          onPasswordSet={() => setMe((m) => m && { ...m, hasPassword: true })}
+        />
       )}
 
       {!token && config && (
         <Onboarding
-          onDone={(_u, t) => {
-            setToken(t);
-            setTok(t);
+          onDone={(r) => {
+            setToken(r.token);
+            setTok(r.token);
           }}
         />
       )}
     </div>
   );
 }
-

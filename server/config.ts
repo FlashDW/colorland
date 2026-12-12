@@ -21,6 +21,12 @@ export const config = {
   locationTtlMs: Number(env.LOCATION_TTL_MS ?? 2 * 60_000),
   /** Faster apparent movement than this (m/s) is treated as spoofing and ignored. */
   maxSpeedMps: Number(env.MAX_SPEED_MPS ?? 120),
+  /** Players paint within this many cells of their own: 3 → a 7×7 block. */
+  reachRadius: Number(env.REACH_RADIUS ?? 3),
+  /** Fallback "nearby" leaderboard: a square this many cells either side (~13 km at 45°). */
+  nearbyRadius: Number(env.NEARBY_RADIUS ?? 1024),
+  /** Set NEIGHBOURHOODS=off to skip OpenStreetMap lookups and always use the radius. */
+  neighbourhoods: env.NEIGHBOURHOODS !== 'off',
   /** Simulated locations are a development tool and are always refused in production. */
   devLocationAllowed: !isProd && env.ALLOW_DEV_LOCATION !== 'false',
 };
