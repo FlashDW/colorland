@@ -705,8 +705,10 @@ export function createApp(opts: AppOptions) {
       }
       const cell = lngLatToCell(lng, lat, L);
       locations.set(socket.id, { lat, lng, cell, at: Date.now(), simulated });
-      // Look up the city and country here before the player paints (once per ~1 km tile).
+      // Look up the city and country here before the player paints (once per ~1 km tile), and the
+      // neighbourhoods around them before they open the map (once per ~30 km area).
       void places.ensure(cell.x, cell.y);
+      hoods.warmAround(lng, lat);
       reply({ ok: true, x: cell.x, y: cell.y });
     });
 

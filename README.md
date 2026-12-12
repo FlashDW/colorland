@@ -135,14 +135,17 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
   as each edit). Older databases are upgraded automatically on start.
 - **Neighbourhoods** (`server/neighbourhoods.ts`): boundaries are fetched from the free Overpass API
   the first time an area is asked about (by a player's location, or by looking at it on the map with
-  the local leaderboard open), then cached in the database. The public servers take ~40 s to answer
-  even a tiny query, so each query covers a whole lookup area (grid level 10, about 30 km across),
-  split into quarters if a server says it is too big; map views ask for the areas nearest the middle
-  first, at most three at a time. A city or town is used only where it has no neighbourhoods of its
-  own. Set `NEIGHBOURHOODS=off` to disable lookups. Queries go to the public Overpass servers one at a time, moving on to a mirror
-  when one is busy; when every server is busy they are tried again after 5, 15 and 45 seconds, and a
-  failed area waits from one minute up to 30 minutes before it is asked about again. `OVERPASS_URL`
-  (one URL or a comma-separated list) overrides them. All SQL lives in one class to ease a move to
+  the local leaderboard open), then cached in the database. The public servers take 10–40 s to
+  answer even a tiny query, so each query covers a whole lookup area (grid level 10, about 30 km
+  across), split into quarters if a server says it is too big. Lookups run on several servers at
+  once (two on overpass-api.de, one on each mirror), each going to the free server that has been
+  answering fastest; a busy server rests for 5, 15, then 45 s while the others carry on. Map views
+  ask for the areas nearest the middle first, at most four at a time, and the areas around each
+  player are looked up in the background as soon as their location arrives, so their own
+  surroundings are usually ready before they open the map. A city or town is used only where it
+  has no neighbourhoods of its own. A failed area waits from one minute up to 30 minutes before it
+  is asked about again. Set `NEIGHBOURHOODS=off` to disable lookups; `OVERPASS_URL` (one URL or a
+  comma-separated list) replaces the public servers. All SQL lives in one class to ease a move to
   PostgreSQL/PostGIS. `/api/areas` returns the simplified outlines in the map view (zoom in to about
   0.8° across), skipping areas that are almost entirely split into smaller ones.
 - **Cities and countries** (`server/places.ts`): the map is cut into tiles of about 1 km; the first

@@ -34,6 +34,10 @@ export type HoodProvider = (bbox: BBox) => Promise<Hood[]>;
 /** Lookup areas: one query each, split into quarters (down to the smallest level) when too big. */
 const TILE_LEVEL = 10;
 const SMALLEST_TILE_LEVEL = 12;
+/** Lookups a map view keeps going at once (about as many as the servers run in parallel). */
+const VIEW_LOOKUPS = 4;
+/** Lookups started in the background around players, only while fewer than this many are running. */
+const WARM_LOOKUPS = 2;
 /** Bumped when the query changes, so areas looked up with an older query are fetched again. */
 const QUERY_VERSION = 2;
 /** After a failed lookup, a tile waits this long before it is tried again, doubling each time (to 30 min). */
@@ -284,50 +288,104 @@ out geom;`;
   return parseOverpass(json as Parameters<typeof parseOverpass>[0]);
 }
 
+/** One public Overpass server, as the lookups see it. */
+interface OverpassServer {
+  url: string;
+  host: string;
+  /** Lookups we run there at once: the main server allows two per visitor, mirrors get one. */
+  slots: number;
+  active: number;
+  /** After a busy answer, not asked again until then (longer after each busy answer in a row). */
+  restUntil: number;
+  busyInARow: number;
+  /** How long it usually takes to answer (ms), learnt from its answers; null until it has answered. */
+  typicalMs: number | null;
+}
+
 /**
- * Looks neighbourhoods up on OpenStreetMap's Overpass API, one query at a time (the public
- * servers allow only a couple per visitor), moving on to the next server when one is busy.
- * OVERPASS_URL may name one server or a comma-separated list.
+ * Looks neighbourhoods up on OpenStreetMap's public Overpass servers. Several lookups run at once,
+ * spread over the servers (each answers in ~10–40 s however small the query, so one at a time
+ * left whole map views waiting minutes). Each lookup goes to the free server that usually answers
+ * fastest (untried ones get a turn); a busy server rests for a while (5 s, 15 s, 45 s…) while
+ * the others carry on, and a lookup gives up once every server has been busy for it repeatedly
+ * (`backoffMs.length + 1` times each). A server saying the area is too big ends the lookup at
+ * once (the caller asks for quarters). OVERPASS_URL may name one server or a comma-separated list.
  */
 export function overpassProvider(
   urls = process.env.OVERPASS_URL?.split(',').map((u) => u.trim()).filter(Boolean) ?? OVERPASS_SERVERS,
   backoffMs = BUSY_BACKOFF_MS,
 ): HoodProvider {
-  let preferred = 0;
-  let queue: Promise<unknown> = Promise.resolve();
-  return (bbox) => {
+  const servers: OverpassServer[] = urls.map((url, _, all) => {
+    const u = new URL(url);
+    // Named by host in the logs, or host and path when several share a host.
+    const host = all.filter((o) => new URL(o).host === u.host).length > 1 ? u.host + u.pathname : u.host;
+    return { url, host, slots: u.host === 'overpass-api.de' ? 2 : 1, active: 0, restUntil: 0, busyInARow: 0, typicalMs: null };
+  });
+  // Lookups waiting for a free server: woken whenever one frees up.
+  const waiting = new Set<() => void>();
+  const wake = () => [...waiting].forEach((w) => w());
+  // Quickest first; a server not heard from yet counts as fairly quick, so it gets tried.
+  const expected = (s: OverpassServer) => s.typicalMs ?? 20_000 + servers.indexOf(s);
+
+  return async (bbox) => {
     const where = `${((bbox.north + bbox.south) / 2).toFixed(2)}, ${((bbox.east + bbox.west) / 2).toFixed(2)}`;
-    const run = async () => {
-      let errors: string[] = [];
-      let tooBig = false;
-      for (let round = 0; ; round++) {
-        let busy = false;
-        errors = [];
-        for (let i = 0; i < urls.length; i++) {
-          const k = (preferred + i) % urls.length;
-          try {
-            const started = Date.now();
-            const hoods = await queryOverpass(urls[k], bbox);
-            preferred = k;
-            console.log(`[neighbourhoods] ${hoods.length} areas around ${where} from ${new URL(urls[k]).host} (${((Date.now() - started) / 1000).toFixed(1)} s)`);
-            return hoods;
-          } catch (e) {
-            busy ||= e instanceof BusyError || (e as Error).name === 'TimeoutError';
-            tooBig ||= e instanceof TooBigError;
-            errors.push(`${new URL(urls[k]).host}: ${(e as Error).message}`);
-          }
-        }
-        // Every server failed. If any was only busy, wait (longer each time) and try them all again,
-        // unless one said the area is too big: then the caller asks for smaller ones instead.
-        if (!busy || tooBig || round >= backoffMs.length) break;
-        console.log(`[neighbourhoods] servers busy around ${where}; trying again in ${backoffMs[round] / 1000} s`);
-        await new Promise((r) => setTimeout(r, backoffMs[round]));
+    const begun = Date.now();
+    const errors = new Map<string, string>();
+    const busyFor = new Map<OverpassServer, number>();
+    const ruledOut = new Set<OverpassServer>();
+    for (;;) {
+      const usable = servers.filter((s) => !ruledOut.has(s));
+      if (!usable.length) break;
+      const now = Date.now();
+      const free = usable.filter((s) => s.active < s.slots && s.restUntil <= now).sort((a, b) => expected(a) - expected(b));
+      if (!free.length) {
+        // Wait for a server to free up or finish resting.
+        const restEnds = usable.filter((s) => s.restUntil > now).map((s) => s.restUntil - now);
+        await new Promise<void>((resolve) => {
+          const done = () => {
+            clearTimeout(timer);
+            waiting.delete(done);
+            resolve();
+          };
+          const timer = setTimeout(done, restEnds.length ? Math.min(...restEnds) : 60_000);
+          waiting.add(done);
+        });
+        continue;
       }
-      throw tooBig ? new TooBigError(errors.join('; ')) : new Error(errors.join('; '));
-    };
-    const job = queue.then(run, run);
-    queue = job.catch(() => {});
-    return job;
+      const s = free[0];
+      s.active++;
+      const started = Date.now();
+      try {
+        const hoods = await queryOverpass(s.url, bbox);
+        const ms = Date.now() - started;
+        s.typicalMs = s.typicalMs === null ? ms : Math.round(s.typicalMs * 0.6 + ms * 0.4);
+        s.busyInARow = 0;
+        const all = Date.now() - begun;
+        console.log(
+          `[neighbourhoods] ${hoods.length} areas around ${where} from ${s.host} (${(ms / 1000).toFixed(1)} s${all - ms > 1000 ? `; ${Math.round(all / 1000)} s in all` : ''})`,
+        );
+        return hoods;
+      } catch (e) {
+        const err = e as Error;
+        errors.set(s.host, err.message);
+        if (e instanceof TooBigError) throw new TooBigError(`${s.host}: ${err.message}`);
+        if (e instanceof BusyError || err.name === 'TimeoutError') {
+          s.busyInARow++;
+          const rest = backoffMs[Math.min(s.busyInARow, backoffMs.length) - 1] ?? 0;
+          s.restUntil = Date.now() + rest;
+          const times = (busyFor.get(s) ?? 0) + 1;
+          busyFor.set(s, times);
+          if (times > backoffMs.length) ruledOut.add(s);
+          console.log(`[neighbourhoods] ${s.host} is busy (around ${where}); asking it again in ${Math.round(rest / 1000)} s at the earliest`);
+        } else {
+          ruledOut.add(s); // a real error: another server may still answer
+        }
+      } finally {
+        s.active--;
+        wake();
+      }
+    }
+    throw new Error([...errors].map(([host, why]) => `${host}: ${why}`).join('; '));
   };
 }
 
@@ -501,6 +559,7 @@ export class Neighbourhoods {
       this.ensure(lng, lat),
       new Promise((r) => (timer = setTimeout(r, waitMs))),
     ]).finally(() => clearTimeout(timer));
+    this.warmAround(lng, lat);
     const here = this.store
       .hoodsAt(lng, lat)
       .map(this.parse)
@@ -509,6 +568,17 @@ export class Neighbourhoods {
     const shown = here.find((h) => !this.isHidden(h));
     if (shown || !here.length) return shown ?? null;
     return this.nearest(lng, lat, 1000) ?? here.find((h) => tierOf(h.kind) === 'hood') ?? null;
+  }
+
+  /**
+   * Looks up the lookup areas around a player in the background, while the servers are not busy
+   * with views, so their surroundings are usually ready before anyone opens the map there.
+   */
+  warmAround(lng: number, lat: number) {
+    if (!this.provider || this.inFlight.size >= WARM_LOOKUPS) return;
+    const dLng = 360 / 2 ** TILE_LEVEL;
+    const dLat = dLng * Math.cos((lat * Math.PI) / 180);
+    this.prefetch(lng - dLng, lat - dLat, lng + dLng, lat + dLat, WARM_LOOKUPS);
   }
 
   /** The closest area shown on the map within `maxMetres` of a point. */
@@ -539,10 +609,11 @@ export class Neighbourhoods {
 
   /**
    * Starts looking up the lookup areas a map view touches, nearest the middle first, keeping at
-   * most `maxActive` lookups going (the rest start on later calls, as the client asks again).
+   * most `maxActive` lookups going (the rest start on later calls, as the client asks again, so a
+   * view the player has moved on from does not hold up the one they are looking at).
    * `pending`: some are still to come; `failed`: some could not be looked up just now.
    */
-  prefetch(west: number, south: number, east: number, north: number, maxActive = 3): { pending: boolean; failed: boolean } {
+  prefetch(west: number, south: number, east: number, north: number, maxActive = VIEW_LOOKUPS): { pending: boolean; failed: boolean } {
     if (!this.provider) return { pending: false, failed: false };
     const a = lngLatToCell(west, north, TILE_LEVEL);
     const b = lngLatToCell(east, south, TILE_LEVEL);

@@ -22,9 +22,9 @@ const home = lngLatToCell(LNG, LAT, LEVEL);
 // A fake neighbourhood source: a small square around `home` and one next to it.
 const square = (id: string, name: string, w: number, s: number, e: number, n: number) =>
   makeHood(id, name, 'neighbourhood', [[[w, s], [e, s], [e, n], [w, n], [w, s]]])!;
-let providerCalls = 0;
-const fakeProvider = async (): Promise<Hood[]> => {
-  providerCalls++;
+const providerAsked: { south: number; west: number; north: number; east: number }[] = [];
+const fakeProvider = async (b: (typeof providerAsked)[number]): Promise<Hood[]> => {
+  providerAsked.push(b);
   return [
     square('r1', 'Gros-Caillou', LNG - 0.003, LAT - 0.003, LNG + 0.003, LAT + 0.003),
     square('r2', 'Grenelle', LNG + 0.003, LAT - 0.003, LNG + 0.009, LAT + 0.003),
@@ -307,13 +307,14 @@ test('competition canvas is separate and always paints in your team colour', asy
 test('local leaderboard uses the real neighbourhood boundary, looked up once', async () => {
   const a = await joinGame(alice);
   await locate(a, LAT, LNG);
-  const callsBefore = providerCalls;
+  const callsBefore = providerAsked.length;
   const local = await board(`canvas=free&scope=nearby&x=${home.x}&y=${home.y}`);
   assert.equal(local.area?.name, 'Gros-Caillou');
   assert.deepEqual(local.entries.map((e) => [e.username, e.value]), [['alice', 46], ['bob', 3]]);
   assert.equal(local.area?.id, 'r1');
   await board(`canvas=free&scope=nearby&x=${home.x}&y=${home.y}`);
-  assert.ok(providerCalls - callsBefore <= 1, 'boundaries are cached');
+  const homeLookups = providerAsked.slice(callsBefore).filter((b) => b.west <= LNG && LNG <= b.east && b.south <= LAT && LAT <= b.north);
+  assert.ok(homeLookups.length <= 1, 'boundaries are cached (only the areas around are looked up in the background)');
   // A pixel just over the border into Grenelle counts there, not in Gros-Caillou.
   const g = lngLatToCell(LNG + 0.005, LAT, LEVEL);
   const grenelle = await board(`canvas=free&scope=nearby&x=${g.x}&y=${g.y}`);
@@ -721,20 +722,23 @@ test('neighbourhoods are looked up a whole city at a time, nearest the middle of
   await release();
   await found;
   assert.equal(hoods.status(P.lng, P.lat), 'ready');
+  await new Promise((r) => setTimeout(r, 10)); // the areas around it, looked up in the background (too big)
+  assert.ok(asked.length > 2, 'the areas around a player are looked up too');
+  await release();
 
-  // A map view of several lookup areas: at most three at a time, the middle first.
+  // A map view of several lookup areas: at most four at a time, the middle first.
   asked.length = 0;
   const view = { w: -80.6, s: 40.2, e: -79.4, n: 40.7 }; // ~4 × 2 lookup areas around Pittsburgh
   const inside = (q: (typeof asked)[number], lng: number, lat: number) => q.west <= lng && lng <= q.east && q.south <= lat && lat <= q.north;
   const first = hoods.prefetch(view.w, view.s, view.e, view.n);
   assert.deepEqual(first, { pending: true, failed: false });
-  assert.equal(asked.length, 3, 'three lookups at once');
+  assert.equal(asked.length, 4, 'four lookups at once');
   assert.ok(inside(asked[0], -80, 40.45), 'the middle first');
   await new Promise((r) => setTimeout(r, 10)); // all three too big
-  // Asked again (as the map does while loading): their quarters, still three at a time, middle first.
+  // Asked again (as the map does while loading): their quarters, still four at a time, middle first.
   asked.length = 0;
   assert.deepEqual(hoods.prefetch(view.w, view.s, view.e, view.n), { pending: true, failed: false });
-  assert.equal(asked.length, 3);
+  assert.equal(asked.length, 4);
   assert.ok(asked.every((q) => q.east - q.west < 0.2));
   assert.ok(inside(asked[0], -80, 40.45), 'the quarter in the middle first');
   await release();
@@ -744,16 +748,20 @@ test('neighbourhoods are looked up a whole city at a time, nearest the middle of
   const old = new Store(join(dir, 'older-lookups.db'));
   const c = lngLatToCell(-79.92, 40.44, 12);
   old.saveHoods(`v2:12:${c.x}:${c.y}`, [makeHood('r9', 'Squirrel Hill North', 'neighbourhood', [[[-79.93, 40.43], [-79.91, 40.43], [-79.91, 40.45], [-79.93, 40.45], [-79.93, 40.43]]])!]);
-  let calls = 0;
-  const legacy = new Neighbourhoods(old, async () => (calls++, []), 2000);
+  // (Lookups never answer here: the leaderboard must not wait for one.)
+  const legacy = new Neighbourhoods(old, () => new Promise<Hood[]>(() => {}), 2000);
+  const t = Date.now();
   assert.equal((await legacy.at(-79.92, 40.44))?.name, 'Squirrel Hill North');
-  assert.equal(calls, 0, 'no new lookup needed');
+  assert.ok(Date.now() - t < 500, 'no wait for a new lookup');
   old.close();
 });
 
-test('neighbourhood lookups move on to another Overpass server when one is busy, and retry later', async () => {
+test('neighbourhood lookups run on several Overpass servers at once, the quickest first, resting busy ones', async () => {
   const hits: string[] = [];
   let flaky = 0;
+  const open: Record<string, number> = {};
+  let mostAtOnce = 0;
+  let mostOnOne = 0;
   const good = { elements: [{
     type: 'way', id: 1, tags: { place: 'neighbourhood', name: 'Shadyside' },
     geometry: [{ lat: 0, lon: 0 }, { lat: 0, lon: 0.01 }, { lat: 0.01, lon: 0.01 }, { lat: 0, lon: 0 }],
@@ -762,12 +770,13 @@ test('neighbourhood lookups move on to another Overpass server when one is busy,
 <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">
 <html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en" lang="en"><head><title>OSM3S Response</title></head>
 <body><p><strong style="color:#FF0000">Error</strong>: runtime error: open64: 0 Success /osm3s_osm_base Dispatcher_Client::request_read_and_idx::rate_limited. Please check /api/status for the quota of your IP address. </p></body></html>`;
-  const answers: Record<string, () => [number, string]> = {
+  const answers: Record<string, () => [number, string, number?]> = {
     busy: () => [429, '{}'],
     capacity: () => [502, '# 502 Gateway Timeout\n\nThis Overpass API server is currently at capacity. All query workers are busy\nand the request queue is full.'],
     xml: () => [200, xmlError],
     partial: () => [200, JSON.stringify({ remark: 'runtime error: Query timed out in "query" at line 3', elements: [] })],
-    good: () => [200, JSON.stringify(good)],
+    good: () => [200, JSON.stringify(good), 30],
+    slow: () => [200, JSON.stringify(good), 150],
     // Busy twice, then fine.
     flaky: () => (++flaky <= 2 ? [502, 'at capacity'] : [200, JSON.stringify(good)]),
     broken: () => [400, '<p><strong>Error</strong>: line 2: parse error: unknown query</p>'],
@@ -775,24 +784,41 @@ test('neighbourhood lookups move on to another Overpass server when one is busy,
   const server = createServer((req, res) => {
     const name = req.url!.slice(1);
     hits.push(name);
-    const [status, body] = answers[name]();
-    res.writeHead(status, { 'content-type': body.startsWith('<') ? 'text/html' : 'application/json' }).end(body);
+    open[name] = (open[name] ?? 0) + 1;
+    mostOnOne = Math.max(mostOnOne, open[name]);
+    mostAtOnce = Math.max(mostAtOnce, Object.values(open).reduce((a, b) => a + b, 0));
+    const [status, body, delay = 0] = answers[name]();
+    setTimeout(() => {
+      open[name]--;
+      res.writeHead(status, { 'content-type': body.startsWith('<') ? 'text/html' : 'application/json' }).end(body);
+    }, delay);
   });
   await new Promise<void>((r) => server.listen(0, r));
   const base = `http://localhost:${(server.address() as { port: number }).port}`;
   const bbox = { south: 0, west: 0, north: 1, east: 1 };
+  const count = (name: string) => hits.filter((h) => h === name).length;
   try {
-    const lookup = overpassProvider([`${base}/busy`, `${base}/partial`, `${base}/good`], [10]);
-    const [a, b] = await Promise.all([lookup(bbox), lookup(bbox)]);
-    assert.equal(a[0].name, 'Shadyside');
-    assert.equal(b[0].name, 'Shadyside');
-    assert.deepEqual(hits, ['busy', 'partial', 'good', 'good'], 'one at a time; then the working server first');
+    // Three lookups at once over two servers: both servers work at the same time, one lookup each.
+    const lookup = overpassProvider([`${base}/slow`, `${base}/good`], [10]);
+    const found = await Promise.all([lookup(bbox), lookup(bbox), lookup(bbox)]);
+    assert.ok(found.every((f) => f[0].name === 'Shadyside'));
+    assert.equal(mostAtOnce, 2, 'both servers at once');
+    assert.equal(mostOnOne, 1, 'one lookup per server at a time');
+    // It has learnt which one answers faster.
+    hits.length = 0;
+    await lookup(bbox);
+    assert.deepEqual(hits, ['good'], 'the quicker server first');
 
-    // Every server busy: wait, then try them all again.
+    // A busy server rests while another one answers.
+    hits.length = 0;
+    assert.equal((await overpassProvider([`${base}/capacity`, `${base}/good`], [10])(bbox))[0].name, 'Shadyside');
+    assert.deepEqual(hits, ['capacity', 'good']);
+
+    // Every server busy: each is asked again after resting, until one answers.
     hits.length = 0;
     const hoods = await overpassProvider([`${base}/capacity`, `${base}/flaky`], [10, 10, 10])(bbox);
     assert.equal(hoods[0].name, 'Shadyside');
-    assert.deepEqual(hits, ['capacity', 'flaky', 'capacity', 'flaky', 'capacity', 'flaky']);
+    assert.equal(count('flaky'), 3, 'busy twice, then it answered');
 
     // Still busy after every retry: give up, saying what each server said.
     hits.length = 0;
@@ -800,11 +826,15 @@ test('neighbourhood lookups move on to another Overpass server when one is busy,
       overpassProvider([`${base}/capacity`, `${base}/xml`], [10, 10])(bbox),
       (e: Error) => /HTTP 502: .*at capacity/.test(e.message) && /rate_limited/.test(e.message) && !/<|DOCTYPE/.test(e.message),
     );
-    assert.equal(hits.length, 6, 'three rounds');
+    assert.deepEqual([count('capacity'), count('xml')], [3, 3], 'each server three times');
     // A real error (not busy) is not retried.
     hits.length = 0;
     await assert.rejects(overpassProvider([`${base}/broken`], [10, 10])(bbox), /HTTP 400: line 2: parse error/);
     assert.equal(hits.length, 1);
+    // Too big for one query: said at once, so the caller can ask for quarters.
+    hits.length = 0;
+    await assert.rejects(overpassProvider([`${base}/partial`, `${base}/good`], [10])(bbox), (e: Error) => e instanceof TooBigError);
+    assert.deepEqual(hits, ['partial']);
   } finally {
     server.close();
   }
