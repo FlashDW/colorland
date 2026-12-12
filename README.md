@@ -1,5 +1,7 @@
 # Colorland
 
+> **Disclaimer:** This project was made using AI. The code was written with Claude Code, Anthropic's AI coding assistant.
+
 One persistent pixel canvas covering the whole planet. Every geographic grid cell is a pixel.
 You can paint the pixel you're standing in and its 8 neighbours — nothing else. No cooldowns,
 no limits: anyone can overwrite anyone, and the latest edit wins.
