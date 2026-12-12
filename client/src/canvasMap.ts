@@ -18,6 +18,8 @@ import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 
 setWorkerUrl(workerUrl);
 
+/** The heat map shows where people paint while pixels are too small to see, fading out by this zoom. */
+const HEAT_MAX_ZOOM = 15;
 /** Below this map zoom the canvas is drawn from server-rendered overview tiles only. */
 export const LIVE_MIN_ZOOM = 13.5;
 /** Painting needs at least this zoom so that taps land on the intended pixel. */
@@ -36,7 +38,10 @@ type FC = GeoJSON.FeatureCollection;
 const fc = (features: GeoJSON.Feature[] = []): FC => ({ type: 'FeatureCollection', features });
 
 export interface CanvasMapEvents {
+  /** A click or tap on a cell you cannot paint right now (out of reach, zoomed out, no location). */
   onCellClick: (cell: Cell, zoom: number) => void;
+  /** Paint this cell: a press inside your reach, or a cell crossed while dragging (`dragging`). */
+  onPaintCell: (cell: Cell, dragging: boolean) => void;
   onZoom: (zoom: number) => void;
   onVisibleChunks: (keys: string[]) => void;
 }
@@ -88,6 +93,7 @@ export class CanvasMap {
     for (const c of this.loading.values()) c.abort();
     this.loading.clear();
     this.chunks.clear();
+    this.heatArea = null;
     this.visible = [];
     if (!this.ready) return;
     this.bumpOverview();
@@ -103,8 +109,10 @@ export class CanvasMap {
     for (const c of this.loading.values()) c.abort();
     this.loading.clear();
     this.chunks.clear();
+    this.heatArea = null;
     this.visible = [];
     if (!this.ready) return;
+    (this.map.getSource('heat') as GeoJSONSource).setData(fc());
     this.bumpOverview();
     (this.map.getSource('overview') as RasterTileSource).setTiles([this.tileUrl()]);
     this.queueRender();
@@ -135,11 +143,7 @@ export class CanvasMap {
     this.ready = true;
     this.map.on('moveend', () => this.updateViewport());
     this.map.on('zoom', () => this.ev.onZoom(this.map.getZoom()));
-    this.map.on('click', (e) => {
-      this.ev.onCellClick(lngLatToCell(e.lngLat.lng, e.lngLat.lat, this.level), this.map.getZoom());
-    });
-    this.map.on('mousemove', (e) => this.updateHover(lngLatToCell(e.lngLat.lng, e.lngLat.lat, this.level)));
-    this.map.on('mouseout', () => this.updateHover(null));
+    this.bindGestures();
     this.updateViewport();
     this.ev.onZoom(this.map.getZoom());
     this.setReach(this.reach);
@@ -159,6 +163,31 @@ export class CanvasMap {
         'fill-color': '#ffffff',
         'fill-antialias': false,
         'fill-opacity': ['interpolate', ['linear'], ['zoom'], 3, 0.05, 12, 0.3, 16, 0.5, 19, 0.58],
+      },
+    });
+    // Under the overview tiles: where the pixel art is big enough to see, it draws over the glow.
+    m.addSource('heat', { type: 'geojson', data: fc() });
+    m.addLayer({
+      id: 'heat',
+      type: 'heatmap',
+      source: 'heat',
+      maxzoom: HEAT_MAX_ZOOM,
+      paint: {
+        // n = painted pixels in the block (blocks are ~10 screen px, so they hold more when zoomed
+        // out). Weighted by log n: a lone pixel is a soft yellow glow, a few dozen go orange-red,
+        // only hundreds go purple.
+        'heatmap-weight': ['interpolate', ['linear'], ['ln', ['get', 'n']], 0, 0.3, Math.log(1000), 1.35],
+        'heatmap-intensity': ['interpolate', ['linear'], ['zoom'], 0, 1, 9, 1.3, 14, 1.8],
+        'heatmap-radius': ['interpolate', ['linear'], ['zoom'], 0, 14, 9, 24, 14, 34],
+        'heatmap-opacity': ['interpolate', ['linear'], ['zoom'], 12, 0.85, HEAT_MAX_ZOOM, 0],
+        'heatmap-color': [
+          'interpolate', ['linear'], ['heatmap-density'],
+          0, 'rgba(255, 214, 53, 0)',
+          0.12, 'rgba(255, 214, 53, 0.55)',
+          0.35, 'rgba(255, 143, 0, 0.75)',
+          0.65, 'rgba(229, 57, 53, 0.85)',
+          1, 'rgba(142, 36, 170, 0.85)',
+        ],
       },
     });
     m.addSource('overview', {
@@ -286,6 +315,8 @@ export class CanvasMap {
   /** The server tells us when overview tiles changed; reload only while they're on screen. */
   refreshOverview(canvas: CanvasId) {
     if (canvas !== this.canvas) return;
+    if (this.ready && this.map.getZoom() < HEAT_MAX_ZOOM) this.updateHeat(true);
+    else this.heatArea = null; // reload when zooming back out
     this.pendingOverview = true;
     this.maybeReloadOverview();
   }
@@ -297,11 +328,63 @@ export class CanvasMap {
     (this.map.getSource('overview') as RasterTileSource).setTiles([this.tileUrl()]);
   }
 
+  // ---------- heat map ----------
+  private heatArea: { canvas: CanvasId; level: number; x0: number; y0: number; x1: number; y1: number } | null = null;
+  private heatCtrl: AbortController | null = null;
+
+  /** Loads pixel counts for the view (plus a screen of margin) at a block size that suits the zoom. */
+  private updateHeat(force = false) {
+    if (!this.ready) return;
+    const z = this.map.getZoom();
+    if (z >= HEAT_MAX_ZOOM) return; // invisible up here; refreshed when zooming back out
+    // Blocks of roughly 10 screen pixels: a level-k block is 512·2^(z-k) px wide.
+    const level = Math.max(4, Math.min(this.level - 3, Math.round(z + 5.5)));
+    const shift = this.level - level;
+    const max = 2 ** this.level - 1;
+    const clamp = (v: number) => Math.max(0, Math.min(max, v));
+    const b = this.map.getBounds();
+    const nw = lngLatToCell(b.getWest(), b.getNorth(), this.level);
+    const se = lngLatToCell(b.getEast(), b.getSouth(), this.level);
+    const a = this.heatArea;
+    if (
+      !force && a && a.canvas === this.canvas && a.level === level &&
+      clamp(nw.x) >= a.x0 && clamp(nw.y) >= a.y0 && clamp(se.x) <= a.x1 && clamp(se.y) <= a.y1
+    ) {
+      return;
+    }
+    const w = se.x - nw.x;
+    const h = se.y - nw.y;
+    const area = { canvas: this.canvas, level, x0: clamp(nw.x - w), y0: clamp(nw.y - h), x1: clamp(se.x + w), y1: clamp(se.y + h) };
+    this.heatArea = area;
+    this.heatCtrl?.abort();
+    const ctrl = new AbortController();
+    this.heatCtrl = ctrl;
+    api.heat(area.canvas, level, area, ctrl.signal).then(
+      ({ cells }) => {
+        if (ctrl.signal.aborted || area.canvas !== this.canvas || !this.ready) return;
+        const size = 2 ** shift;
+        const features: GeoJSON.Feature[] = [];
+        for (let i = 0; i < cells.length; i += 3) {
+          features.push({
+            type: 'Feature',
+            properties: { n: cells[i + 2] },
+            geometry: { type: 'Point', coordinates: gridToLngLat((cells[i] + 0.5) * size, (cells[i + 1] + 0.5) * size, this.level) },
+          });
+        }
+        (this.map.getSource('heat') as GeoJSONSource).setData(fc(features));
+      },
+      () => {
+        if (this.heatArea === area) this.heatArea = null; // try again on the next move
+      },
+    );
+  }
+
   // ---------- live pixel chunks ----------
   private updateViewport() {
     if (!this.ready) return;
     const z = this.map.getZoom();
     this.maybeReloadOverview();
+    this.updateHeat();
     this.updateGrid(z);
     if (z < LIVE_MIN_ZOOM) {
       this.setVisible([]);
@@ -472,9 +555,7 @@ export class CanvasMap {
   private hoverKey = '';
   private updateHover(cell: Cell | null) {
     if (!this.ready) return;
-    const ok =
-      cell && this.reach && this.map.getZoom() >= PAINT_MIN_ZOOM &&
-      Math.abs(cell.x - this.reach.x) <= this.radius && Math.abs(cell.y - this.reach.y) <= this.radius;
+    const ok = this.paintable(cell);
     const key = ok ? `${cell!.x}:${cell!.y}:${this.color}` : '';
     this.map.getCanvas().style.cursor = ok ? 'pointer' : '';
     if (key === this.hoverKey) return;
@@ -505,6 +586,155 @@ export class CanvasMap {
     this.flashTimer = requestAnimationFrame(tick);
   }
 
+  // ---------- painting gestures and zoom taps ----------
+  //
+  // A press inside your reach paints, and dragging from there paints every cell it crosses (the map
+  // does not move). Pressing anywhere else moves the map as usual; two fingers always pinch/move.
+  // Double-click / double-tap zooms in only until your square fills most of the screen, and never
+  // when the taps land on pixels you can paint (tapping fast to paint used to zoom in).
+  private gesture: { last: Cell; pending: Cell | null } | null = null;
+  private touchStart: { t: number; x: number; y: number; moved: boolean } | null = null;
+  private lastTap: { t: number; x: number; y: number } | null = null;
+  private lastTouchAt = 0;
+  private replaying = false;
+
+  private cellAt(ll: { lng: number; lat: number }) {
+    return lngLatToCell(ll.lng, ll.lat, this.level);
+  }
+
+  private paintable(cell: Cell | null): cell is Cell {
+    return (
+      !!cell && !!this.reach && !this.replaying && this.map.getZoom() >= PAINT_MIN_ZOOM &&
+      Math.abs(cell.x - this.reach.x) <= this.radius && Math.abs(cell.y - this.reach.y) <= this.radius
+    );
+  }
+
+  private endGesture = () => {
+    this.gesture = null;
+  };
+
+  private bindGestures() {
+    const m = this.map;
+    m.doubleClickZoom.disable(); // replaced by zoomStep(), which stops at "square fills the screen"
+
+    m.on('click', (e) => {
+      const cell = this.cellAt(e.lngLat);
+      if (this.paintable(cell)) return; // already painted when pressed
+      this.ev.onCellClick(cell, m.getZoom());
+    });
+
+    // Mouse
+    m.on('mousedown', (e) => {
+      // Phones follow a tap with emulated mouse events; the touch handlers below already dealt with it.
+      if (e.originalEvent.button !== 0 || Date.now() - this.lastTouchAt < 800) return;
+      const cell = this.cellAt(e.lngLat);
+      if (!this.paintable(cell)) return;
+      e.preventDefault(); // this drag paints instead of moving the map
+      this.gesture = { last: cell, pending: null };
+      this.ev.onPaintCell(cell, false);
+    });
+    m.on('mousemove', (e) => {
+      const cell = this.cellAt(e.lngLat);
+      if (this.gesture) this.dragTo(cell);
+      this.updateHover(cell);
+    });
+    m.on('mouseout', () => this.updateHover(null));
+    window.addEventListener('mouseup', this.endGesture);
+    m.on('dblclick', (e) => {
+      if (Date.now() - this.lastTouchAt < 1000) return; // touch double-taps are handled below
+      if (this.paintable(this.cellAt(e.lngLat))) return;
+      this.zoomStep(e.lngLat);
+    });
+
+    // Touch
+    m.on('touchstart', (e) => {
+      this.lastTouchAt = Date.now();
+      if (e.points.length !== 1) {
+        // A second finger: this is a pinch, not painting (nothing was painted yet on touch-down).
+        this.gesture = null;
+        this.touchStart = null;
+        return;
+      }
+      this.touchStart = { t: Date.now(), x: e.point.x, y: e.point.y, moved: false };
+      const cell = this.cellAt(e.lngLat);
+      if (!this.paintable(cell)) return;
+      e.preventDefault(); // no panning, no double-tap zoom: this touch paints
+      this.gesture = { last: cell, pending: cell };
+    });
+    m.on('touchmove', (e) => {
+      if (e.points.length !== 1) return;
+      const s = this.touchStart;
+      if (s && Math.hypot(e.point.x - s.x, e.point.y - s.y) > 10) s.moved = true;
+      if (this.gesture) this.dragTo(this.cellAt(e.lngLat));
+    });
+    m.on('touchend', (e) => {
+      this.lastTouchAt = Date.now();
+      const g = this.gesture;
+      this.gesture = null;
+      // No emulated mouse events or click afterwards: the touch already painted. (After a drag the
+      // browser sends none anyway, and marks the event uncancelable.)
+      if (g && e.originalEvent.cancelable) e.originalEvent.preventDefault();
+      if (g?.pending) this.ev.onPaintCell(g.pending, false); // a tap on a pixel
+      const s = this.touchStart;
+      this.touchStart = null;
+      if (g || !s || s.moved || Date.now() - s.t > 300 || e.originalEvent.touches.length > 0) {
+        this.lastTap = null;
+        return;
+      }
+      // A quick tap somewhere you cannot paint: two in a row zoom in.
+      const now = Date.now();
+      const last = this.lastTap;
+      if (last && now - last.t < 350 && Math.hypot(s.x - last.x, s.y - last.y) < 40) {
+        this.lastTap = null;
+        // Skip the emulated mouse events (they would stop the zoom), and start it once the map has
+        // finished handling this touch.
+        if (e.originalEvent.cancelable) e.originalEvent.preventDefault();
+        const around = m.unproject([s.x, s.y]);
+        setTimeout(() => this.zoomStep(around), 0);
+      } else {
+        this.lastTap = { t: now, x: s.x, y: s.y };
+      }
+    });
+    m.on('touchcancel', () => {
+      this.gesture = null;
+      this.touchStart = null;
+    });
+  }
+
+  /** Paints every cell on the straight line from the last painted cell to this one. */
+  private dragTo(cell: Cell) {
+    const g = this.gesture!;
+    if (cell.x === g.last.x && cell.y === g.last.y) return;
+    if (g.pending) {
+      this.ev.onPaintCell(g.pending, true);
+      g.pending = null;
+    }
+    const dx = cell.x - g.last.x;
+    const dy = cell.y - g.last.y;
+    const steps = Math.max(Math.abs(dx), Math.abs(dy));
+    for (let i = 1; i <= steps; i++) {
+      const c = { x: g.last.x + Math.round((dx * i) / steps), y: g.last.y + Math.round((dy * i) / steps) };
+      if (this.paintable(c)) this.ev.onPaintCell(c, true);
+    }
+    g.last = cell;
+  }
+
+  /** Zoom at which your painting square fills most of the screen. */
+  fillZoom() {
+    const rect = this.container.getBoundingClientRect();
+    const fit = (0.85 * Math.min(rect.width, rect.height - 200)) / (2 * this.radius + 1); // px per cell
+    return Math.min(this.level - 1.5, this.level - 9 + Math.log2(Math.max(1, fit)));
+  }
+
+  /** One double-click/double-tap zoom step, stopping once your square fills most of the screen. */
+  private zoomStep(around: { lng: number; lat: number }) {
+    const z = this.map.getZoom();
+    const limit = this.reach ? this.fillZoom() : this.map.getMaxZoom();
+    const target = Math.min(z + 1, limit);
+    if (target <= z + 0.05) return;
+    this.map.easeTo({ zoom: target, around: [around.lng, around.lat], duration: 300 });
+  }
+
   private pendingFly: [Cell, number] | null = null;
 
   /** Zoom at which your whole reach area fits comfortably on screen. */
@@ -520,11 +750,32 @@ export class CanvasMap {
       this.pendingFly = [cell, zoom]; // performed once the map has loaded
       return;
     }
+    const target = Math.max(zoom, Math.min(this.map.getZoom(), this.level - 1.5));
+    if (target - this.map.getZoom() > 1.5) this.hideOverviewWhileFlying();
     this.map.flyTo({
       center: gridToLngLat(cell.x + 0.5, cell.y + 0.5, this.level),
-      zoom: Math.max(zoom, Math.min(this.map.getZoom(), this.level - 1.5)),
+      zoom: target,
       speed: 1.6,
       essential: true,
+    });
+  }
+
+  /**
+   * While flying in, the map stretches zoomed-out overview tiles until sharper ones load, so one
+   * painted pixel can briefly look kilometres wide. Hide them until the map has settled.
+   */
+  private hideOverviewWhileFlying() {
+    const m = this.map;
+    m.setPaintProperty('overview', 'raster-opacity', 0);
+    let done = false;
+    const show = () => {
+      if (done || this.destroyed) return;
+      done = true;
+      m.setPaintProperty('overview', 'raster-opacity', 1);
+    };
+    m.once('moveend', () => {
+      m.once('idle', show); // the sharp tiles have loaded
+      setTimeout(show, 2500);
     });
   }
 
@@ -557,9 +808,10 @@ export class CanvasMap {
   startReplay(edits: EditTuple[]) {
     if (!this.ready) return;
     this.replayEdits = edits;
+    this.replaying = true;
     this.replayState.clear();
     this.replayShown = 0;
-    for (const id of ['pixels', 'overview']) this.map.setLayoutProperty(id, 'visibility', 'none');
+    for (const id of ['pixels', 'overview', 'heat']) this.map.setLayoutProperty(id, 'visibility', 'none');
     this.map.setLayoutProperty('replay', 'visibility', 'visible');
     this.drawReplay(0);
   }
@@ -602,10 +854,11 @@ export class CanvasMap {
     if (!this.ready) return;
     clearTimeout(this.replayTimer);
     this.replayTimer = 0;
-    for (const id of ['pixels', 'overview']) this.map.setLayoutProperty(id, 'visibility', 'visible');
+    for (const id of ['pixels', 'overview', 'heat']) this.map.setLayoutProperty(id, 'visibility', 'visible');
     this.map.setLayoutProperty('replay', 'visibility', 'none');
     (this.map.getSource('replay') as GeoJSONSource).setData(fc());
     this.replayEdits = [];
+    this.replaying = false;
     this.replayState.clear();
   }
 
@@ -616,6 +869,7 @@ export class CanvasMap {
 
   destroy() {
     this.destroyed = true;
+    window.removeEventListener('mouseup', this.endGesture);
     for (const c of this.loading.values()) c.abort();
     this.map?.remove();
   }

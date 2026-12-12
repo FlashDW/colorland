@@ -69,7 +69,7 @@ button:disabled { cursor: default; }
   position: absolute; left: 50%; bottom: calc(150px + var(--safe-b)); transform: translateX(-50%); z-index: 6;
   background: var(--surface); color: var(--ink); padding: 10px 16px; border-radius: 12px; box-shadow: var(--shadow);
   font-size: 14px; max-width: min(440px, calc(100vw - 24px)); text-align: center;
-  animation: toast-in 140ms ease-out;
+  animation: toast-in 140ms ease-out; pointer-events: none; /* never swallow a tap meant for a pixel */
 }
 .toast.error { color: var(--danger); }
 @keyframes toast-in { from { opacity: 0; transform: translate(-50%, 6px); } }
@@ -243,6 +243,7 @@ button:disabled { cursor: default; }
 .link { font-size: 14px; font-weight: 600; color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
 .link.danger { color: var(--danger); }
 .link.inline { font-size: inherit; color: inherit; }
+.area-status { display: block; margin-top: 2px; }
 .pw-actions { display: flex; align-items: center; gap: 14px; }
 .ok-note { margin: 0; width: 100%; background: #e8f5e9; color: #1b5e20; border-radius: 10px; padding: 10px 12px; }
 .me-chip { position: relative; }

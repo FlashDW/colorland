@@ -6,7 +6,7 @@ import { Server, type Socket } from 'socket.io';
 import { Store, type Player } from './db.js';
 import { TileRenderer } from './tiles.js';
 import { hashPassword, hashToken, PASSWORD_MIN, Throttle, validPassword, verifyPassword } from './auth.js';
-import { Neighbourhoods, pointInRings, type HoodProvider } from './neighbourhoods.js';
+import { Neighbourhoods, pointInRings, tierOf, type HoodProvider } from './neighbourhoods.js';
 import {
   CHUNK_SIZE,
   cellSizeMeters,
@@ -52,6 +52,8 @@ export interface AppOptions {
   nearbyRadius: number;
   /** Where neighbourhood boundaries come from; null disables lookups (radius fallback only). */
   hoodProvider: HoodProvider | null;
+  /** How long a local leaderboard waits for a first neighbourhood lookup (default 12 s). */
+  hoodWaitMs?: number;
   staticDir?: string;
 }
 
@@ -91,10 +93,12 @@ export const isDirectLocal = (addr: string | undefined, headers: Headers) =>
   isLoopback(addr) && !isProxied(headers) && typeof headers.host === 'string' && LOCAL_HOST_RE.test(headers.host);
 const EDIT_REPLAY_LIMIT = 50_000;
 const MAX_REPLAY_CELLS = 4096;
+/** Most blocks sent for one heat-map view (the busiest ones). */
+const HEAT_LIMIT = 20_000;
 
 export function createApp(opts: AppOptions) {
   const store = new Store(opts.dbPath);
-  const hoods = new Neighbourhoods(store, opts.hoodProvider);
+  const hoods = new Neighbourhoods(store, opts.hoodProvider, opts.hoodWaitMs);
   const L = opts.gridLevel;
   const tiles = Object.fromEntries(CANVASES.map((c) => [c, new TileRenderer(store, L, c)])) as Record<CanvasId, TileRenderer>;
   const app = express();
@@ -259,7 +263,7 @@ export function createApp(opts: AppOptions) {
       const r = opts.nearbyRadius;
       pixels = store.region(canvas, x - r, y - r, x + r, y + r);
       const km = Math.max(1, Math.round((cellSizeMeters(lat, L) * r) / 1000));
-      area = { id: null, name: `Within ~${km} km`, kind: 'radius' };
+      area = { id: null, name: `Within ~${km} km`, kind: 'radius', status: hoods.status(lng, lat) };
     }
     const tally = new Map<string, { username: string; team: Team; value: number }>();
     const teams: Record<Team, number> = { red: 0, blue: 0 };
@@ -273,7 +277,9 @@ export function createApp(opts: AppOptions) {
     const entries = [...tally.values()].sort((a, b) => b.value - a.value || a.username.localeCompare(b.username));
     const dLat = 0.05;
     const dLng = dLat / Math.max(0.2, Math.cos((lat * Math.PI) / 180));
-    const near = hoods.near(lng - dLng, lat - dLat, lng + dLng, lat + dLat);
+    // Borders of areas like yours: neighbourhoods, or towns if you are in a town without them.
+    const tier = hood ? tierOf(hood.kind) : 'hood';
+    const near = hoods.near(lng - dLng, lat - dLat, lng + dLng, lat + dLat).filter((h) => tierOf(h.kind) === tier);
     if (hood && !near.some((h) => h.id === hood.id)) near.push(hood);
     const borders: GeoJSON.FeatureCollection = {
       type: 'FeatureCollection',
@@ -326,6 +332,32 @@ export function createApp(opts: AppOptions) {
     }
     const edits = store.edits(canvas, x0, y0, x1, y1, EDIT_REPLAY_LIMIT);
     res.json({ edits, truncated: edits.length >= EDIT_REPLAY_LIMIT });
+  });
+
+  /**
+   * Heat map data: painted pixels counted per block of cells at `level` (blocks are 2^(L-level)
+   * cells wide) inside a rectangle of cells. Cached until the canvas changes.
+   */
+  const heatCache = new Map<string, { version: number; body: string }>();
+  app.get('/api/heat', (req, res) => {
+    const canvas = req.query.canvas;
+    const level = Number(req.query.level);
+    const [x0, y0, x1, y1] = ['x0', 'y0', 'x1', 'y1'].map((k) => Number(req.query[k]));
+    if (!isCanvasId(canvas) || !Number.isInteger(level) || level < 2 || level > L - 2) {
+      return res.status(400).json({ error: 'Bad heat request' });
+    }
+    if (![x0, y0, x1, y1].every(isCellInt) || x1 < x0 || y1 < y0) return res.status(400).json({ error: 'Bad area' });
+    const key = `${canvas}:${level}:${x0}:${y0}:${x1}:${y1}`;
+    const version = tiles[canvas].version;
+    let hit = heatCache.get(key);
+    if (!hit || hit.version !== version) {
+      const cells = store.density(canvas, L - level, x0, y0, x1, y1, HEAT_LIMIT);
+      hit = { version, body: JSON.stringify({ level, cells }) };
+      heatCache.delete(key);
+      heatCache.set(key, hit);
+      if (heatCache.size > 500) heatCache.delete(heatCache.keys().next().value!);
+    }
+    res.type('json').send(hit.body);
   });
 
   app.get('/tiles/:canvas/:z/:x/:y.png', (req, res) => {

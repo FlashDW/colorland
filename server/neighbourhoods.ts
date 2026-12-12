@@ -4,7 +4,9 @@
  * The world is split into lookup tiles (grid level 12, roughly 7–10 km across). The first time
  * someone asks about a place, every neighbourhood polygon touching that tile is downloaded once
  * and cached in the database; after that, lookups are local point-in-polygon tests.
- * Where OpenStreetMap has no neighbourhood polygons, callers fall back to a fixed radius.
+ * The smallest area containing a point wins: a neighbourhood if the city has them, otherwise the
+ * town, borough or township (many suburbs have no neighbourhoods inside them). Where OpenStreetMap
+ * has neither, callers fall back to a fixed radius.
  */
 import { gridToLngLat, lngLatToCell } from '../shared/grid.js';
 import type { Store, StoredHood } from './db.js';
@@ -27,7 +29,9 @@ export type BBox = { south: number; west: number; north: number; east: number };
 export type HoodProvider = (bbox: BBox) => Promise<Hood[]>;
 
 const TILE_LEVEL = 12;
-const RETRY_AFTER_FAILURE_MS = 2 * 60_000;
+/** Bumped when the query changes, so areas looked up with an older query are fetched again. */
+const QUERY_VERSION = 2;
+const RETRY_AFTER_FAILURE_MS = 45_000;
 const REFRESH_AFTER_MS = 30 * 24 * 3600_000;
 
 // ---------- geometry ----------
@@ -118,8 +122,12 @@ function kindOf(tags: Record<string, string>): string {
   if (tags.place) return tags.place;
   if (tags.admin_level === '10') return 'neighbourhood';
   if (tags.admin_level === '9') return 'district';
+  if (tags.admin_level === '8') return 'town';
   return 'neighbourhood';
 }
+
+/** Towns/boroughs/townships are the fallback tier; everything else counts as a neighbourhood. */
+export const tierOf = (kind: string) => (kind === 'town' ? 'town' : 'hood');
 
 export function parseOverpass(json: { elements?: OsmElement[] }): Hood[] {
   const out: Hood[] = [];
@@ -136,8 +144,10 @@ export function parseOverpass(json: { elements?: OsmElement[] }): Hood[] {
       const inner = assembleRings((el.members ?? []).filter((m) => m.type === 'way' && m.role === 'inner').map((m) => toRing(m.geometry)));
       hood = makeHood(`r${el.id}`, name, kindOf(tags), [...outer, ...inner], outer);
     }
-    // Ignore implausibly large "neighbourhoods" (bad tagging); 250 km² is bigger than any real one.
-    if (hood && hood.area > 0 && hood.area < 250e6) out.push(hood);
+    // Ignore implausibly large areas (bad tagging, or whole big cities): a local leaderboard should
+    // stay local. 250 km² is bigger than any real neighbourhood; most towns are well under 400 km².
+    const maxArea = hood && tierOf(hood.kind) === 'town' ? 400e6 : 250e6;
+    if (hood && hood.area > 0 && hood.area < maxArea) out.push(hood);
   }
   return out;
 }
@@ -157,6 +167,7 @@ async function queryOverpass(url: string, { south, west, north, east }: BBox): P
   relation["place"~"^(neighbourhood|suburb|quarter|borough)$"](${b});
   way["place"~"^(neighbourhood|suburb|quarter|borough)$"](${b});
   relation["boundary"~"^(neighbourhood|neighborhood|place)$"](${b});
+  relation["boundary"="administrative"]["admin_level"="8"](${b});
 );
 out geom;`;
   const res = await fetch(url, {
@@ -193,8 +204,11 @@ export function overpassProvider(
       for (let i = 0; i < urls.length; i++) {
         const k = (preferred + i) % urls.length;
         try {
+          const started = Date.now();
           const hoods = await queryOverpass(urls[k], bbox);
           preferred = k;
+          const where = `${((bbox.north + bbox.south) / 2).toFixed(2)}, ${((bbox.east + bbox.west) / 2).toFixed(2)}`;
+          console.log(`[neighbourhoods] ${hoods.length} areas around ${where} from ${new URL(urls[k]).host} (${((Date.now() - started) / 1000).toFixed(1)} s)`);
           return hoods;
         } catch (e) {
           errors.push(`${new URL(urls[k]).host}: ${(e as Error).message}`);
@@ -216,11 +230,25 @@ export class Neighbourhoods {
   private inFlight = new Map<string, Promise<void>>();
   private failedAt = new Map<string, number>();
 
-  constructor(private store: Store, private provider: HoodProvider | null) {}
+  constructor(
+    private store: Store,
+    private provider: HoodProvider | null,
+    /** How long a leaderboard request waits for a first download before using the radius. */
+    private waitMs = 12_000,
+  ) {}
 
   private tileOf(lng: number, lat: number) {
     const c = lngLatToCell(lng, lat, TILE_LEVEL);
-    return { key: `${TILE_LEVEL}:${c.x}:${c.y}`, ...c };
+    return { key: `v${QUERY_VERSION}:${TILE_LEVEL}:${c.x}:${c.y}`, ...c };
+  }
+
+  /** Whether this point's area has been looked up: for explaining a radius fallback. */
+  status(lng: number, lat: number): 'ready' | 'pending' | 'failed' | 'off' {
+    if (!this.provider) return 'off';
+    const t = this.tileOf(lng, lat);
+    if (this.inFlight.has(t.key)) return 'pending';
+    if (this.store.coverage(t.key)) return 'ready';
+    return this.failedAt.has(t.key) ? 'failed' : 'pending';
   }
 
   /** Makes sure the lookup tile containing this point has been downloaded (once). */
@@ -235,7 +263,10 @@ export class Neighbourhoods {
       const [west, north] = gridToLngLat(t.x, t.y, TILE_LEVEL);
       const [east, south] = gridToLngLat(t.x + 1, t.y + 1, TILE_LEVEL);
       job = this.provider({ south, west, north, east })
-        .then((hoods) => this.store.saveHoods(t.key, hoods))
+        .then((hoods) => {
+          this.store.saveHoods(t.key, hoods);
+          this.failedAt.delete(t.key);
+        })
         .catch((e) => {
           this.failedAt.set(t.key, Date.now());
           console.warn(`[neighbourhoods] lookup failed (${(e as Error).message}); using radius fallback`);
@@ -250,7 +281,7 @@ export class Neighbourhoods {
    * The smallest known neighbourhood containing the point, or null. Waits at most `waitMs` for a
    * first download of the area; after that the lookup carries on in the background.
    */
-  async at(lng: number, lat: number, waitMs = 12_000): Promise<Hood | null> {
+  async at(lng: number, lat: number, waitMs = this.waitMs): Promise<Hood | null> {
     let timer: NodeJS.Timeout | undefined;
     await Promise.race([
       this.ensure(lng, lat),

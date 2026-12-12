@@ -304,6 +304,47 @@ test('local leaderboard falls back to a radius where there is no neighbourhood d
   assert.match(r.area!.name, /Within ~\d+ km/);
 });
 
+test('outside any neighbourhood the town is used; slow or failed lookups are explained', async () => {
+  sockets.forEach((s) => s.close());
+  await app.close();
+  // Three places in different lookup tiles: a suburb (town, no neighbourhoods), a slow lookup, a failing one.
+  const SUBURB = { lat: 40.3943, lng: -80.045 }, SLOW = { lat: 41.0, lng: -81.0 }, FAIL = { lat: 42.0, lng: -82.0 };
+  let release = () => {};
+  const slow = new Promise<void>((r) => (release = r));
+  const near = (b: { south: number; north: number }, p: { lat: number }) => b.south <= p.lat && p.lat <= b.north;
+  const provider = async (b: { south: number; west: number; north: number; east: number }): Promise<Hood[]> => {
+    if (near(b, FAIL)) throw new Error('HTTP 429');
+    if (near(b, SLOW)) await slow;
+    const { lat, lng } = SUBURB;
+    return [
+      makeHood('r8', 'Mt. Lebanon', 'town', [[[lng - 0.03, lat - 0.03], [lng + 0.03, lat - 0.03], [lng + 0.03, lat + 0.03], [lng - 0.03, lat + 0.03], [lng - 0.03, lat - 0.03]]])!,
+      square('r10', 'Some Neighbourhood', lng + 0.04, lat - 0.01, lng + 0.05, lat + 0.01),
+    ];
+  };
+  await start({ ...baseOpts, hoodProvider: provider, hoodWaitMs: 200 });
+  try {
+    const at = (p: { lat: number; lng: number }) => {
+      const c = lngLatToCell(p.lng, p.lat, LEVEL);
+      return board(`canvas=free&scope=nearby&x=${c.x}&y=${c.y}`);
+    };
+    const town = await at(SUBURB);
+    assert.equal(town.area?.name, 'Mt. Lebanon');
+    assert.deepEqual(town.borders!.features.map((f) => f.properties!.name), ['Mt. Lebanon'], 'only town borders');
+
+    const waiting = await at(SLOW);
+    assert.equal(waiting.area?.id, null);
+    assert.equal(waiting.area?.status, 'pending');
+    release();
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal((await at(SLOW)).area?.status, 'ready', 'looked up; nothing contains this point');
+
+    assert.equal((await at(FAIL)).area?.status, 'failed');
+  } finally {
+    await app.close();
+    await start();
+  }
+});
+
 test('time-lapse returns the edit history of an area, oldest first', async () => {
   const q = `canvas=free&x0=${home.x - 5}&y0=${home.y - 5}&x1=${home.x + 5}&y1=${home.y + 5}`;
   const { edits, truncated } = await (await fetch(`${url}/api/edits?${q}`)).json();
@@ -344,6 +385,34 @@ test('overview tiles render per canvas', async () => {
     const r = await fetch(`${url}/tiles/${c}/${z}/${Math.floor(home.x / 256)}/${Math.floor(home.y / 256)}.png`);
     assert.equal(r.status, 200);
   }
+});
+
+test('heat map counts painted pixels per block, per canvas, and refreshes after an edit', async () => {
+  // About a kilometre from home, where nothing has been painted yet.
+  const lat = LAT + 0.01, lng = LNG + 0.01;
+  const c = lngLatToCell(lng, lat, LEVEL);
+  const level = LEVEL - 4; // blocks of 16×16 cells
+  const heat = async (canvas = 'free', q = `level=${level}&x0=${c.x - 40}&y0=${c.y - 40}&x1=${c.x + 40}&y1=${c.y + 40}`) => {
+    const r = await fetch(`${url}/api/heat?canvas=${canvas}&${q}`);
+    return r.status === 200 ? ((await r.json()).cells as number[]) : r.status;
+  };
+  assert.deepEqual(await heat(), []);
+
+  const s = await joinGame(alice);
+  await locate(s, lat, lng);
+  const bx = c.x >> 4, by = c.y >> 4;
+  const sameBlock: [number, number][] = [];
+  for (let dx = -3; dx <= 3; dx++)
+    for (let dy = -3; dy <= 3; dy++) if ((c.x + dx) >> 4 === bx && (c.y + dy) >> 4 === by) sameBlock.push([c.x + dx, c.y + dy]);
+  for (const [x, y] of sameBlock.slice(0, 3)) assert.equal((await paint(s, x, y, '#123456')).ok, true);
+  assert.deepEqual(await heat(), [bx, by, 3]); // the earlier (empty) answer was not served from cache
+  assert.deepEqual(await heat('battle'), []);
+
+  // Bad requests.
+  assert.equal(await heat('free', `level=1&x0=0&y0=0&x1=10&y1=10`), 400);
+  assert.equal(await heat('free', `level=${LEVEL - 1}&x0=0&y0=0&x1=10&y1=10`), 400);
+  assert.equal(await heat('free', `level=${level}&x0=10&y0=0&x1=5&y1=10`), 400);
+  assert.equal(await heat('nope'), 400);
 });
 
 test('pixels and accounts persist across a server restart', async () => {

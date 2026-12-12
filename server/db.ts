@@ -145,6 +145,9 @@ export class Store {
                  WHERE p.canvas = ? AND p.x BETWEEN ? AND ? AND p.y BETWEEN ? AND ?`),
       regionColors: p(`SELECT x, y, color FROM pixels WHERE canvas = ? AND x BETWEEN ? AND ? AND y BETWEEN ? AND ?
                        ORDER BY updated_at ASC`),
+      density: p(`SELECT (x >> ?) AS bx, (y >> ?) AS by, COUNT(*) AS n FROM pixels
+                  WHERE canvas = ? AND x BETWEEN ? AND ? AND y BETWEEN ? AND ?
+                  GROUP BY bx, by ORDER BY n DESC LIMIT ?`),
       pixel: p(`SELECT p.x, p.y, p.color, pl.username AS owner, pl.team AS team, p.updated_at AS t
                 FROM pixels p JOIN players pl ON pl.id = p.owner_id WHERE p.canvas = ? AND p.x = ? AND p.y = ?`),
       edits: p(`SELECT x, y, color, created_at AS t FROM edits WHERE canvas = ? AND x BETWEEN ? AND ? AND y BETWEEN ? AND ?
@@ -344,6 +347,17 @@ export class Store {
 
   regionColors(canvas: CanvasId, x0: number, y0: number, x1: number, y1: number) {
     return this.q.regionColors.all(canvas, x0, x1, y0, y1) as unknown as { x: number; y: number; color: number }[];
+  }
+
+  /**
+   * Painted pixels counted per block of 2^shift × 2^shift cells inside a rectangle, busiest first,
+   * as a flat [blockX, blockY, count, ...] list (for the zoomed-out heat map).
+   */
+  density(canvas: CanvasId, shift: number, x0: number, y0: number, x1: number, y1: number, limit: number): number[] {
+    const rows = this.q.density.all(shift, shift, canvas, x0, x1, y0, y1, limit) as { bx: number; by: number; n: number }[];
+    const out: number[] = [];
+    for (const r of rows) out.push(r.bx, r.by, r.n);
+    return out;
   }
 
   pixel(canvas: CanvasId, x: number, y: number): PixelDTO | undefined {

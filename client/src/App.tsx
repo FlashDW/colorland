@@ -31,8 +31,8 @@ const COLOR_KEY = 'colorland.color';
 const CUSTOM_KEY = 'colorland.custom';
 const CANVAS_KEY = 'colorland.canvas';
 const SCOPE_KEY = 'colorland.scope';
-/** Replays take 0.25 s per edit, between 4 and 12 seconds in total. */
-const replayMs = (edits: number) => Math.max(4000, Math.min(12_000, edits * 250));
+/** Replays take 0.15 s per edit, between 3 and 8 seconds in total. */
+const replayMs = (edits: number) => Math.max(3000, Math.min(8000, edits * 150));
 
 export function App() {
   const [config, setConfig] = useState<ServerConfig | null>(null);
@@ -146,6 +146,7 @@ export function App() {
           socket.current?.emit('subscribe', { canvas: live.current.canvas, keys });
         },
         onCellClick: (cell, z) => handleCellClick(cell, z),
+        onPaintCell: (cell, dragging) => paintCell(cell, dragging),
       },
       live.current.canvas,
     );
@@ -339,10 +340,23 @@ export function App() {
       say(`${who ? who + '. ' : ''}Out of reach — you can paint the squares inside the outline.`);
       return;
     }
+    paintCell(cell, false);
+  }
+
+  /** Paints one cell inside your reach (the map only calls this for cells you can paint). */
+  function paintCell(cell: Cell, dragging: boolean) {
+    const { paintColor, me, canvas, replay } = live.current;
+    const m = cm.current;
+    if (!m || replay) return;
     const s = socket.current;
     if (!s?.connected) return say('Reconnecting…', 'error');
     const value = parseInt(paintColor.slice(1), 16);
     const prev = m.getPixel(cell.x, cell.y);
+    // Already this colour (and yours, or your team's): nothing would change, so send nothing.
+    if (prev && prev.color === value && (canvas === 'battle' || prev.owner === me?.username)) {
+      if (!dragging && canvas === 'battle' && me) say(`Already Team ${TEAM_NAMES[me.team]}`);
+      return;
+    }
     // Optimistic: show it now (t = 0 so any real server update supersedes it).
     m.applyPixel({ x: cell.x, y: cell.y, color: value, owner: me?.username ?? null, team: me?.team, t: 0 }, true);
     m.flash(cell);
@@ -351,7 +365,7 @@ export function App() {
         // Not forced: if someone else's newer edit already arrived, theirs stays.
         m.applyPixel(res.pixel);
         setMe((prev) => ({ ...res.stats, hasPassword: prev?.hasPassword }));
-        if (!res.changed && canvas === 'battle' && me) say(`Already Team ${TEAM_NAMES[me.team]}`);
+        if (!res.changed && !dragging && canvas === 'battle' && me) say(`Already Team ${TEAM_NAMES[me.team]}`);
       } else {
         m.restorePixel(cell.x, cell.y, prev);
         say(res.error, 'error');

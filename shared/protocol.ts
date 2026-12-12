@@ -44,7 +44,11 @@ export interface Leaderboard {
   /** Registered players (world) or players with pixels in the area (nearby). */
   players: number;
   /** Nearby only: the neighbourhood (or fallback radius) the board covers. */
-  area?: { id: string | null; name: string; kind: string };
+  /**
+   * The area ranked. `status` explains a radius fallback: the OpenStreetMap lookup is still running,
+   * failed, found no boundary containing you ('ready'), or is turned off.
+   */
+  area?: { id: string | null; name: string; kind: string; status?: 'ready' | 'pending' | 'failed' | 'off' };
   /** Nearby only: faint neighbourhood borders to draw while the board is open. */
   borders?: GeoJSON.FeatureCollection;
 }

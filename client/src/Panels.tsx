@@ -99,6 +99,15 @@ export function LeaderboardPanel({
               <>
                 <span className="area-title">{nearby.area.name}</span>
                 {nearby.area.id && <span className="muted small"> · borders shown on the map</span>}
+                {!nearby.area.id && nearby.area.status && nearby.area.status !== 'off' && (
+                  <span className="muted small area-status">
+                    {nearby.area.status === 'pending'
+                      ? 'Looking up your neighbourhood on OpenStreetMap…'
+                      : nearby.area.status === 'failed'
+                        ? "Couldn't reach OpenStreetMap to find your neighbourhood. Trying again shortly."
+                        : 'OpenStreetMap has no neighbourhood or town boundary here.'}
+                  </span>
+                )}
               </>
             )
           )}

@@ -38,6 +38,10 @@ export const api = {
     fetch(`/api/leaderboard?canvas=${canvas}&scope=nearby&x=${x}&y=${y}`, { signal }).then((r) => json<Leaderboard>(r)),
   chunk: (canvas: CanvasId, cx: number, cy: number, signal?: AbortSignal) =>
     fetch(`/api/chunks/${canvas}/${cx}/${cy}`, { signal }).then((r) => json<{ pixels: PixelDTO[] }>(r)),
+  heat: (canvas: CanvasId, level: number, a: { x0: number; y0: number; x1: number; y1: number }, signal?: AbortSignal) =>
+    fetch(`/api/heat?canvas=${canvas}&level=${level}&x0=${a.x0}&y0=${a.y0}&x1=${a.x1}&y1=${a.y1}`, { signal }).then((r) =>
+      json<{ level: number; cells: number[] }>(r),
+    ),
   edits: (canvas: CanvasId, a: { x0: number; y0: number; x1: number; y1: number }) =>
     fetch(`/api/edits?canvas=${canvas}&x0=${a.x0}&y0=${a.y0}&x1=${a.x1}&y1=${a.y1}`).then((r) =>
       json<{ edits: EditTuple[]; truncated: boolean }>(r),

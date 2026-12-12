@@ -13,9 +13,14 @@ There are two canvases, switched with the toggle at the top:
   paints only in their team's colour. Teams fight over territory; painting a pixel that is already
   your team's colour does nothing.
 
+Tap or click a pixel inside your square to paint it, or drag across the square to paint a line of
+pixels. To move the map, drag from outside the square (or use two fingers). Zoomed out, a heat map
+shows where people have been painting.
+
 Leaderboards rank pixels currently owned, for the **world** and for your **neighbourhood**
 (real neighbourhood boundaries from OpenStreetMap, shown as faint borders while the local
-leaderboard is open; places without neighbourhood data use the area within about 13 km). The
+leaderboard is open; where a place has no neighbourhoods, its town, borough or township is used,
+and where OpenStreetMap has neither, the area within about 13 km). The
 **time-lapse** button replays how the area on screen was painted. Accounts have a username and
 password, so you can log in on several devices.
 
@@ -98,4 +103,5 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
 - **Map** (`client/src/canvasMap.ts`): MapLibre GL with the free OpenFreeMap Positron style (no API key).
   Zoomed out, the canvas comes from server-rendered PNG tiles (one tile pixel = one cell at z13,
   nearest-neighbour overzoom; an edit re-renders only the tiles that contain it). Zoomed in, the client loads 256×256-cell chunks for the viewport only,
-  subscribes to them over Socket.IO and renders live vector pixels.
+  subscribes to them over Socket.IO and renders live vector pixels. Below z15 a heat map, built from
+  painted-pixel counts per block (`/api/heat`, one SQL `GROUP BY`), shows where people paint.

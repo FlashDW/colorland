@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { haversine } from '../../shared/grid';
 
 export type GeoState =
   | { status: 'idle' | 'locating' | 'denied' | 'unavailable' }
@@ -20,14 +21,10 @@ export function useLocation(enabled: boolean, simulated: { lat: number; lng: num
     }
     setReal((s) => (s.status === 'ok' ? s : { status: 'locating' }));
     watchId.current = navigator.geolocation.watchPosition(
-      (pos) =>
-        setReal({
-          status: 'ok',
-          lat: pos.coords.latitude,
-          lng: pos.coords.longitude,
-          accuracy: pos.coords.accuracy,
-          simulated: false,
-        }),
+      (pos) => {
+        const next = { lat: pos.coords.latitude, lng: pos.coords.longitude, accuracy: pos.coords.accuracy };
+        setReal((prev) => (isJitter(prev, next) ? prev : { status: 'ok', ...next, simulated: false }));
+      },
       (err) => {
         if (err.code === err.PERMISSION_DENIED) return setReal({ status: 'denied' });
         // A slow or missed update (common indoors) is not fatal: the watch keeps trying, so keep the
@@ -45,4 +42,16 @@ export function useLocation(enabled: boolean, simulated: { lat: number; lng: num
 
   if (simulated) return { status: 'ok', lat: simulated.lat, lng: simulated.lng, accuracy: 0, simulated: true };
   return real;
+}
+
+/**
+ * Location fixes wander around inside their accuracy circle even when you stand still (a lot, on
+ * computers, which locate by Wi-Fi). Small wanders are ignored so your painting area stays put;
+ * real moves, and clearly more precise fixes, go through.
+ */
+function isJitter(prev: GeoState, next: { lat: number; lng: number; accuracy: number }) {
+  if (prev.status !== 'ok' || prev.simulated) return false;
+  if (next.accuracy < prev.accuracy * 0.7) return false;
+  const moved = haversine(prev.lat, prev.lng, next.lat, next.lng);
+  return moved < Math.max(10, 0.75 * Math.min(prev.accuracy, next.accuracy));
 }
