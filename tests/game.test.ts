@@ -1,12 +1,13 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { existsSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { io as connect, type Socket } from 'socket.io-client';
 import { createApp, type AppOptions } from '../server/app.js';
 import { Store } from '../server/db.js';
+import { copyDatabaseOnce, defaultDbPath } from '../server/storage.js';
 import { assembleRings, makeHood, parseOverpass, pointInRings, type Hood } from '../server/neighbourhoods.js';
 import { lngLatToCell, gridToLngLat, isWithinReach } from '../shared/grid.js';
 import type { Leaderboard, LocationStatus, PaintResult, PixelDTO } from '../shared/protocol.js';
@@ -413,6 +414,28 @@ test('an old single-canvas database is upgraded without losing anything', () => 
   assert.equal(store.edits('free', 0, 0, 10, 10, 100).length, 2);
   store.close();
   new Store(path).close(); // opening again is a no-op
+});
+
+test('on Windows the database moves out of the project folder (OneDrive) once, keeping the old copy', () => {
+  assert.equal(defaultDbPath({ DB_PATH: 'x.db' }, 'win32'), 'x.db');
+  assert.equal(defaultDbPath({ LOCALAPPDATA: 'C:\\Users\\a\\AppData\\Local' }, 'win32').endsWith('colorland.db'), true);
+  assert.equal(defaultDbPath({}, 'linux'), join('data', 'colorland.db'));
+
+  const from = join(dir, 'legacy', 'colorland.db');
+  const to = join(dir, 'appdata', 'Colorland', 'colorland.db');
+  const store = new Store(from);
+  const { id, token } = store.createPlayer('mover', 'scrypt$x$y');
+  store.paint('free', 1, 2, 0x123456, id);
+  // Still open (data partly in the write-ahead log) while it is copied.
+  assert.equal(copyDatabaseOnce(from, to), true);
+  store.close();
+  assert.equal(copyDatabaseOnce(from, to), false, 'only once');
+  assert.ok(existsSync(from), 'old copy kept');
+  const moved = new Store(to);
+  assert.equal(moved.playerByToken(token)?.username, 'mover', 'devices stay signed in');
+  assert.equal(moved.pixel('free', 1, 2)?.color, 0x123456);
+  moved.close();
+  assert.equal(copyDatabaseOnce(join(dir, 'missing.db'), join(dir, 'other.db')), false);
 });
 
 test('OpenStreetMap relations are stitched into rings and tested correctly', () => {

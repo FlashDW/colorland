@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
 
 // Settings from a .env file, if there is one (see .env.example).
 if (existsSync('.env')) process.loadEnvFile('.env');
@@ -13,6 +14,11 @@ process.on('warning', (w) => {
 const { config } = await import('./config.js');
 const { createApp } = await import('./app.js');
 const { overpassProvider } = await import('./neighbourhoods.js');
+const { LEGACY_DB_PATH, copyDatabaseOnce } = await import('./storage.js');
+
+if (copyDatabaseOnce(LEGACY_DB_PATH, config.dbPath)) {
+  console.log(`Moved the game data to ${config.dbPath} (the old copy in ${LEGACY_DB_PATH} is kept as a backup).`);
+}
 
 const app = createApp({
   ...config,
@@ -26,6 +32,7 @@ console.log(
       config.devLocationAllowed ? 'ON' : config.localTools ? 'on this computer only' : 'OFF'
     })`,
 );
+console.log(`Game data: ${resolve(config.dbPath)}`);
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.on(sig, () => app.close().then(() => process.exit(0)));
 }

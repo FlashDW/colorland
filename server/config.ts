@@ -1,10 +1,13 @@
+import { defaultDbPath } from './storage.js';
+
 const env = process.env;
 const isProd = env.NODE_ENV === 'production';
 
 export const config = {
   isProd,
   port: Number(env.PORT ?? 3001),
-  dbPath: env.DB_PATH ?? 'data/colorland.db',
+  /** The SQLite database (see storage.ts: on Windows it is kept out of OneDrive). */
+  dbPath: defaultDbPath(),
   /**
    * Grid level: the world is 2^level × 2^level pixels. 21 ≈ 19 m pixels at the equator
    * (≈13 m at 45° latitude). Raise to 22 for ~10 m pixels, lower to 20 for ~38 m pixels.
