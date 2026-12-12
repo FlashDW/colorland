@@ -111,6 +111,12 @@ button:disabled { cursor: default; }
 .swatch.selected { box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--ink); transform: none; z-index: 1; }
 .swatch.custom:not([style]), .swatch.edit { background: var(--surface-2); color: var(--ink-2); }
 .swatch.edit { border: 1px dashed rgba(0,0,0,0.2); }
+/* The real colour input covers its swatch, invisible, so a tap opens the picker on any phone. */
+.swatch-input {
+  position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; border: 0;
+  opacity: 0; cursor: pointer;
+}
+.swatch-select { position: absolute; inset: 0; border: 0; padding: 0; background: transparent; border-radius: inherit; cursor: pointer; }
 
 /* ---------- sheets ---------- */
 .sheet {
@@ -257,6 +263,7 @@ button:disabled { cursor: default; }
 .area-actions { display: flex; gap: 14px; margin-top: 4px; }
 .link.small-link { font-size: 12.5px; color: var(--ink-2); }
 .map-hint { margin: 10px 0 0; padding-top: 10px; border-top: 1px solid var(--line); }
+.map-status { margin: 6px 0 0; }
 .pw-actions { display: flex; align-items: center; gap: 14px; }
 .ok-note { margin: 0; width: 100%; background: #e8f5e9; color: #1b5e20; border-radius: 10px; padding: 10px 12px; }
 .me-chip { position: relative; }

@@ -1,4 +1,3 @@
-import { useRef } from 'react';
 import { IconPlus } from './icons';
 
 export const PALETTE = [
@@ -14,6 +13,14 @@ const isLight = (hex: string) => {
   return 0.299 * (n >> 16) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255) > 200;
 };
 
+/**
+ * The phone's or browser's own colour picker, laid invisibly over a swatch so the player's tap
+ * lands on it directly: phones ignore a picker opened from script (input.click()).
+ */
+function PickerInput({ value, label, onChange }: { value: string; label: string; onChange: (c: string) => void }) {
+  return <input type="color" className="swatch-input" aria-label={label} title={label} value={value} onChange={(e) => onChange(e.target.value)} />;
+}
+
 export function Palette({
   color,
   custom,
@@ -25,8 +32,8 @@ export function Palette({
   onPick: (c: string) => void;
   onCustom: (c: string) => void;
 }) {
-  const input = useRef<HTMLInputElement>(null);
   const customSelected = custom !== null && color === custom && !PALETTE.includes(custom);
+  const light = custom && isLight(custom) ? ' light' : '';
   return (
     <div className="palette" role="radiogroup" aria-label="Color">
       <div className="palette-current">
@@ -45,30 +52,23 @@ export function Palette({
             onClick={() => onPick(c)}
           />
         ))}
-        <button
-          role="radio"
-          aria-checked={customSelected}
-          aria-label="Custom color"
-          title="Custom color"
-          className={`swatch custom${customSelected ? ' selected' : ''}${custom && isLight(custom) ? ' light' : ''}`}
-          style={custom ? { background: custom } : undefined}
-          onClick={() => (custom && !customSelected ? onPick(custom) : input.current?.click())}
-          onDoubleClick={() => input.current?.click()}
-        >
-          {!custom && <IconPlus />}
-        </button>
-        <input
-          ref={input}
-          type="color"
-          className="sr-only"
-          tabIndex={-1}
-          value={custom ?? '#ff5500'}
-          onChange={(e) => onCustom(e.target.value)}
-        />
-        {custom && (
-          <button className="swatch edit" aria-label="Choose another custom color" title="Choose another custom color" onClick={() => input.current?.click()}>
+        {/*
+          One element in every state, so the picker stays attached to the same input while it is
+          open (the first pick turns the + into the colour). Once chosen, tapping the colour
+          selects it; tapping it again while selected changes it.
+        */}
+        <span className={`swatch custom${customSelected ? ' selected' : ''}${light}`} style={custom ? { background: custom } : undefined}>
+          {custom === null && <IconPlus />}
+          <PickerInput value={custom ?? '#ff5500'} label={custom === null ? 'Custom color' : 'Change custom color'} onChange={onCustom} />
+          {custom !== null && !customSelected && (
+            <button className="swatch-select" role="radio" aria-checked={false} aria-label="Custom color" title="Custom color" onClick={() => onPick(custom)} />
+          )}
+        </span>
+        {custom !== null && (
+          <span className="swatch edit">
             <IconPlus />
-          </button>
+            <PickerInput value={custom} label="Choose another custom color" onChange={onCustom} />
+          </span>
         )}
       </div>
     </div>

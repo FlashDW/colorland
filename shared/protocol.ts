@@ -99,6 +99,8 @@ export interface AreaMap {
   scores: Record<string, Record<Team, number>>;
   /** Lookups for this view are still running: ask again shortly. */
   pending?: boolean;
+  /** Some of this view could not be looked up just now (the map data server is busy); retried later. */
+  failed?: boolean;
   /** The view is too large to show these borders. */
   zoomIn?: boolean;
 }

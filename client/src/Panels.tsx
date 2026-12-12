@@ -116,6 +116,7 @@ export function LeaderboardPanel({
   onBackToMine,
   onShowOnMap,
   mapNote,
+  mapStatus,
 }: {
   canvas: CanvasId;
   scope: BoardScope;
@@ -134,6 +135,8 @@ export function LeaderboardPanel({
   onShowOnMap: () => void;
   /** Why no borders are drawn (e.g. zoomed out too far). */
   mapNote: string | null;
+  /** Borders still loading here, or not loaded yet (shown under the hint). */
+  mapStatus: string | null;
 }) {
   const rows = board?.entries ?? [];
   // Equal scores share a rank (1, 1, 3), matching the rank on profiles.
@@ -217,6 +220,11 @@ export function LeaderboardPanel({
         <p className="muted small map-hint">
           {mapNote ?? `Tap any ${AREA_WORD[scope]} on the map to see its leaderboard.`}
           {canvas === 'battle' && !mapNote && ' Each is coloured by the team with more pixels there.'}
+        </p>
+      )}
+      {scope !== 'world' && mapStatus && (
+        <p className="muted small map-status" role="status">
+          {mapStatus}
         </p>
       )}
     </Sheet>

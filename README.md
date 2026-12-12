@@ -25,7 +25,9 @@ neither, the area within about 13 km. Cities come from OpenStreetMap too, and co
 [Natural Earth](https://www.naturalearthdata.com/) (public domain). While the leaderboard is open,
 the map shows the borders of every neighbourhood, city or country (whichever tab is open): tap one
 to see its leaderboard. In **Competition**, each area is filled with the colour of the team that owns
-more of its pixels over the chosen time frame. The
+more of its pixels over the chosen time frame. Neighbourhood borders come from a free, shared map
+server, so the first look at a new place can take a minute or two (the panel says when it is still
+loading); after that they are kept and appear at once. The
 **time-lapse** button replays how the area on screen was painted. Accounts have a username and
 password, so you can log in on several devices.
 
@@ -132,8 +134,12 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
   time-lapse history), `ownership` (pixels owned per player per canvas, updated in the same transaction
   as each edit). Older databases are upgraded automatically on start.
 - **Neighbourhoods** (`server/neighbourhoods.ts`): boundaries are fetched from the free Overpass API
-  the first time an area is asked about, then cached in the database. Set `NEIGHBOURHOODS=off` to
-  disable lookups. Queries go to the public Overpass servers one at a time, moving on to a mirror
+  the first time an area is asked about (by a player's location, or by looking at it on the map with
+  the local leaderboard open), then cached in the database. The public servers take ~40 s to answer
+  even a tiny query, so each query covers a whole lookup area (grid level 10, about 30 km across),
+  split into quarters if a server says it is too big; map views ask for the areas nearest the middle
+  first, at most three at a time. A city or town is used only where it has no neighbourhoods of its
+  own. Set `NEIGHBOURHOODS=off` to disable lookups. Queries go to the public Overpass servers one at a time, moving on to a mirror
   when one is busy; when every server is busy they are tried again after 5, 15 and 45 seconds, and a
   failed area waits from one minute up to 30 minutes before it is asked about again. `OVERPASS_URL`
   (one URL or a comma-separated list) overrides them. All SQL lives in one class to ease a move to

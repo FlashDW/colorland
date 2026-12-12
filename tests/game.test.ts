@@ -9,7 +9,7 @@ import { clientIp, createApp, isDirectLocal, type AppOptions } from '../server/a
 import { Store } from '../server/db.js';
 import { backupDatabase, copyDatabaseOnce, defaultDbPath } from '../server/storage.js';
 import { TileRenderer } from '../server/tiles.js';
-import { assembleRings, hoodOutline, makeHood, Neighbourhoods, overpassProvider, parseOverpass, pointInRings, type Hood } from '../server/neighbourhoods.js';
+import { assembleRings, hoodOutline, makeHood, Neighbourhoods, overpassProvider, parseOverpass, pointInRings, TooBigError, type Hood } from '../server/neighbourhoods.js';
 import { createServer, get } from 'node:http';
 import { lngLatToCell, gridToLngLat, isWithinReach } from '../shared/grid.js';
 import type { Leaderboard, LocationStatus, PaintResult, PixelDTO } from '../shared/protocol.js';
@@ -375,6 +375,9 @@ test('outside any neighbourhood the town is used; slow or failed lookups are exp
     assert.equal((await at(SLOW)).area?.status, 'ready', 'looked up; nothing contains this point');
 
     assert.equal((await at(FAIL)).area?.status, 'failed');
+    const failed = await (await fetch(`${url}/api/areas?scope=hood&w=${FAIL.lng - 0.01}&s=${FAIL.lat - 0.01}&e=${FAIL.lng + 0.01}&n=${FAIL.lat + 0.01}`)).json();
+    assert.equal(failed.failed, true, 'the map says this view could not be loaded yet');
+    assert.ok(!failed.pending);
   } finally {
     await app.close();
     await start();
@@ -666,6 +669,86 @@ test('neighbourhood outlines for the map: holes stay holes, and only the smalles
     'the city is shown as its neighbourhoods; a district mostly without them stays',
   );
   store.close();
+});
+
+test('a city with neighbourhoods is never shown or used as one; a township with a hamlet still is', async () => {
+  const sq = (x: number, y: number, d: number): [number, number][] => [[x, y], [x + d, y], [x + d, y + d], [x, y + d], [x, y]];
+  const store = new Store(join(dir, 'cities.db'));
+  // Pittsburgh: only three of its neighbourhoods known so far, covering a small part of it.
+  const city = makeHood('r1', 'Pittsburgh', 'town', [sq(0, 0, 0.2)])!;
+  const parts = [0.01, 0.05, 0.09].map((x, i) => makeHood(`r${10 + i}`, `Hood ${i + 1}`, 'neighbourhood', [sq(x, 0.01, 0.02)])!);
+  // A rural township with one small hamlet mapped inside it.
+  const township = makeHood('r2', 'Rural Township', 'town', [sq(1, 0, 0.2)])!;
+  const hamlet = makeHood('r3', 'Hamlet', 'neighbourhood', [sq(1.01, 0.01, 0.01)])!;
+  store.saveHoods('t', [city, ...parts, township, hamlet]);
+  const hoods = new Neighbourhoods(store, null);
+  assert.deepEqual(
+    hoods.inView(-0.1, -0.1, 1.3, 0.3).map((h) => h.name).sort(),
+    ['Hamlet', 'Hood 1', 'Hood 2', 'Hood 3', 'Rural Township'],
+  );
+  assert.equal((await hoods.at(0.02, 0.02))?.name, 'Hood 1');
+  assert.equal((await hoods.at(0.035, 0.02))?.name, 'Hood 1', 'between neighbourhoods: the nearest one');
+  assert.equal(await hoods.at(0.15, 0.15), null, 'far from any: not the city (the caller uses a radius)');
+  assert.equal((await hoods.at(1.15, 0.15))?.name, 'Rural Township');
+  assert.equal((await hoods.at(1.015, 0.015))?.name, 'Hamlet');
+  store.close();
+});
+
+test('neighbourhoods are looked up a whole city at a time, nearest the middle of the map first', async () => {
+  const store = new Store(join(dir, 'lookups.db'));
+  const asked: { south: number; west: number; north: number; east: number }[] = [];
+  const waiting: (() => void)[] = [];
+  const square = (id: string, x: number, y: number) => makeHood(id, id, 'neighbourhood', [[[x, y], [x + 0.001, y], [x + 0.001, y + 0.001], [x, y + 0.001], [x, y]]])!;
+  // Areas a whole lookup area wide (0.35°) are too big; quarters answer.
+  const provider = async (b: { south: number; west: number; north: number; east: number }) => {
+    asked.push(b);
+    if (b.east - b.west > 0.3) throw new TooBigError('runtime error: Query timed out in "query" at line 3');
+    await new Promise<void>((r) => waiting.push(r));
+    return [square(`q${asked.length}`, (b.west + b.east) / 2, (b.south + b.north) / 2)];
+  };
+  const hoods = new Neighbourhoods(store, provider, 2000);
+  const release = async () => {
+    while (waiting.length) waiting.shift()!();
+    await new Promise((r) => setTimeout(r, 10));
+  };
+  // A point: one lookup area, too big, so only the quarter holding the point.
+  const P = { lng: 2.35, lat: 48.86 };
+  const found = hoods.at(P.lng, P.lat);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(asked.length, 2);
+  assert.ok(asked[0].east - asked[0].west > 0.3 && asked[1].east - asked[1].west < 0.2, 'the whole area, then a quarter');
+  assert.ok(asked[1].west <= P.lng && P.lng <= asked[1].east && asked[1].south <= P.lat && P.lat <= asked[1].north);
+  await release();
+  await found;
+  assert.equal(hoods.status(P.lng, P.lat), 'ready');
+
+  // A map view of several lookup areas: at most three at a time, the middle first.
+  asked.length = 0;
+  const view = { w: -80.6, s: 40.2, e: -79.4, n: 40.7 }; // ~4 × 2 lookup areas around Pittsburgh
+  const inside = (q: (typeof asked)[number], lng: number, lat: number) => q.west <= lng && lng <= q.east && q.south <= lat && lat <= q.north;
+  const first = hoods.prefetch(view.w, view.s, view.e, view.n);
+  assert.deepEqual(first, { pending: true, failed: false });
+  assert.equal(asked.length, 3, 'three lookups at once');
+  assert.ok(inside(asked[0], -80, 40.45), 'the middle first');
+  await new Promise((r) => setTimeout(r, 10)); // all three too big
+  // Asked again (as the map does while loading): their quarters, still three at a time, middle first.
+  asked.length = 0;
+  assert.deepEqual(hoods.prefetch(view.w, view.s, view.e, view.n), { pending: true, failed: false });
+  assert.equal(asked.length, 3);
+  assert.ok(asked.every((q) => q.east - q.west < 0.2));
+  assert.ok(inside(asked[0], -80, 40.45), 'the quarter in the middle first');
+  await release();
+  store.close();
+
+  // Areas already looked up in the older, smaller pieces still count for leaderboards.
+  const old = new Store(join(dir, 'older-lookups.db'));
+  const c = lngLatToCell(-79.92, 40.44, 12);
+  old.saveHoods(`v2:12:${c.x}:${c.y}`, [makeHood('r9', 'Squirrel Hill North', 'neighbourhood', [[[-79.93, 40.43], [-79.91, 40.43], [-79.91, 40.45], [-79.93, 40.45], [-79.93, 40.43]]])!]);
+  let calls = 0;
+  const legacy = new Neighbourhoods(old, async () => (calls++, []), 2000);
+  assert.equal((await legacy.at(-79.92, 40.44))?.name, 'Squirrel Hill North');
+  assert.equal(calls, 0, 'no new lookup needed');
+  old.close();
 });
 
 test('neighbourhood lookups move on to another Overpass server when one is busy, and retry later', async () => {

@@ -764,6 +764,15 @@ export function App() {
           onBackToMine={() => setPicked(null)}
           onShowOnMap={() => scope !== 'world' && void showArea(scope, shownBoard?.area)}
           mapNote={areaData?.scope === scope && areaData.zoomIn ? `Zoom in to see ${scope === 'hood' ? 'neighbourhood' : 'city'} borders.` : null}
+          mapStatus={
+            scope !== 'hood' || areaData?.scope !== 'hood' || areaData.zoomIn
+              ? null
+              : areaData.pending
+                ? 'Loading the neighbourhoods here… The first look at a new place can take a minute or two.'
+                : areaData.failed
+                  ? "Some neighbourhoods here couldn't be loaded yet: the free map server is busy. Trying again soon."
+                  : null
+          }
           me={me}
           onClose={() => setPanel(null)}
           onOpenPlayer={(u) => setPanel({ kind: 'profile', username: u })}

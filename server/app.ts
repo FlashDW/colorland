@@ -532,7 +532,9 @@ export function createApp(opts: AppOptions) {
     }
     if (scope === 'hood') {
       if (east - west > HOOD_VIEW_MAX || north - south > HOOD_VIEW_MAX) return res.json({ ...out, zoomIn: true });
-      out.pending = hoods.prefetch(west, south, east, north);
+      const lookups = hoods.prefetch(west, south, east, north);
+      if (lookups.pending) out.pending = true;
+      if (lookups.failed) out.failed = true;
       for (const h of hoods.inView(west, south, east, north)) {
         out.areas.push({
           id: h.id, name: h.name, kind: h.kind, bbox: [h.west, h.south, h.east, h.north],

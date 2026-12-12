@@ -1,12 +1,15 @@
 /**
  * Real-world neighbourhoods for local leaderboards, from OpenStreetMap via the Overpass API.
  *
- * The world is split into lookup tiles (grid level 12, roughly 7–10 km across). The first time
- * someone asks about a place, every neighbourhood polygon touching that tile is downloaded once
- * and cached in the database; after that, lookups are local point-in-polygon tests.
+ * The world is split into lookup areas (grid level 10, roughly 25–40 km across: a whole city in
+ * one query, as the public servers take ~40 s to answer even a tiny one). The first time someone
+ * asks about a place, or looks at it on the map, every neighbourhood polygon touching that area is
+ * downloaded once and cached in the database; after that, lookups are local point-in-polygon tests.
+ * An area too big for one query is asked for in quarters (down to level 12).
  * The smallest area containing a point wins: a neighbourhood if the city has them, otherwise the
- * town, borough or township (many suburbs have no neighbourhoods inside them). Where OpenStreetMap
- * has neither, callers fall back to a fixed radius.
+ * town, borough or township (many suburbs have no neighbourhoods inside them). A city with
+ * neighbourhoods is never used itself. Where OpenStreetMap has neither, callers fall back to a
+ * fixed radius.
  */
 import { gridToLngLat, lngLatToCell } from '../shared/grid.js';
 import type { Store, StoredHood } from './db.js';
@@ -28,7 +31,9 @@ export interface Hood {
 export type BBox = { south: number; west: number; north: number; east: number };
 export type HoodProvider = (bbox: BBox) => Promise<Hood[]>;
 
-const TILE_LEVEL = 12;
+/** Lookup areas: one query each, split into quarters (down to the smallest level) when too big. */
+const TILE_LEVEL = 10;
+const SMALLEST_TILE_LEVEL = 12;
 /** Bumped when the query changes, so areas looked up with an older query are fetched again. */
 const QUERY_VERSION = 2;
 /** After a failed lookup, a tile waits this long before it is tried again, doubling each time (to 30 min). */
@@ -219,6 +224,8 @@ export const OVERPASS_SERVERS = [
 
 /** A server that is busy (or rate-limiting us): worth trying again a little later. */
 class BusyError extends Error {}
+/** The query ran out of time or memory: ask for a smaller area instead. */
+export class TooBigError extends Error {}
 
 /** The readable part of an error page (Overpass sends HTML/XML, or plain text, when it cannot answer). */
 export function errorPageText(text: string): string {
@@ -232,10 +239,11 @@ export function errorPageText(text: string): string {
   return error.slice(0, 160) || '(empty reply)';
 }
 const BUSY_RE = /rate.?limit|too many|capacity|busy|timeout|timed out|try again/i;
+const TOO_BIG_RE = /query timed out|out of memory/i;
 
 async function queryOverpass(url: string, { south, west, north, east }: BBox): Promise<Hood[]> {
   const b = `${south},${west},${north},${east}`;
-  const query = `[out:json][timeout:30];
+  const query = `[out:json][timeout:60];
 (
   relation["boundary"="administrative"]["admin_level"~"^(9|10)$"](${b});
   relation["place"~"^(neighbourhood|suburb|quarter|borough)$"](${b});
@@ -257,6 +265,7 @@ out geom;`;
   const text = await res.text();
   if (!res.ok) {
     const why = `HTTP ${res.status}: ${errorPageText(text)}`;
+    if (TOO_BIG_RE.test(why)) throw new TooBigError(why);
     throw [429, 502, 503, 504].includes(res.status) ? new BusyError(why) : new Error(why);
   }
   let json: { remark?: unknown };
@@ -269,7 +278,8 @@ out geom;`;
   }
   // A query that ran out of time or memory still answers 200, with partial data and a remark.
   if (typeof json.remark === 'string' && /error|timed out|out of memory/i.test(json.remark)) {
-    throw new BusyError(json.remark.slice(0, 120));
+    const why = json.remark.slice(0, 120);
+    throw TOO_BIG_RE.test(why) ? new TooBigError(why) : new BusyError(why);
   }
   return parseOverpass(json as Parameters<typeof parseOverpass>[0]);
 }
@@ -289,6 +299,7 @@ export function overpassProvider(
     const where = `${((bbox.north + bbox.south) / 2).toFixed(2)}, ${((bbox.east + bbox.west) / 2).toFixed(2)}`;
     const run = async () => {
       let errors: string[] = [];
+      let tooBig = false;
       for (let round = 0; ; round++) {
         let busy = false;
         errors = [];
@@ -302,15 +313,17 @@ export function overpassProvider(
             return hoods;
           } catch (e) {
             busy ||= e instanceof BusyError || (e as Error).name === 'TimeoutError';
+            tooBig ||= e instanceof TooBigError;
             errors.push(`${new URL(urls[k]).host}: ${(e as Error).message}`);
           }
         }
-        // Every server failed. If any was only busy, wait (longer each time) and try them all again.
-        if (!busy || round >= backoffMs.length) break;
+        // Every server failed. If any was only busy, wait (longer each time) and try them all again,
+        // unless one said the area is too big: then the caller asks for smaller ones instead.
+        if (!busy || tooBig || round >= backoffMs.length) break;
         console.log(`[neighbourhoods] servers busy around ${where}; trying again in ${backoffMs[round] / 1000} s`);
         await new Promise((r) => setTimeout(r, backoffMs[round]));
       }
-      throw new Error(errors.join('; '));
+      throw tooBig ? new TooBigError(errors.join('; ')) : new Error(errors.join('; '));
     };
     const job = queue.then(run, run);
     queue = job.catch(() => {});
@@ -322,11 +335,34 @@ export function overpassProvider(
 
 const fromStored = (h: StoredHood): Hood => ({ ...h, rings: JSON.parse(h.rings) });
 
+/** Distance in metres from a point to the nearest edge of some rings (flat-earth, fine for ~1 km). */
+function distanceToRings(lng: number, lat: number, rings: Ring[]): number {
+  const kx = 111320 * Math.cos((lat * Math.PI) / 180);
+  const ky = 110540;
+  let best = Infinity;
+  for (const ring of rings) {
+    for (let i = 1; i < ring.length; i++) {
+      const ax = (ring[i - 1][0] - lng) * kx, ay = (ring[i - 1][1] - lat) * ky;
+      const bx = (ring[i][0] - lng) * kx, by = (ring[i][1] - lat) * ky;
+      const dx = bx - ax, dy = by - ay;
+      const t = dx || dy ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / (dx * dx + dy * dy))) : 0;
+      best = Math.min(best, Math.hypot(ax + t * dx, ay + t * dy));
+    }
+  }
+  return best;
+}
+
+type TileState = 'ready' | 'loading' | 'waiting' | 'failed';
+
 export class Neighbourhoods {
   private inFlight = new Map<string, Promise<void>>();
-  /** Whether a neighbourhood is covered by smaller ones (reset whenever new ones are saved). */
-  private covered = new Map<string, boolean>();
+  /** Whether a neighbourhood is left off the map (reset whenever new ones are saved). */
+  private hidden = new Map<string, boolean>();
+  /** Parsed outlines, so map views do not re-read every polygon (reset whenever new ones are saved). */
+  private parsed = new Map<string, Hood>();
   private failedAt = new Map<string, { at: number; wait: number }>();
+  /** Lookup areas a server could not answer in one query: asked for in quarters instead. */
+  private tooBig = new Set<string>();
 
   constructor(
     private store: Store,
@@ -335,54 +371,129 @@ export class Neighbourhoods {
     private waitMs = 12_000,
   ) {}
 
-  private tileOf(lng: number, lat: number) {
+  private key = (level: number, x: number, y: number) => `v${QUERY_VERSION}:${level}:${x}:${y}`;
+
+  private fresh(key: string) {
+    const fetched = this.store.coverage(key);
+    return !!fetched && Date.now() - fetched < REFRESH_AFTER_MS;
+  }
+
+  private waitingAfterFailure(key: string) {
+    const f = this.failedAt.get(key);
+    return !!f && Date.now() - f.at < f.wait;
+  }
+
+  private parse = (h: StoredHood): Hood => {
+    let out = this.parsed.get(h.id);
+    if (!out) {
+      out = fromStored(h);
+      if (this.parsed.size >= 4000) this.parsed.clear();
+      this.parsed.set(h.id, out);
+    }
+    return out;
+  };
+
+  /** Whether the lookup area around this point, or the part of it holding the point, is downloaded. */
+  private readyAt(lng: number, lat: number) {
+    for (let level = TILE_LEVEL; level <= SMALLEST_TILE_LEVEL; level++) {
+      const c = lngLatToCell(lng, lat, level);
+      if (this.fresh(this.key(level, c.x, c.y))) return true;
+    }
+    return false;
+  }
+
+  /** Downloads one lookup area (once at a time, and not while waiting after a failure). */
+  private fetchTile(level: number, x: number, y: number): Promise<void> {
+    const key = this.key(level, x, y);
+    const running = this.inFlight.get(key);
+    if (running) return running;
+    if (!this.provider || this.waitingAfterFailure(key)) return Promise.resolve();
+    const failed = this.failedAt.get(key);
+    const [west, north] = gridToLngLat(x, y, level);
+    const [east, south] = gridToLngLat(x + 1, y + 1, level);
+    const job = this.provider({ south, west, north, east })
+      .then((hoods) => {
+        this.store.saveHoods(key, hoods);
+        this.hidden.clear();
+        this.parsed.clear();
+        this.failedAt.delete(key);
+      })
+      .catch((e) => {
+        if (e instanceof TooBigError && level < SMALLEST_TILE_LEVEL) {
+          this.tooBig.add(key);
+          console.log(`[neighbourhoods] too much around ${((north + south) / 2).toFixed(2)}, ${((east + west) / 2).toFixed(2)} for one query; asking for quarters`);
+          return;
+        }
+        const wait = failed ? Math.min(MAX_RETRY_AFTER_MS, failed.wait * 2) : RETRY_AFTER_FAILURE_MS;
+        this.failedAt.set(key, { at: Date.now(), wait });
+        console.warn(
+          `[neighbourhoods] lookup failed (${(e as Error).message}); using radius fallback, trying again in ${Math.round(wait / 60_000)} min`,
+        );
+      })
+      .finally(() => this.inFlight.delete(key));
+    this.inFlight.set(key, job);
+    return job;
+  }
+
+  /** The quarters of a lookup area that `want` accepts (e.g. those in view, or holding a point). */
+  private quarters(level: number, x: number, y: number, want: (level: number, x: number, y: number) => boolean) {
+    return [[0, 0], [1, 0], [0, 1], [1, 1]]
+      .map(([dx, dy]) => [level + 1, 2 * x + dx, 2 * y + dy] as const)
+      .filter(([l, qx, qy]) => want(l, qx, qy));
+  }
+
+  /** Makes sure a lookup area is downloaded: in one query, or as quarters if that proved too big. */
+  private async ensureTile(level: number, x: number, y: number, want: (level: number, x: number, y: number) => boolean): Promise<void> {
+    const key = this.key(level, x, y);
+    if (this.fresh(key)) return;
+    if (!this.tooBig.has(key)) {
+      await this.fetchTile(level, x, y);
+      if (!this.tooBig.has(key)) return;
+    }
+    await Promise.all(this.quarters(level, x, y, want).map(([l, qx, qy]) => this.ensureTile(l, qx, qy, want)));
+  }
+
+  /** Where a lookup area stands, combining its quarters if it had to be split. */
+  private tileState(level: number, x: number, y: number, want: (level: number, x: number, y: number) => boolean): TileState {
+    const key = this.key(level, x, y);
+    if (this.fresh(key)) return 'ready';
+    if (this.tooBig.has(key)) {
+      const states = this.quarters(level, x, y, want).map(([l, qx, qy]) => this.tileState(l, qx, qy, want));
+      for (const s of ['loading', 'waiting', 'failed'] as const) if (states.includes(s)) return s;
+      return 'ready';
+    }
+    if (this.inFlight.has(key)) return 'loading';
+    return this.waitingAfterFailure(key) ? 'failed' : 'waiting';
+  }
+
+  /** Makes sure the area around this point has been downloaded. */
+  private async ensure(lng: number, lat: number) {
+    if (!this.provider || this.readyAt(lng, lat)) return;
+    const holds = (level: number, x: number, y: number) => {
+      const c = lngLatToCell(lng, lat, level);
+      return c.x === x && c.y === y;
+    };
     const c = lngLatToCell(lng, lat, TILE_LEVEL);
-    return { key: `v${QUERY_VERSION}:${TILE_LEVEL}:${c.x}:${c.y}`, ...c };
+    await this.ensureTile(TILE_LEVEL, c.x, c.y, holds);
   }
 
   /** Whether this point's area has been looked up: for explaining a radius fallback. */
   status(lng: number, lat: number): 'ready' | 'pending' | 'failed' | 'off' {
     if (!this.provider) return 'off';
-    const t = this.tileOf(lng, lat);
-    if (this.inFlight.has(t.key)) return 'pending';
-    if (this.store.coverage(t.key)) return 'ready';
-    return this.failedAt.has(t.key) ? 'failed' : 'pending';
-  }
-
-  /** Makes sure the lookup tile containing this point has been downloaded (once). */
-  private async ensure(lng: number, lat: number) {
-    if (!this.provider) return;
-    const t = this.tileOf(lng, lat);
-    const fetched = this.store.coverage(t.key);
-    if (fetched && Date.now() - fetched < REFRESH_AFTER_MS) return;
-    const failed = this.failedAt.get(t.key);
-    if (failed && Date.now() - failed.at < failed.wait) return;
-    let job = this.inFlight.get(t.key);
-    if (!job) {
-      const [west, north] = gridToLngLat(t.x, t.y, TILE_LEVEL);
-      const [east, south] = gridToLngLat(t.x + 1, t.y + 1, TILE_LEVEL);
-      job = this.provider({ south, west, north, east })
-        .then((hoods) => {
-          this.store.saveHoods(t.key, hoods);
-          this.covered.clear();
-          this.failedAt.delete(t.key);
-        })
-        .catch((e) => {
-          const wait = failed ? Math.min(MAX_RETRY_AFTER_MS, failed.wait * 2) : RETRY_AFTER_FAILURE_MS;
-          this.failedAt.set(t.key, { at: Date.now(), wait });
-          console.warn(
-            `[neighbourhoods] lookup failed (${(e as Error).message}); using radius fallback, trying again in ${Math.round(wait / 60_000)} min`,
-          );
-        })
-        .finally(() => this.inFlight.delete(t.key));
-      this.inFlight.set(t.key, job);
-    }
-    await job;
+    if (this.readyAt(lng, lat)) return 'ready';
+    const c = lngLatToCell(lng, lat, TILE_LEVEL);
+    const state = this.tileState(TILE_LEVEL, c.x, c.y, (level, x, y) => {
+      const p = lngLatToCell(lng, lat, level);
+      return p.x === x && p.y === y;
+    });
+    return state === 'failed' ? 'failed' : 'pending';
   }
 
   /**
-   * The smallest known neighbourhood containing the point, or null. Waits at most `waitMs` for a
-   * first download of the area; after that the lookup carries on in the background.
+   * The neighbourhood a point is in, or null. Waits at most `waitMs` for a first download of the
+   * area; after that the lookup carries on in the background. A city with neighbourhoods is never
+   * the answer: in a gap between its neighbourhoods (a river, an unmapped corner), the nearest
+   * one within a kilometre is.
    */
   async at(lng: number, lat: number, waitMs = this.waitMs): Promise<Hood | null> {
     let timer: NodeJS.Timeout | undefined;
@@ -390,12 +501,28 @@ export class Neighbourhoods {
       this.ensure(lng, lat),
       new Promise((r) => (timer = setTimeout(r, waitMs))),
     ]).finally(() => clearTimeout(timer));
-    const matches = this.store
+    const here = this.store
       .hoodsAt(lng, lat)
-      .map(fromStored)
+      .map(this.parse)
       .filter((h) => pointInRings(lng, lat, h.rings))
       .sort((a, b) => a.area - b.area);
-    return matches[0] ?? null;
+    const shown = here.find((h) => !this.isHidden(h));
+    if (shown || !here.length) return shown ?? null;
+    return this.nearest(lng, lat, 1000) ?? here.find((h) => tierOf(h.kind) === 'hood') ?? null;
+  }
+
+  /** The closest area shown on the map within `maxMetres` of a point. */
+  private nearest(lng: number, lat: number, maxMetres: number): Hood | null {
+    const dLat = maxMetres / 110540;
+    const dLng = maxMetres / (111320 * Math.cos((lat * Math.PI) / 180));
+    let best: Hood | null = null;
+    let bestD = maxMetres;
+    for (const h of this.store.hoodsIn(lng - dLng, lat - dLat, lng + dLng, lat + dLat).map(this.parse)) {
+      if (this.isHidden(h)) continue;
+      const d = distanceToRings(lng, lat, h.rings);
+      if (d <= bestD) (best = h), (bestD = d);
+    }
+    return best;
   }
 
   byId(id: string): Hood | null {
@@ -403,39 +530,66 @@ export class Neighbourhoods {
     return h ? fromStored(h) : null;
   }
 
-  /**
-   * Starts looking up every lookup tile a map view touches, if it touches at most `maxTiles`.
-   * True while any of them is still being looked up.
-   */
-  prefetch(west: number, south: number, east: number, north: number, maxTiles = 4): boolean {
-    if (!this.provider) return false;
-    const a = lngLatToCell(west, north, TILE_LEVEL);
-    const b = lngLatToCell(east, south, TILE_LEVEL);
-    if ((b.x - a.x + 1) * (b.y - a.y + 1) > maxTiles) return false;
-    let pending = false;
-    for (let x = a.x; x <= b.x; x++) {
-      for (let y = a.y; y <= b.y; y++) {
-        const [lng, lat] = gridToLngLat(x + 0.5, y + 0.5, TILE_LEVEL);
-        void this.ensure(lng, lat);
-        if (this.inFlight.has(this.tileOf(lng, lat).key)) pending = true;
-      }
-    }
-    return pending;
+  /** The parts of a lookup area still to download: itself, or the wanted quarters of one too big. */
+  private missing(level: number, x: number, y: number, want: (level: number, x: number, y: number) => boolean): [number, number, number][] {
+    if (this.fresh(this.key(level, x, y))) return [];
+    if (!this.tooBig.has(this.key(level, x, y))) return [[level, x, y]];
+    return this.quarters(level, x, y, want).flatMap(([l, qx, qy]) => this.missing(l, qx, qy, want));
   }
 
   /**
-   * True if smaller neighbourhoods cover (nearly) all of this one, like a city made of
-   * neighbourhoods: then those are shown instead. One with only a few small ones inside stays.
+   * Starts looking up the lookup areas a map view touches, nearest the middle first, keeping at
+   * most `maxActive` lookups going (the rest start on later calls, as the client asks again).
+   * `pending`: some are still to come; `failed`: some could not be looked up just now.
    */
-  private isCovered(h: Hood): boolean {
-    let known = this.covered.get(h.id);
+  prefetch(west: number, south: number, east: number, north: number, maxActive = 3): { pending: boolean; failed: boolean } {
+    if (!this.provider) return { pending: false, failed: false };
+    const a = lngLatToCell(west, north, TILE_LEVEL);
+    const b = lngLatToCell(east, south, TILE_LEVEL);
+    if ((b.x - a.x + 1) * (b.y - a.y + 1) > 40) return { pending: false, failed: false };
+    const inView = (level: number, x: number, y: number) => {
+      const [w, n] = gridToLngLat(x, y, level);
+      const [e, s] = gridToLngLat(x + 1, y + 1, level);
+      return w < east && e > west && s < north && n > south;
+    };
+    const mid = [(west + east) / 2, (south + north) / 2];
+    const away = ([level, x, y]: [number, number, number]) => {
+      const [lng, lat] = gridToLngLat(x + 0.5, y + 0.5, level);
+      return Math.hypot(lng - mid[0], lat - mid[1]);
+    };
+    const todo: [number, number, number][] = [];
+    for (let x = a.x; x <= b.x; x++) for (let y = a.y; y <= b.y; y++) todo.push(...this.missing(TILE_LEVEL, x, y, inView));
+    todo.sort((p, q) => away(p) - away(q));
+    let pending = false;
+    let failed = false;
+    for (const [level, x, y] of todo) {
+      const key = this.key(level, x, y);
+      if (this.waitingAfterFailure(key)) {
+        failed = true;
+        continue;
+      }
+      pending = true;
+      if (!this.inFlight.has(key) && this.inFlight.size < maxActive) void this.fetchTile(level, x, y);
+    }
+    return { pending, failed };
+  }
+
+  /**
+   * Whether an area is left off the map, its neighbourhoods shown instead: a town or city with
+   * neighbourhoods of its own (at least three, or covering 30% of it), or any area almost
+   * entirely split into smaller ones. A district with only a few small ones inside stays.
+   */
+  private isHidden(h: Hood): boolean {
+    let known = this.hidden.get(h.id);
     if (known === undefined) {
       const inside = this.store
         .hoodsIn(h.west, h.south, h.east, h.north)
-        .map(fromStored)
+        .map(this.parse)
         .filter((o) => o.id !== h.id && o.area < h.area * 0.9 && pointInRings(...innerPoint(o), h.rings));
-      known = inside.reduce((sum, o) => sum + o.area, 0) >= h.area * 0.85;
-      this.covered.set(h.id, known);
+      const share = (list: Hood[]) => list.reduce((sum, o) => sum + o.area, 0) / h.area;
+      const hoods = inside.filter((o) => tierOf(o.kind) === 'hood');
+      known = (tierOf(h.kind) === 'town' && (hoods.length >= 3 || share(hoods) >= 0.3)) || share(inside) >= 0.85;
+      this.hidden.set(h.id, known);
     }
     return known;
   }
@@ -444,20 +598,11 @@ export class Neighbourhoods {
    * The neighbourhoods to draw in a map view: the smallest areas, as the local leaderboard uses
    * (a town only where it has no neighbourhoods of its own). A click picks the smallest one there.
    */
-  inView(west: number, south: number, east: number, north: number, limit = 300): Hood[] {
+  inView(west: number, south: number, east: number, north: number, limit = 500): Hood[] {
     return this.store
       .hoodsIn(west, south, east, north)
-      .map(fromStored)
-      .filter((h) => !this.isCovered(h))
-      .sort((a, b) => a.area - b.area)
-      .slice(0, limit);
-  }
-
-  /** Neighbourhoods whose bounding box overlaps the given box (for drawing borders). */
-  near(west: number, south: number, east: number, north: number, limit = 150): Hood[] {
-    return this.store
-      .hoodsIn(west, south, east, north)
-      .map(fromStored)
+      .map(this.parse)
+      .filter((h) => !this.isHidden(h))
       .sort((a, b) => a.area - b.area)
       .slice(0, limit);
   }
