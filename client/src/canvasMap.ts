@@ -7,6 +7,7 @@
 import {
   setWorkerUrl,
   Map as MLMap,
+  type ExpressionSpecification,
   type GeoJSONSource,
   type RasterTileSource,
   type StyleSpecification,
@@ -39,11 +40,6 @@ const BLANK_STYLE: StyleSpecification = {
 
 type FC = GeoJSON.FeatureCollection;
 const fc = (features: GeoJSON.Feature[] = []): FC => ({ type: 'FeatureCollection', features });
-/** Dark colours get a light dashed outline in a draft, light ones a dark one. */
-const isDark = (hex: string) => {
-  const n = parseInt(hex.slice(1), 16);
-  return 0.299 * (n >> 16) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255) < 110;
-};
 
 export interface CanvasMapEvents {
   /** A click or tap on a cell you cannot paint right now (out of reach, zoomed out, no location). */
@@ -307,17 +303,21 @@ export class CanvasMap {
       source: 'draft',
       paint: { 'fill-color': ['get', 'c'], 'fill-antialias': false },
     });
+    // Black dashes over a solid white line: bold, and visible on any colour (light or dark).
+    const draftLineWidth = ['interpolate', ['linear'], ['zoom'], PAINT_MIN_ZOOM, 2, 18, 3, 20, 4] as ExpressionSpecification;
+    m.addLayer({
+      id: 'draft-line-under',
+      type: 'line',
+      source: 'draft',
+      minzoom: PAINT_MIN_ZOOM,
+      paint: { 'line-color': '#ffffff', 'line-width': draftLineWidth },
+    });
     m.addLayer({
       id: 'draft-line',
       type: 'line',
       source: 'draft',
       minzoom: PAINT_MIN_ZOOM,
-      paint: {
-        'line-color': ['case', ['get', 'dark'], '#ffffff', '#111111'],
-        'line-opacity': 0.85,
-        'line-width': 1.5,
-        'line-dasharray': [1.5, 1.5],
-      },
+      paint: { 'line-color': '#111111', 'line-width': draftLineWidth, 'line-dasharray': [1.6, 1.6] },
     });
     m.addSource('reach', { type: 'geojson', data: fc() });
     m.addLayer({
@@ -628,7 +628,7 @@ export class CanvasMap {
     if (!this.ready) return;
     const features: GeoJSON.Feature[] = pixels.map((p) => ({
       type: 'Feature',
-      properties: { c: p.color, dark: isDark(p.color) },
+      properties: { c: p.color },
       geometry: { type: 'Polygon', coordinates: [cellRing(p.x, p.y, this.level)] },
     }));
     (this.map.getSource('draft') as GeoJSONSource).setData(fc(features));
