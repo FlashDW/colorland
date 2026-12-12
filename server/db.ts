@@ -163,6 +163,9 @@ export class Store {
 
   /** Creates the schema, or upgrades an older database in place, step by step. */
   private migrate() {
+    // Foreign-key checks are off while tables are renamed, copied and dropped (SQLite's advice for
+    // schema changes; it only works outside a transaction) and back on afterwards.
+    this.db.exec('PRAGMA foreign_keys = OFF');
     // IMMEDIATE takes the write lock before the version is read, so two servers starting at the same
     // moment cannot both run an upgrade: the second waits, then sees the database is up to date.
     this.db.exec('BEGIN IMMEDIATE');
@@ -192,9 +195,9 @@ export class Store {
               SELECT 'free', x, y, color, player_id, created_at FROM edits_v0 ORDER BY id;
             INSERT INTO ownership (player_id, canvas, owned)
               SELECT owner_id, 'free', COUNT(*) FROM pixels GROUP BY owner_id;
-            DROP TABLE players_v0;
             DROP TABLE pixels_v0;
             DROP TABLE edits_v0;
+            DROP TABLE players_v0;
           `);
         } else {
           this.db.exec(SCHEMA);
@@ -212,6 +215,8 @@ export class Store {
     } catch (e) {
       this.db.exec('ROLLBACK');
       throw e;
+    } finally {
+      this.db.exec('PRAGMA foreign_keys = ON');
     }
   }
 

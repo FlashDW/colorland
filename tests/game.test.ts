@@ -404,6 +404,7 @@ test('testing tools (simulated location, loose accuracy) are for the host comput
   assert.equal((await locate(phone, LAT, LNG, { accuracy: 20 })).ok, true);
 });
 
+// The real first-version layout, foreign keys included (they once made this upgrade fail).
 test('an old single-canvas database is upgraded without losing anything', () => {
   const path = join(dir, 'old.db');
   const old = new DatabaseSync(path);
@@ -411,11 +412,11 @@ test('an old single-canvas database is upgraded without losing anything', () => 
     CREATE TABLE players (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
       token TEXT NOT NULL UNIQUE, pixels_placed INTEGER NOT NULL DEFAULT 0, pixels_owned INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
     CREATE INDEX players_owned ON players (pixels_owned DESC);
-    CREATE TABLE pixels (x INTEGER NOT NULL, y INTEGER NOT NULL, color INTEGER NOT NULL, owner_id INTEGER NOT NULL,
+    CREATE TABLE pixels (x INTEGER NOT NULL, y INTEGER NOT NULL, color INTEGER NOT NULL, owner_id INTEGER NOT NULL REFERENCES players(id),
       updated_at INTEGER NOT NULL, PRIMARY KEY (x, y)) WITHOUT ROWID;
     CREATE INDEX pixels_owner ON pixels (owner_id);
     CREATE TABLE edits (id INTEGER PRIMARY KEY AUTOINCREMENT, x INTEGER NOT NULL, y INTEGER NOT NULL, color INTEGER NOT NULL,
-      player_id INTEGER NOT NULL, created_at INTEGER NOT NULL);
+      player_id INTEGER NOT NULL REFERENCES players(id), created_at INTEGER NOT NULL);
     INSERT INTO players (username, token, pixels_owned, created_at) VALUES ('olduser', 'oldtoken', 2, 1);
     INSERT INTO pixels VALUES (5, 5, 255, 1, 1), (6, 5, 255, 1, 2);
     INSERT INTO edits (x, y, color, player_id, created_at) VALUES (5, 5, 255, 1, 1), (6, 5, 255, 1, 2);
