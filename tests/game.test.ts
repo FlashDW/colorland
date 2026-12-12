@@ -133,6 +133,67 @@ test('changing a password requires the current one', async () => {
   assert.equal((await post('/api/login', { username: 'dave', password: 'newpass1' })).status, 200);
 });
 
+test('sessions are stored hashed, never as the token itself', async () => {
+  const t = (await register('hashcheck')).body.token as string;
+  const db = new DatabaseSync(baseOpts.dbPath);
+  const rows = db.prepare('SELECT token FROM sessions').all() as { token: string }[];
+  db.close();
+  assert.ok(!rows.some((r) => r.token === t), 'raw token must not be in the database');
+  assert.ok(rows.every((r) => /^[0-9a-f]{64}$/.test(r.token)));
+});
+
+test('repeated wrong passwords are slowed down, then a correct one still works later', async () => {
+  await register('guessme', 'rightpass');
+  for (let i = 0; i < 10; i++) {
+    assert.equal((await post('/api/login', { username: 'guessme', password: `wrong${i}xx` })).status, 401);
+  }
+  const blocked = await post('/api/login', { username: 'guessme', password: 'rightpass' });
+  assert.equal(blocked.status, 429);
+  assert.match(blocked.body.error, /Too many attempts/);
+  // Other accounts are unaffected.
+  assert.equal((await post('/api/login', { username: 'bob', password: 'secret123' })).status, 200);
+});
+
+test('logging out ends that device\'s live connection only', async () => {
+  const second = (await post('/api/login', { username: 'bob', password: 'secret123' })).body.token;
+  const keep = await joinGame(bob);
+  const gone = await joinGame(second);
+  const closed = new Promise<string>((res) => gone.on('disconnect', res));
+  await post('/api/logout', {}, second);
+  assert.equal(await closed, 'io server disconnect');
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(keep.connected, 'the other device stays connected');
+  const retry = connect(url, { auth: { token: second }, transports: ['websocket'], forceNew: true });
+  sockets.push(retry);
+  assert.equal((await new Promise<Error>((res) => retry.on('connect_error', res))).message, 'unauthorized');
+});
+
+test('sign-ups through the tunnel are limited per visitor, but not from the host computer', async () => {
+  const viaTunnel = (name: string, ip: string) =>
+    fetch(`${url}/api/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': ip, 'cf-ray': 'test' },
+      body: JSON.stringify({ username: name, password: 'secret123' }),
+    });
+  for (let i = 0; i < 20; i++) assert.equal((await viaTunnel(`spam${i}x`, '203.0.113.9')).status, 200);
+  assert.equal((await viaTunnel('spam20x', '203.0.113.9')).status, 429);
+  assert.equal((await viaTunnel('friend1', '198.51.100.7')).status, 200, 'another visitor is fine');
+  assert.equal((await register('hostuser')).status, 200, 'the host computer is never limited');
+});
+
+test('changing a password signs out the other devices', async () => {
+  const t1 = (await register('erin')).body.token;
+  const t2 = (await post('/api/login', { username: 'erin', password: 'secret123' })).body.token;
+  const other = await joinGame(t2);
+  const closed = new Promise<string>((res) => other.on('disconnect', res));
+  const r = await post('/api/password', { password: 'brandnew1', current: 'secret123' }, t1);
+  assert.equal(r.status, 200);
+  assert.equal(r.body.signedOutOthers, true);
+  await closed;
+  assert.equal((await fetch(`${url}/api/me`, { headers: { authorization: `Bearer ${t2}` } })).status, 401);
+  assert.equal((await fetch(`${url}/api/me`, { headers: { authorization: `Bearer ${t1}` } })).status, 200);
+});
+
 test('unauthenticated sockets are rejected', async () => {
   const s = connect(url, { auth: { token: 'nope' }, transports: ['websocket'], forceNew: true });
   sockets.push(s);

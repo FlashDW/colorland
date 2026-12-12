@@ -25,7 +25,7 @@ export const api = {
   login: (username: string, password: string) => post('/api/login', { username, password }).then((r) => json<AuthResult>(r)),
   logout: (token: string) => post('/api/logout', {}, token).catch(() => undefined),
   setPassword: (token: string, password: string, current?: string) =>
-    post('/api/password', { password, current }, token).then((r) => json<{ ok: true }>(r)),
+    post('/api/password', { password, current }, token).then((r) => json<{ ok: true; signedOutOthers: boolean }>(r)),
   me: (token: string) =>
     fetch('/api/me', { headers: { authorization: `Bearer ${token}` } }).then((r) => json<PlayerStats>(r)),
   player: (username: string) =>

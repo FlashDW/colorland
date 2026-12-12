@@ -144,11 +144,20 @@ export function App() {
     if (!token || !config) return;
     const s = io({ auth: { token }, transports: ['websocket', 'polling'] });
     socket.current = s;
+    let connectedBefore = false;
     s.on('connect', () => {
       setConnected(true);
-      if (subs.current.length) s.emit('subscribe', { canvas: live.current.canvas, keys: subs.current });
+      if (connectedBefore) cm.current?.reload(); // we may have missed edits while offline
+      else if (subs.current.length) s.emit('subscribe', { canvas: live.current.canvas, keys: subs.current });
+      connectedBefore = true;
     });
-    s.on('disconnect', () => setConnected(false));
+    s.on('disconnect', (reason) => {
+      setConnected(false);
+      // The server only hangs up on purpose when this device was signed out elsewhere
+      // (e.g. a password change). Reconnecting re-checks the session; if it is gone,
+      // 'connect_error: unauthorized' below signs this device out.
+      if (reason === 'io server disconnect') s.connect();
+    });
     s.on('connect_error', (e) => {
       if (e.message === 'unauthorized') signOut();
     });
@@ -316,8 +325,10 @@ export function App() {
     m.flash(cell);
     s.emit('paint', { canvas, x: cell.x, y: cell.y, color: paintColor }, (res: PaintResult) => {
       if (res.ok) {
-        m.applyPixel(res.pixel, true);
+        // Not forced: if someone else's newer edit already arrived, theirs stays.
+        m.applyPixel(res.pixel);
         setMe((prev) => ({ ...res.stats, hasPassword: prev?.hasPassword }));
+        if (!res.changed && canvas === 'battle' && me) say(`Already Team ${TEAM_NAMES[me.team]}`);
       } else {
         m.restorePixel(cell.x, cell.y, prev);
         say(res.error, 'error');

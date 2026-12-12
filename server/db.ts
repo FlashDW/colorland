@@ -5,7 +5,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { hashPassword, newToken } from './auth.js';
+import { hashToken, newToken } from './auth.js';
 import type {
   CanvasId,
   CanvasStats,
@@ -34,7 +34,8 @@ export interface StoredHood {
   rings: string; // JSON: [lng, lat][][]
 }
 
-const SCHEMA_VERSION = 1;
+/** 1: two canvases, teams, passwords. 2: session tokens stored hashed. */
+const SCHEMA_VERSION = 2;
 
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS players (
@@ -44,7 +45,7 @@ const SCHEMA = `
     team          TEXT NOT NULL CHECK (team IN ('red', 'blue')),
     created_at    INTEGER NOT NULL
   );
-  -- One row per signed-in device.
+  -- One row per signed-in device. 'token' holds the SHA-256 of the device's token, never the token.
   CREATE TABLE IF NOT EXISTS sessions (
     token      TEXT PRIMARY KEY,
     player_id  INTEGER NOT NULL REFERENCES players(id),
@@ -118,6 +119,7 @@ export class Store {
       insertPlayer: p('INSERT INTO players (username, password_hash, team, created_at) VALUES (?, ?, ?, ?)'),
       insertSession: p('INSERT INTO sessions (token, player_id, created_at) VALUES (?, ?, ?)'),
       deleteSession: p('DELETE FROM sessions WHERE token = ?'),
+      deleteOtherSessions: p('DELETE FROM sessions WHERE player_id = ? AND token != ?'),
       playerByToken: p(`SELECT pl.id, pl.username, pl.team FROM sessions s JOIN players pl ON pl.id = s.player_id WHERE s.token = ?`),
       authRow: p('SELECT id, username, team, password_hash FROM players WHERE username = ?'),
       passwordById: p('SELECT password_hash FROM players WHERE id = ?'),
@@ -158,17 +160,20 @@ export class Store {
     };
   }
 
-  /** Creates the schema, upgrading a version-0 database (single canvas, no passwords/teams) in place. */
+  /** Creates the schema, or upgrades an older database in place, step by step. */
   private migrate() {
     const version = (this.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
-    if (version >= SCHEMA_VERSION) {
+    if (version > SCHEMA_VERSION) {
+      throw new Error(`This database was made by a newer version of Colorland (schema ${version}). Update the game.`);
+    }
+    if (version === SCHEMA_VERSION) {
       this.db.exec(SCHEMA + INDEXES);
       return;
     }
     const hasOld = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'players'").get();
     this.db.exec('BEGIN');
     try {
-      if (hasOld) {
+      if (version === 0 && hasOld) {
         this.db.exec(`
           ALTER TABLE players RENAME TO players_v0;
           ALTER TABLE pixels  RENAME TO pixels_v0;
@@ -192,6 +197,12 @@ export class Store {
       } else {
         this.db.exec(SCHEMA);
       }
+      if (version < 2) {
+        // v2: store only a hash of each session token. Existing devices stay signed in.
+        const rows = this.db.prepare('SELECT token FROM sessions').all() as { token: string }[];
+        const update = this.db.prepare('UPDATE sessions SET token = ? WHERE token = ?');
+        for (const { token } of rows) update.run(hashToken(token), token);
+      }
       this.db.exec(INDEXES);
       this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       this.db.exec('COMMIT');
@@ -202,21 +213,28 @@ export class Store {
   }
 
   // ---------- accounts ----------
-  createPlayer(username: string, password: string): Player & { token: string } {
+  /** Creates a player (with an already-hashed password) and a session for this device. */
+  createPlayer(username: string, passwordHash: string): Player & { token: string } {
     const team = randomTeam();
-    const res = this.q.insertPlayer.run(username, hashPassword(password), team, Date.now());
+    const res = this.q.insertPlayer.run(username, passwordHash, team, Date.now());
     const id = Number(res.lastInsertRowid);
     return { id, username, team, token: this.createSession(id) };
   }
 
+  /** Returns the new device token; only its hash is stored. */
   createSession(playerId: number): string {
     const token = newToken();
-    this.q.insertSession.run(token, playerId, Date.now());
+    this.q.insertSession.run(hashToken(token), playerId, Date.now());
     return token;
   }
 
   deleteSession(token: string) {
-    this.q.deleteSession.run(token);
+    this.q.deleteSession.run(hashToken(token));
+  }
+
+  /** Signs out every device of this player except the one holding `keepToken`. */
+  deleteOtherSessions(playerId: number, keepToken: string) {
+    this.q.deleteOtherSessions.run(playerId, hashToken(keepToken));
   }
 
   authRow(username: string) {
@@ -231,12 +249,17 @@ export class Store {
     return (this.q.passwordById.get(playerId) as { password_hash: string | null }).password_hash;
   }
 
-  setPassword(playerId: number, password: string) {
-    this.q.setPassword.run(hashPassword(password), playerId);
+  setPasswordHash(playerId: number, passwordHash: string) {
+    this.q.setPassword.run(passwordHash, playerId);
   }
 
   playerByToken(token: string): Player | undefined {
-    return this.q.playerByToken.get(token) as Player | undefined;
+    if (!token) return undefined;
+    return this.q.playerByToken.get(hashToken(token)) as Player | undefined;
+  }
+
+  playerByTokenHash(tokenHash: string): Player | undefined {
+    return this.q.playerByToken.get(tokenHash) as Player | undefined;
   }
 
   playerByName(username: string): Player | undefined {

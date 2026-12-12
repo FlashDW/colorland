@@ -1,7 +1,7 @@
 /**
  * Imperative MapLibre wrapper that renders the Colorland canvas:
  *   basemap → white "canvas wash" → overview raster tiles (zoomed out) →
- *   live vector pixels (zoomed in) → grid lines → your 3×3 reach → feedback.
+ *   live vector pixels (zoomed in) → grid lines → neighbourhood borders → your reach area → feedback.
  */
 import {
   setWorkerUrl,
@@ -83,6 +83,19 @@ export class CanvasMap {
     this.radius = cfg.reachRadius;
   }
 
+  /** Drop all loaded pixels and fetch the visible ones again (after a reconnect). */
+  reload() {
+    for (const c of this.loading.values()) c.abort();
+    this.loading.clear();
+    this.chunks.clear();
+    this.visible = [];
+    if (!this.ready) return;
+    this.overviewVersion++;
+    (this.map.getSource('overview') as RasterTileSource).setTiles([this.tileUrl()]);
+    this.queueRender();
+    this.updateViewport();
+  }
+
   /** Switch between the free-draw and competition canvases. */
   setCanvas(canvas: CanvasId) {
     if (canvas === this.canvas) return;
@@ -111,6 +124,7 @@ export class CanvasMap {
       pitchWithRotate: false,
       touchPitch: false,
       fadeDuration: 0,
+      renderWorldCopies: false, // one world: keeps chunk maths simple at the antimeridian
     });
     this.map.touchZoomRotate.disableRotation();
     this.map.keyboard.disableRotation();
@@ -492,7 +506,7 @@ export class CanvasMap {
     const rect = this.container.getBoundingClientRect();
     const fit = (0.62 * Math.min(rect.width, rect.height - 200)) / (2 * this.radius + 1); // px per cell
     // MapLibre: a level-L cell is 512·2^(z-L) px wide.
-    return Math.max(15.5, Math.min(this.level - 2.5, this.level - 9 + Math.log2(fit)));
+    return Math.max(PAINT_MIN_ZOOM + 0.5, Math.min(this.level - 2.5, this.level - 9 + Math.log2(fit)));
   }
 
   flyToCell(cell: Cell, zoom = 19) {

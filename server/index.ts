@@ -1,3 +1,7 @@
+import { existsSync } from 'node:fs';
+
+// Settings from a .env file, if there is one (see .env.example).
+if (existsSync('.env')) process.loadEnvFile('.env');
 // Cross-platform setup (no shell-specific env syntax in package.json scripts).
 if (process.argv.includes('--production')) process.env.NODE_ENV = 'production';
 // node:sqlite prints an "experimental" warning on every start; hide just that one.
@@ -23,4 +27,3 @@ console.log(
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.on(sig, () => app.close().then(() => process.exit(0)));
 }
-export {};

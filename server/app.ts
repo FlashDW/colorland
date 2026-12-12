@@ -1,11 +1,11 @@
-import express, { type Request } from 'express';
+import express, { type Request, type Response } from 'express';
 import { createServer } from 'node:http';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { Server, type Socket } from 'socket.io';
 import { Store, type Player } from './db.js';
 import { TileRenderer } from './tiles.js';
-import { validPassword, verifyPassword, PASSWORD_MIN } from './auth.js';
+import { hashPassword, hashToken, PASSWORD_MIN, Throttle, validPassword, verifyPassword } from './auth.js';
 import { Neighbourhoods, pointInRings, type HoodProvider } from './neighbourhoods.js';
 import {
   CHUNK_SIZE,
@@ -59,6 +59,26 @@ interface PlayerLocation {
 }
 
 const USERNAME_RE = /^[A-Za-z0-9_\-.]{3,20}$/;
+
+const isLoopback = (addr?: string) => addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+type Headers = Record<string, string | string[] | undefined>;
+/** Headers that mean a request was relayed by a proxy or tunnel (e.g. Cloudflare) rather than made directly. */
+const PROXY_HEADERS = ['cf-connecting-ip', 'cf-ray', 'x-forwarded-for', 'forwarded', 'x-real-ip'];
+const isProxied = (headers: Headers) => PROXY_HEADERS.some((h) => headers[h] !== undefined);
+
+/** The visitor's IP. Behind the local Cloudflare tunnel every request comes from localhost. */
+export function clientIp(addr: string | undefined, headers: Headers): string {
+  if (isLoopback(addr)) {
+    const cf = headers['cf-connecting-ip'];
+    if (typeof cf === 'string' && cf) return cf;
+    const xff = headers['x-forwarded-for'];
+    if (typeof xff === 'string' && xff) return xff.split(',')[0].trim();
+  }
+  return addr ?? 'unknown';
+}
+
+/** True for a browser on the computer running the server (not through a tunnel or proxy). */
+export const isDirectLocal = (addr: string | undefined, headers: Headers) => isLoopback(addr) && !isProxied(headers);
 const EDIT_REPLAY_LIMIT = 50_000;
 const MAX_REPLAY_CELLS = 4096;
 
@@ -89,10 +109,28 @@ export function createApp(opts: AppOptions) {
   const playerOf = (req: Request) => store.playerByToken(tokenOf(req));
   const authResult = (p: Player, token: string): AuthResult => ({ token, username: p.username, team: p.team });
 
+  // Slow down password guessing and mass sign-ups (account security only — painting has no limits).
+  const loginByName = new Throttle(10, 15 * 60_000);
+  const loginByIp = new Throttle(50, 15 * 60_000);
+  const signupByIp = new Throttle(20, 60 * 60_000);
+  const passwordByPlayer = new Throttle(10, 15 * 60_000);
+  const tooMany = (res: Response, ms: number) =>
+    res.status(429).json({ error: `Too many attempts. Try again in ${Math.max(1, Math.ceil(ms / 60_000))} min.` });
+
+  /** Ends the live connections of signed-out devices so they stop painting immediately. */
+  const disconnectSessions = (playerId: number, keep?: string) => {
+    const keepHash = keep ? hashToken(keep) : null;
+    for (const s of io.sockets.sockets.values()) {
+      if (s.data.player?.id === playerId && s.data.tokenHash !== keepHash && !store.playerByTokenHash(s.data.tokenHash)) {
+        s.disconnect(true);
+      }
+    }
+  };
+
   // ---------- HTTP API ----------
   app.get('/api/config', (_req, res) => res.json(publicConfig));
 
-  app.post('/api/register', (req, res) => {
+  app.post('/api/register', async (req, res) => {
     const username = String(req.body?.username ?? '').trim();
     const password = req.body?.password;
     if (!USERNAME_RE.test(username)) {
@@ -100,40 +138,74 @@ export function createApp(opts: AppOptions) {
     }
     if (!validPassword(password)) return res.status(400).json({ error: `Use a password of at least ${PASSWORD_MIN} characters.` });
     if (store.playerByName(username)) return res.status(409).json({ error: 'That name is taken.' });
+    // Sign-ups from the computer running the server are never limited; visitors are.
+    const local = isDirectLocal(req.socket.remoteAddress, req.headers);
+    const ip = clientIp(req.socket.remoteAddress, req.headers);
+    const wait = local ? 0 : signupByIp.retryAfter(ip);
+    if (wait) return tooMany(res, wait);
     try {
-      const p = store.createPlayer(username, password);
+      const hash = await hashPassword(password);
+      const p = store.createPlayer(username, hash);
+      if (!local) signupByIp.record(ip);
       res.json(authResult(p, p.token));
     } catch {
       res.status(409).json({ error: 'That name is taken.' });
     }
   });
 
-  app.post('/api/login', (req, res) => {
-    const row = store.authRow(String(req.body?.username ?? '').trim());
+  app.post('/api/login', async (req, res) => {
+    const username = String(req.body?.username ?? '').trim();
     const password = String(req.body?.password ?? '');
-    if (!row || !verifyPassword(password, row.password_hash)) {
+    const ip = clientIp(req.socket.remoteAddress, req.headers);
+    const nameKey = username.toLowerCase();
+    const wait = Math.max(loginByName.retryAfter(nameKey), loginByIp.retryAfter(ip));
+    if (wait) return tooMany(res, wait);
+    const row = store.authRow(username);
+    const ok = !!row && (await verifyPassword(password, row.password_hash));
+    if (!ok || !row) {
+      loginByName.record(nameKey);
+      loginByIp.record(ip);
       return res.status(401).json({ error: 'Wrong username or password.' });
     }
+    loginByName.reset(nameKey);
     res.json(authResult(row, store.createSession(row.id)));
   });
 
   app.post('/api/logout', (req, res) => {
-    store.deleteSession(tokenOf(req));
+    const token = tokenOf(req);
+    const player = store.playerByToken(token);
+    store.deleteSession(token);
+    if (player) disconnectSessions(player.id);
     res.json({ ok: true });
   });
 
-  /** Set a password (accounts made before passwords existed) or change it (needs the current one). */
-  app.post('/api/password', (req, res) => {
-    const player = playerOf(req);
+  /**
+   * Set a password (accounts made before passwords existed) or change it (needs the current one).
+   * Changing it signs out every other device.
+   */
+  app.post('/api/password', async (req, res) => {
+    const token = tokenOf(req);
+    const player = store.playerByToken(token);
     if (!player) return res.status(401).json({ error: 'Unknown player' });
     const { password, current } = req.body ?? {};
-    const existing = store.passwordHash(player.id);
-    if (existing && !verifyPassword(String(current ?? ''), existing)) {
-      return res.status(403).json({ error: 'Your current password is wrong.' });
-    }
     if (!validPassword(password)) return res.status(400).json({ error: `Use a password of at least ${PASSWORD_MIN} characters.` });
-    store.setPassword(player.id, password);
-    res.json({ ok: true });
+    const existing = store.passwordHash(player.id);
+    if (existing) {
+      const key = String(player.id);
+      const wait = passwordByPlayer.retryAfter(key);
+      if (wait) return tooMany(res, wait);
+      if (!(await verifyPassword(String(current ?? ''), existing))) {
+        passwordByPlayer.record(key);
+        return res.status(403).json({ error: 'Your current password is wrong.' });
+      }
+      passwordByPlayer.reset(key);
+    }
+    store.setPasswordHash(player.id, await hashPassword(password));
+    if (existing) {
+      store.deleteOtherSessions(player.id, token);
+      disconnectSessions(player.id, token);
+    }
+    res.json({ ok: true, signedOutOthers: !!existing });
   });
 
   app.get('/api/me', (req, res) => {
@@ -168,7 +240,7 @@ export function createApp(opts: AppOptions) {
       const r = opts.nearbyRadius;
       pixels = store.region(canvas, x - r, y - r, x + r, y + r);
       const km = Math.max(1, Math.round((cellSizeMeters(lat, L) * r) / 1000));
-      area = { id: null, name: `Within ~${km} km of you`, kind: 'radius' };
+      area = { id: null, name: `Within ~${km} km`, kind: 'radius' };
     }
     const tally = new Map<string, { username: string; team: Team; value: number }>();
     const teams: Record<Team, number> = { red: 0, blue: 0 };
@@ -247,10 +319,17 @@ export function createApp(opts: AppOptions) {
     res.send(png);
   });
 
-  if (opts.staticDir && existsSync(opts.staticDir)) {
+  // The built game. Checked per request, so a build made while the server runs is picked up.
+  if (opts.staticDir) {
     const dir = resolve(opts.staticDir);
-    app.use(express.static(dir, { index: false, maxAge: '1h' }));
-    app.get(/^\/(?!api|tiles|socket\.io).*/, (_req, res) => res.sendFile(resolve(dir, 'index.html')));
+    app.use('/assets', express.static(resolve(dir, 'assets'), { immutable: true, maxAge: '30d' }));
+    app.use(express.static(dir, { index: false, maxAge: 0 }));
+    app.get(/^\/(?!api\/|tiles\/|socket\.io\/).*/, (_req, res) => {
+      const index = resolve(dir, 'index.html');
+      if (!existsSync(index)) return res.status(503).type('text').send('Colorland has not been built yet. Run: npm run build');
+      res.set('Cache-Control', 'no-cache');
+      res.sendFile(index);
+    });
   }
 
   // ---------- Real-time ----------
@@ -279,6 +358,7 @@ export function createApp(opts: AppOptions) {
     const player = typeof token === 'string' ? store.playerByToken(token) : undefined;
     if (!player) return next(new Error('unauthorized'));
     socket.data.player = player;
+    socket.data.tokenHash = hashToken(token);
     next();
   });
 

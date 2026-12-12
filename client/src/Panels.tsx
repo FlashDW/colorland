@@ -146,8 +146,13 @@ function PasswordForm({ token, hasPassword, onDone }: { token: string; hasPasswo
     setBusy(true);
     setMsg(null);
     try {
-      await api.setPassword(token, next, hasPassword ? current : undefined);
-      setMsg({ text: 'Password saved. You can now log in on other devices.', ok: true });
+      const r = await api.setPassword(token, next, hasPassword ? current : undefined);
+      setMsg({
+        text: r.signedOutOthers
+          ? 'Password changed. Your other devices were logged out.'
+          : 'Password saved. You can now log in on your other devices.',
+        ok: true,
+      });
       setCurrent('');
       setNext('');
       onDone();
