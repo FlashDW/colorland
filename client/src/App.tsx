@@ -241,8 +241,10 @@ export function App() {
     else if (geo.status === 'unavailable') status = { text: 'Location unavailable on this device' };
     else if (!connected) status = { text: 'Connecting…' };
     else if (geo.status !== 'ok') status = { text: 'Finding your location…' };
-    else if (reachError) status = { text: reachError };
+    else if (reachError) status = { text: devEnabled ? `${reachError} Try “Simulate location”.` : reachError };
     else if (reach && zoom < PAINT_MIN_ZOOM) status = { text: 'Zoom in to paint', action: goHome };
+    else if (reach && !geo.simulated && geo.accuracy > 60)
+      status = { text: `Approximate location (±${Math.round(geo.accuracy)} m) — phones with GPS are more precise` };
   }
 
   const pixelMeters = config && geo.status === 'ok' ? Math.round(cellSizeMeters(geo.lat, config.gridLevel)) : null;
@@ -279,7 +281,7 @@ export function App() {
             >
               <span className="me-avatar">{me.username[0].toUpperCase()}</span>
               <span className="me-name hide-sm">{me.username}</span>
-              <span className="me-count">{me.placed.toLocaleString()}</span>
+              <span className="me-count" title="Pixels owned">{me.owned.toLocaleString()}</span>
             </button>
           )}
         </div>

@@ -8,10 +8,8 @@ export interface PixelDTO {
 
 export interface PlayerStats {
   username: string;
-  placed: number;
   owned: number;
-  rankPlaced: number;
-  rankOwned: number;
+  rank: number;
 }
 
 export interface LeaderboardEntry {
@@ -20,7 +18,6 @@ export interface LeaderboardEntry {
 }
 
 export interface Leaderboards {
-  placed: LeaderboardEntry[];
   owned: LeaderboardEntry[];
   players: number;
 }
@@ -45,5 +42,5 @@ export type LocationStatus =
   | { ok: false; reason: string };
 
 export type PaintResult =
-  | { ok: true; pixel: PixelDTO; stats: PlayerStats }
+  | { ok: true; changed: boolean; pixel: PixelDTO; stats: PlayerStats }
   | { ok: false; error: string };

@@ -35,25 +35,10 @@ export function LeaderboardPanel({
   onClose: () => void;
   onOpenPlayer: (u: string) => void;
 }) {
-  const [tab, setTab] = useState<'placed' | 'owned'>('placed');
-  const rows = data?.[tab] ?? [];
-  const myRank = tab === 'placed' ? me?.rankPlaced : me?.rankOwned;
-  const myValue = tab === 'placed' ? me?.placed : me?.owned;
+  const rows = data?.owned ?? [];
   return (
     <Sheet title="Leaderboard" onClose={onClose}>
-      <div className="tabs" role="tablist">
-        <button role="tab" aria-selected={tab === 'placed'} className={tab === 'placed' ? 'active' : ''} onClick={() => setTab('placed')}>
-          Pixels placed
-        </button>
-        <button role="tab" aria-selected={tab === 'owned'} className={tab === 'owned' ? 'active' : ''} onClick={() => setTab('owned')}>
-          Pixels owned
-        </button>
-      </div>
-      <p className="muted small">
-        {tab === 'placed'
-          ? 'Every edit ever made. Counts stay even after a pixel is painted over.'
-          : 'Pixels whose latest edit is yours, right now.'}
-      </p>
+      <p className="muted small">Pixels owned: pixels whose latest edit is yours, right now.</p>
       <ol className="board">
         {rows.length === 0 && <li className="empty muted">No pixels yet. Be the first.</li>}
         {rows.map((r, i) => (
@@ -66,11 +51,11 @@ export function LeaderboardPanel({
           </li>
         ))}
       </ol>
-      {me && myRank !== undefined && (
+      {me && (
         <div className="board-me">
           <span>You</span>
-          <span className="muted">#{fmt(myRank)}</span>
-          <span className="value">{fmt(myValue ?? 0)}</span>
+          <span className="muted">#{fmt(me.rank)}</span>
+          <span className="value">{fmt(me.owned)}</span>
         </div>
       )}
       {data && <p className="muted small center">{fmt(data.players)} players on the canvas</p>}
@@ -107,17 +92,10 @@ export function ProfilePanel({
             {s.username.slice(0, 1).toUpperCase()}
           </div>
           <h3>{s.username}</h3>
-          <div className="stats">
-            <div className="stat">
-              <span className="stat-value">{fmt(s.placed)}</span>
-              <span className="stat-label">Pixels placed</span>
-              <span className="stat-rank">#{fmt(s.rankPlaced)}{players ? ` of ${fmt(players)}` : ''}</span>
-            </div>
-            <div className="stat">
-              <span className="stat-value">{fmt(s.owned)}</span>
-              <span className="stat-label">Pixels owned</span>
-              <span className="stat-rank">#{fmt(s.rankOwned)}{players ? ` of ${fmt(players)}` : ''}</span>
-            </div>
+          <div className="stat">
+            <span className="stat-value">{fmt(s.owned)}</span>
+            <span className="stat-label">Pixels owned</span>
+            <span className="stat-rank">#{fmt(s.rank)}{players ? ` of ${fmt(players)} players` : ''}</span>
           </div>
         </div>
       )}

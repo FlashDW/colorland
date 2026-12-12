@@ -176,8 +176,8 @@ export function createApp(opts: AppOptions) {
         if (prev && !prev.simulated) {
           const dt = Math.max(1, (Date.now() - prev.at) / 1000);
           const speed = haversine(prev.lat, prev.lng, lat, lng) / dt;
-          // Allow small jumps (GPS jitter) but reject implausible teleports.
-          if (speed > opts.maxSpeedMps && haversine(prev.lat, prev.lng, lat, lng) > 250) {
+          // Allow jitter within the reported accuracy but reject implausible teleports.
+          if (speed > opts.maxSpeedMps && haversine(prev.lat, prev.lng, lat, lng) > 250 + accuracy) {
             return reply({ ok: false, reason: 'Location jump rejected.' });
           }
         }
@@ -215,12 +215,13 @@ export function createApp(opts: AppOptions) {
       if (!isWithinReach(loc.cell, { x, y })) {
         return reply({ ok: false, error: 'That pixel is out of reach.' });
       }
-      const { pixel, prevOwnerId } = store.paint(x, y, color, player.id);
+      const { pixel, prevOwnerId, changed } = store.paint(x, y, color, player.id);
+      if (!changed) return reply({ ok: true, changed, pixel, stats: store.statsById(player.id) });
       tiles.invalidate();
       const { cx, cy } = chunkOf(pixel);
       io.to(`c:${chunkKey(cx, cy)}`).emit('pixel', pixel);
       const stats = store.statsById(player.id);
-      reply({ ok: true, pixel, stats });
+      reply({ ok: true, changed, pixel, stats });
       scheduleLeaderboard();
       scheduleOverview();
       // Keep the painter's other tabs and the previous owner's profile counters current.

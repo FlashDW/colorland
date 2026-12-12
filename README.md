@@ -27,7 +27,7 @@ npm start          # serves the built client + API on :3001, simulated location 
 Geolocation only works on `localhost` or over HTTPS, so deploy behind TLS for phones.
 
 ```bash
-npm test           # server gameplay tests (reach, overwrite, persistence, realtime, leaderboards)
+npm test           # server gameplay tests (reach, overwrite, persistence, realtime, leaderboard)
 ```
 
 ## How it works
@@ -38,11 +38,12 @@ npm test           # server gameplay tests (reach, overwrite, persistence, realt
   it from `/api/config`.
 - **Server** (`server/`): Express + Socket.IO + SQLite. The client reports its location; the server
   turns it into a cell and is the only authority on which 9 pixels a player may paint. It rejects stale
-  (> 2 min), imprecise (> 150 m) and implausibly fast-moving fixes, and refuses simulated locations in
-  production. Locations are kept in memory per connection and never sent to other players.
+  (> 2 min), imprecise and implausibly fast-moving fixes, and refuses simulated locations in production.
+  The precision limit (`MAX_ACCURACY_M`) is 150 m in production and 5 km in development, because
+  laptops locate by Wi-Fi and are often hundreds of metres off. Locations are kept in memory per connection and never sent to other players.
 - **Storage** (`server/db.ts`): `pixels` (current colour + owner; unpainted pixels are implicitly white),
-  `edits` (append-only history), `players` (denormalised placed/owned counters updated in the same
-  transaction as each edit). All SQL lives in one class to ease a move to PostgreSQL/PostGIS.
+  `edits` (append-only history), `players` (an owned-pixel counter updated in the same transaction as
+  each edit). Repainting your own pixel the colour it already is changes nothing. All SQL lives in one class to ease a move to PostgreSQL/PostGIS.
 - **Map** (`client/src/canvasMap.ts`): MapLibre GL with the free OpenFreeMap Positron style (no API key).
   Zoomed out, the canvas comes from server-rendered PNG tiles (one tile pixel = one cell at z13,
   nearest-neighbour overzoom). Zoomed in, the client loads 256×256-cell chunks for the viewport only,

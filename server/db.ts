@@ -28,11 +28,9 @@ export class Store {
         id            INTEGER PRIMARY KEY AUTOINCREMENT,
         username      TEXT NOT NULL UNIQUE COLLATE NOCASE,
         token         TEXT NOT NULL UNIQUE,
-        pixels_placed INTEGER NOT NULL DEFAULT 0,
         pixels_owned  INTEGER NOT NULL DEFAULT 0,
         created_at    INTEGER NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS players_placed ON players (pixels_placed DESC);
       CREATE INDEX IF NOT EXISTS players_owned  ON players (pixels_owned DESC);
 
       -- Only pixels that have ever been edited are stored; every other pixel is white.
@@ -60,18 +58,15 @@ export class Store {
     this.q = {
       insertPlayer: p('INSERT INTO players (username, token, created_at) VALUES (?, ?, ?)'),
       playerByToken: p('SELECT id, username, token FROM players WHERE token = ?'),
-      playerByName: p('SELECT id, username, pixels_placed, pixels_owned FROM players WHERE username = ?'),
-      playerById: p('SELECT id, username, pixels_placed, pixels_owned FROM players WHERE id = ?'),
-      rankPlaced: p('SELECT COUNT(*) + 1 AS r FROM players WHERE pixels_placed > ?'),
+      playerByName: p('SELECT id, username, pixels_owned FROM players WHERE username = ?'),
+      playerById: p('SELECT id, username, pixels_owned FROM players WHERE id = ?'),
       rankOwned: p('SELECT COUNT(*) + 1 AS r FROM players WHERE pixels_owned > ?'),
-      topPlaced: p('SELECT username, pixels_placed AS value FROM players WHERE pixels_placed > 0 ORDER BY pixels_placed DESC, id ASC LIMIT ?'),
       topOwned: p('SELECT username, pixels_owned AS value FROM players WHERE pixels_owned > 0 ORDER BY pixels_owned DESC, id ASC LIMIT ?'),
       playerCount: p('SELECT COUNT(*) AS n FROM players'),
-      pixelOwner: p('SELECT owner_id FROM pixels WHERE x = ? AND y = ?'),
+      pixelOwner: p('SELECT owner_id, color FROM pixels WHERE x = ? AND y = ?'),
       upsertPixel: p(`INSERT INTO pixels (x, y, color, owner_id, updated_at) VALUES (?, ?, ?, ?, ?)
                       ON CONFLICT (x, y) DO UPDATE SET color = excluded.color, owner_id = excluded.owner_id, updated_at = excluded.updated_at`),
       insertEdit: p('INSERT INTO edits (x, y, color, player_id, created_at) VALUES (?, ?, ?, ?, ?)'),
-      incPlaced: p('UPDATE players SET pixels_placed = pixels_placed + 1 WHERE id = ?'),
       incOwned: p('UPDATE players SET pixels_owned = pixels_owned + ? WHERE id = ?'),
       region: p(`SELECT p.x, p.y, p.color, pl.username AS owner, p.updated_at AS t
                  FROM pixels p JOIN players pl ON pl.id = p.owner_id
@@ -94,7 +89,7 @@ export class Store {
 
   stats(username: string): PlayerStats | undefined {
     const row = this.q.playerByName.get(username) as
-      | { id: number; username: string; pixels_placed: number; pixels_owned: number }
+      | { id: number; username: string; pixels_owned: number }
       | undefined;
     if (!row) return undefined;
     return this.statsFromRow(row);
@@ -104,34 +99,37 @@ export class Store {
     return this.statsFromRow(this.q.playerById.get(id) as any);
   }
 
-  private statsFromRow(row: { username: string; pixels_placed: number; pixels_owned: number }): PlayerStats {
+  private statsFromRow(row: { username: string; pixels_owned: number }): PlayerStats {
     return {
       username: row.username,
-      placed: row.pixels_placed,
       owned: row.pixels_owned,
-      rankPlaced: (this.q.rankPlaced.get(row.pixels_placed) as { r: number }).r,
-      rankOwned: (this.q.rankOwned.get(row.pixels_owned) as { r: number }).r,
+      rank: (this.q.rankOwned.get(row.pixels_owned) as { r: number }).r,
     };
   }
 
-  leaderboard(limit = 20): { placed: LeaderboardEntry[]; owned: LeaderboardEntry[]; players: number } {
+  leaderboard(limit = 20): { owned: LeaderboardEntry[]; players: number } {
     return {
-      placed: this.q.topPlaced.all(limit) as unknown as LeaderboardEntry[],
       owned: this.q.topOwned.all(limit) as unknown as LeaderboardEntry[],
       players: (this.q.playerCount.get() as { n: number }).n,
     };
   }
 
-  /** Applies one edit atomically: last write wins, history and ownership counters stay consistent. */
-  paint(x: number, y: number, color: number, playerId: number): { pixel: PixelDTO; prevOwnerId: number | null } {
+  /**
+   * Applies one edit atomically: last write wins, history and ownership counters stay consistent.
+   * Repainting your own pixel with the colour it already has changes nothing (`changed: false`).
+   */
+  paint(x: number, y: number, color: number, playerId: number): { pixel: PixelDTO; prevOwnerId: number | null; changed: boolean } {
     const now = Date.now();
-    let prev: { owner_id: number } | undefined;
+    let prev: { owner_id: number; color: number } | undefined;
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      prev = this.q.pixelOwner.get(x, y) as { owner_id: number } | undefined;
+      prev = this.q.pixelOwner.get(x, y) as { owner_id: number; color: number } | undefined;
+      if (prev && prev.owner_id === playerId && prev.color === color) {
+        this.db.exec('ROLLBACK');
+        return { pixel: this.q.pixel.get(x, y) as unknown as PixelDTO, prevOwnerId: playerId, changed: false };
+      }
       this.q.upsertPixel.run(x, y, color, playerId, now);
       this.q.insertEdit.run(x, y, color, playerId, now);
-      this.q.incPlaced.run(playerId);
       if (!prev || prev.owner_id !== playerId) {
         this.q.incOwned.run(1, playerId);
         if (prev) this.q.incOwned.run(-1, prev.owner_id);
@@ -141,7 +139,7 @@ export class Store {
       this.db.exec('ROLLBACK');
       throw e;
     }
-    return { pixel: this.q.pixel.get(x, y) as unknown as PixelDTO, prevOwnerId: prev?.owner_id ?? null };
+    return { pixel: this.q.pixel.get(x, y) as unknown as PixelDTO, prevOwnerId: prev?.owner_id ?? null, changed: true };
   }
 
   /** Painted pixels inside an inclusive cell rectangle. */

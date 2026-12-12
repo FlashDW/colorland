@@ -112,7 +112,6 @@ test('only the 3×3 block around the player is editable', async () => {
     }
   }
   const st = await stats('alice');
-  assert.equal(st.placed, 9);
   assert.equal(st.owned, 9);
 });
 
@@ -132,7 +131,18 @@ test('pixels can be overwritten immediately and repeatedly; latest edit wins', a
   assert.equal(px.owner, 'alice');
 });
 
-test('leaderboards: historical placements persist, ownership follows overwrites', async () => {
+test('repainting your own pixel with the same colour changes nothing', async () => {
+  const a = await joinGame(alice);
+  await locate(a, LAT, LNG);
+  const before = await stats('alice');
+  for (let i = 0; i < 5; i++) {
+    const r = await paint(a, home.x, home.y, '#ff00ff');
+    assert.ok(r.ok && !r.changed);
+  }
+  assert.deepEqual(await stats('alice'), before);
+});
+
+test('leaderboard: ownership follows overwrites', async () => {
   const before = { a: await stats('alice'), b: await stats('bob') };
   const a = await joinGame(alice);
   const b = await joinGame(bob);
@@ -141,19 +151,17 @@ test('leaderboards: historical placements persist, ownership follows overwrites'
   // Bob takes over three of Alice's pixels.
   for (const dx of [-1, 0, 1]) assert.ok((await paint(b, home.x + dx, home.y + 1, '#2196f3')).ok);
   const after = { a: await stats('alice'), b: await stats('bob') };
-  assert.equal(after.a.placed, before.a.placed, 'alice keeps historical count');
   assert.equal(after.a.owned, before.a.owned - 3);
-  assert.equal(after.b.placed, before.b.placed + 3);
   assert.equal(after.b.owned, before.b.owned + 3);
-  // Totals of ownership equal the number of painted pixels.
+  // Ownership totals equal the number of painted pixels.
   assert.equal(after.a.owned + after.b.owned, 9);
   const lb = await (await fetch(`${url}/api/leaderboard`)).json();
-  assert.equal(lb.placed[0].username, after.a.placed >= after.b.placed ? 'alice' : 'bob');
   assert.deepEqual(
     lb.owned.map((e: { value: number }) => e.value),
     [after.a.owned, after.b.owned].sort((x, y) => y - x),
   );
-  assert.equal(after.a.rankOwned, after.a.owned >= after.b.owned ? 1 : 2);
+  assert.equal(lb.owned[0].username, after.a.owned >= after.b.owned ? 'alice' : 'bob');
+  assert.equal(after.a.rank, after.a.owned >= after.b.owned ? 1 : 2);
 });
 
 test('other players receive real-time updates for subscribed chunks', async () => {
@@ -167,7 +175,7 @@ test('other players receive real-time updates for subscribed chunks', async () =
   await paint(a, home.x - 1, home.y - 1, '#ffeb3b');
   const p = await got;
   assert.deepEqual([p.x, p.y, p.color, p.owner], [home.x - 1, home.y - 1, 0xffeb3b, 'alice']);
-  assert.ok((await lb).placed.length >= 2);
+  assert.ok((await lb).owned.length >= 2);
 });
 
 test('the previous owner is told their ownership changed', async () => {

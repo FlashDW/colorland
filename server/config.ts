@@ -11,8 +11,12 @@ export const config = {
    * Changing this on a populated database re-maps existing pixels, so pick it before launch.
    */
   gridLevel: Number(env.GRID_LEVEL ?? 21),
-  /** Location fixes less precise than this are not accepted for painting. */
-  maxAccuracyMeters: Number(env.MAX_ACCURACY_M ?? 150),
+  /**
+   * Location fixes less precise than this are not accepted for painting. Phones with GPS
+   * are usually within 5–30 m; laptops/desktops locate by Wi-Fi and are often off by
+   * hundreds of metres, so development is lenient by default.
+   */
+  maxAccuracyMeters: Number(env.MAX_ACCURACY_M ?? (isProd ? 150 : 5000)),
   /** A location older than this no longer grants painting rights. */
   locationTtlMs: Number(env.LOCATION_TTL_MS ?? 2 * 60_000),
   /** Faster apparent movement than this (m/s) is treated as spoofing and ignored. */
