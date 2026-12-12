@@ -5,12 +5,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { io as connect, type Socket } from 'socket.io-client';
-import { createApp, type AppOptions } from '../server/app.js';
+import { createApp, isDirectLocal, type AppOptions } from '../server/app.js';
 import { Store } from '../server/db.js';
 import { copyDatabaseOnce, defaultDbPath } from '../server/storage.js';
 import { TileRenderer } from '../server/tiles.js';
 import { assembleRings, makeHood, overpassProvider, parseOverpass, pointInRings, type Hood } from '../server/neighbourhoods.js';
-import { createServer } from 'node:http';
+import { createServer, get } from 'node:http';
 import { lngLatToCell, gridToLngLat, isWithinReach } from '../shared/grid.js';
 import type { Leaderboard, LocationStatus, PaintResult, PixelDTO } from '../shared/protocol.js';
 
@@ -378,6 +378,21 @@ test('testing tools (simulated location, loose accuracy) are for the host comput
     [(await config(tunnel)).devLocationAllowed, (await config(tunnel)).maxAccuracyMeters],
     [false, baseOpts.maxAccuracyMeters],
   );
+
+  // Another site's name in the Host header (a tunnel without forwarding headers, DNS rebinding).
+  const viaHost = (host: string) =>
+    new Promise<{ devLocationAllowed: boolean }>((done, fail) =>
+      get(`${url}/api/config`, { headers: { host } }, (r) => {
+        let body = '';
+        r.on('data', (d) => (body += d)).on('end', () => done(JSON.parse(body)));
+      }).on('error', fail),
+    );
+  assert.equal((await viaHost('evil.example')).devLocationAllowed, false);
+  assert.equal((await viaHost(new URL(url).host)).devLocationAllowed, true);
+  assert.equal(isDirectLocal('127.0.0.1', { host: 'localhost:5173' }), true);
+  assert.equal(isDirectLocal('::1', { host: '[::1]:5173' }), true);
+  assert.equal(isDirectLocal('127.0.0.1', { host: 'abc.trycloudflare.com' }), false);
+  assert.equal(isDirectLocal('192.168.1.20', { host: 'localhost:5173' }), false);
 
   const host = await joinGame(alice);
   assert.equal((await locate(host, LAT, LNG, { accuracy: 0, simulated: true })).ok, true);

@@ -112,7 +112,8 @@ export class Store {
   constructor(path: string) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
-    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+    // busy_timeout: if another process briefly holds the database, wait instead of failing.
+    this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
     this.migrate();
     const p = (sql: string) => this.db.prepare(sql);
     this.q = {
@@ -162,49 +163,51 @@ export class Store {
 
   /** Creates the schema, or upgrades an older database in place, step by step. */
   private migrate() {
-    const version = (this.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
-    if (version > SCHEMA_VERSION) {
-      throw new Error(`This database was made by a newer version of Colorland (schema ${version}). Update the game.`);
-    }
-    if (version === SCHEMA_VERSION) {
-      this.db.exec(SCHEMA + INDEXES);
-      return;
-    }
-    const hasOld = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'players'").get();
-    this.db.exec('BEGIN');
+    // IMMEDIATE takes the write lock before the version is read, so two servers starting at the same
+    // moment cannot both run an upgrade: the second waits, then sees the database is up to date.
+    this.db.exec('BEGIN IMMEDIATE');
     try {
-      if (version === 0 && hasOld) {
-        this.db.exec(`
-          ALTER TABLE players RENAME TO players_v0;
-          ALTER TABLE pixels  RENAME TO pixels_v0;
-          ALTER TABLE edits   RENAME TO edits_v0;
-        `);
-        this.db.exec(SCHEMA);
-        this.db.exec(`
-          INSERT INTO players (id, username, password_hash, team, created_at)
-            SELECT id, username, NULL, CASE WHEN abs(random()) % 2 = 0 THEN 'red' ELSE 'blue' END, created_at FROM players_v0;
-          INSERT INTO sessions (token, player_id, created_at) SELECT token, id, created_at FROM players_v0;
-          INSERT INTO pixels (canvas, x, y, color, owner_id, updated_at)
-            SELECT 'free', x, y, color, owner_id, updated_at FROM pixels_v0;
-          INSERT INTO edits (canvas, x, y, color, player_id, created_at)
-            SELECT 'free', x, y, color, player_id, created_at FROM edits_v0 ORDER BY id;
-          INSERT INTO ownership (player_id, canvas, owned)
-            SELECT owner_id, 'free', COUNT(*) FROM pixels GROUP BY owner_id;
-          DROP TABLE players_v0;
-          DROP TABLE pixels_v0;
-          DROP TABLE edits_v0;
-        `);
+      const version = (this.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
+      if (version > SCHEMA_VERSION) {
+        throw new Error(`This database was made by a newer version of Colorland (schema ${version}). Update the game.`);
+      }
+      if (version === SCHEMA_VERSION) {
+        this.db.exec(SCHEMA + INDEXES);
       } else {
-        this.db.exec(SCHEMA);
+        const hasOld = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'players'").get();
+        if (version === 0 && hasOld) {
+          this.db.exec(`
+            ALTER TABLE players RENAME TO players_v0;
+            ALTER TABLE pixels  RENAME TO pixels_v0;
+            ALTER TABLE edits   RENAME TO edits_v0;
+          `);
+          this.db.exec(SCHEMA);
+          this.db.exec(`
+            INSERT INTO players (id, username, password_hash, team, created_at)
+              SELECT id, username, NULL, CASE WHEN abs(random()) % 2 = 0 THEN 'red' ELSE 'blue' END, created_at FROM players_v0;
+            INSERT INTO sessions (token, player_id, created_at) SELECT token, id, created_at FROM players_v0;
+            INSERT INTO pixels (canvas, x, y, color, owner_id, updated_at)
+              SELECT 'free', x, y, color, owner_id, updated_at FROM pixels_v0;
+            INSERT INTO edits (canvas, x, y, color, player_id, created_at)
+              SELECT 'free', x, y, color, player_id, created_at FROM edits_v0 ORDER BY id;
+            INSERT INTO ownership (player_id, canvas, owned)
+              SELECT owner_id, 'free', COUNT(*) FROM pixels GROUP BY owner_id;
+            DROP TABLE players_v0;
+            DROP TABLE pixels_v0;
+            DROP TABLE edits_v0;
+          `);
+        } else {
+          this.db.exec(SCHEMA);
+        }
+        if (version < 2) {
+          // v2: store only a hash of each session token. Existing devices stay signed in.
+          const rows = this.db.prepare('SELECT token FROM sessions').all() as { token: string }[];
+          const update = this.db.prepare('UPDATE sessions SET token = ? WHERE token = ?');
+          for (const { token } of rows) update.run(hashToken(token), token);
+        }
+        this.db.exec(INDEXES);
+        this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       }
-      if (version < 2) {
-        // v2: store only a hash of each session token. Existing devices stay signed in.
-        const rows = this.db.prepare('SELECT token FROM sessions').all() as { token: string }[];
-        const update = this.db.prepare('UPDATE sessions SET token = ? WHERE token = ?');
-        for (const { token } of rows) update.run(hashToken(token), token);
-      }
-      this.db.exec(INDEXES);
-      this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       this.db.exec('COMMIT');
     } catch (e) {
       this.db.exec('ROLLBACK');

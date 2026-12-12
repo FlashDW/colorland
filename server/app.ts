@@ -83,8 +83,12 @@ export function clientIp(addr: string | undefined, headers: Headers): string {
   return addr ?? 'unknown';
 }
 
+/** The Host header names this computer (a tunnel or a rebinding web page would name another site). */
+const LOCAL_HOST_RE = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
+
 /** True for a browser on the computer running the server (not through a tunnel or proxy). */
-export const isDirectLocal = (addr: string | undefined, headers: Headers) => isLoopback(addr) && !isProxied(headers);
+export const isDirectLocal = (addr: string | undefined, headers: Headers) =>
+  isLoopback(addr) && !isProxied(headers) && typeof headers.host === 'string' && LOCAL_HOST_RE.test(headers.host);
 const EDIT_REPLAY_LIMIT = 50_000;
 const MAX_REPLAY_CELLS = 4096;
 
