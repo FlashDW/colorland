@@ -1,5 +1,13 @@
-import { config } from './config.js';
-import { createApp } from './app.js';
+// Cross-platform setup (no shell-specific env syntax in package.json scripts).
+if (process.argv.includes('--production')) process.env.NODE_ENV = 'production';
+// node:sqlite prints an "experimental" warning on every start; hide just that one.
+process.removeAllListeners('warning');
+process.on('warning', (w) => {
+  if (w.name !== 'ExperimentalWarning') console.warn(w);
+});
+
+const { config } = await import('./config.js');
+const { createApp } = await import('./app.js');
 
 const app = createApp({ ...config, staticDir: 'dist' });
 const port = await app.listen();
@@ -10,3 +18,4 @@ console.log(
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.on(sig, () => app.close().then(() => process.exit(0)));
 }
+export {};
