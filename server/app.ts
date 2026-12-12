@@ -10,6 +10,7 @@ import { readFileSync } from 'node:fs';
 import { hoodOutline, Neighbourhoods, pointInRings, TILE_LEVEL as HOOD_TILE_LEVEL, type Hood, type HoodProvider } from './neighbourhoods.js';
 import { Places, PLACE_TILE_LEVEL, type PlaceProvider, type ShapeProvider } from './places.js';
 import { chargesNow, formatWait, nextChargeIn, type StoredCharges } from '../shared/charges.js';
+import { MAX_REACH, levelOf, reachOf, squareSize, xpOf } from '../shared/levels.js';
 import {
   CHUNK_SIZE,
   cellSizeMeters,
@@ -63,7 +64,6 @@ export interface AppOptions {
   devLocationAllowed: boolean;
   /** Only browsers on the host computer itself (not via tunnel/proxy) get the testing tools. */
   localTools: boolean;
-  reachRadius: number;
   /** Paint charges per canvas (default 50): painting a pixel uses one. */
   paintCharges?: number;
   /** One charge comes back this often (default 30 s). */
@@ -162,6 +162,29 @@ export function createApp(opts: AppOptions) {
   const L = opts.gridLevel;
   const places = new Places(store, opts.placeProvider ?? null, L, opts.placeWaitMs, opts.shapeProvider ?? null);
 
+  // ---- achievements and levels (see shared/levels.ts) ----
+  // A "place" is a ~1 km map tile (the same tiles as city and country lookups).
+  const placeShift = Math.max(0, L - PLACE_TILE_LEVEL);
+  const placeMark = (x: number, y: number) => (x >> placeShift) * 65536 + (y >> placeShift);
+  if (store.countPastProgress(placeShift)) console.log('[levels] counted everyone\'s past painting toward achievements');
+  /** How far from their own cell a player may paint, by their level. */
+  const reachFor = (playerId: number) => reachOf(levelOf(xpOf(store.progress(playerId))));
+  /** Counts newly painted pixels toward the painter's achievements (erasing does not count). */
+  const recordPainting = (playerId: number, team: Team, canvas: CanvasId, painted: { pixel: PixelDTO; prevOwnerId: number | null }[]) => {
+    if (!painted.length) return;
+    const marks = new Map<string, { kind: 'days' | 'places' | 'colors'; mark: number }>();
+    const mark = (kind: 'days' | 'places' | 'colors', value: number) => marks.set(`${kind}:${value}`, { kind, mark: value });
+    mark('days', Math.floor(Date.now() / 86_400_000));
+    let captured = 0;
+    for (const { pixel, prevOwnerId } of painted) {
+      mark('places', placeMark(pixel.x, pixel.y));
+      if (canvas === 'free') mark('colors', pixel.color);
+      else if (prevOwnerId !== null && prevOwnerId !== playerId && store.teamOf(prevOwnerId) !== team) captured++;
+    }
+    const battle = canvas === 'battle' ? painted.length : 0;
+    store.recordProgress(playerId, { painted: painted.length, battle, captured }, [...marks.values()]);
+  };
+
   // ---- paint charges ----
   const chargeRule = { max: Math.max(1, opts.paintCharges ?? 50), everyMs: Math.max(100, opts.chargeEveryMs ?? 30_000) };
   const chargesOf = (playerId: number, canvas: CanvasId, now = Date.now()) => chargesNow(store.charges(playerId, canvas), chargeRule, now);
@@ -178,6 +201,7 @@ export function createApp(opts: AppOptions) {
       ...store.statsById(id),
       charges: { free: chargeView(chargesOf(id, 'free', now), now), battle: chargeView(chargesOf(id, 'battle', now), now) },
       hideName: store.hidesName(id),
+      progress: store.progress(id),
     };
   };
   const backfill = () => {
@@ -251,7 +275,6 @@ export function createApp(opts: AppOptions) {
     overviewMaxZoom: L - 8,
     devLocationAllowed: false,
     maxAccuracyMeters: opts.maxAccuracyMeters,
-    reachRadius: opts.reachRadius,
     nearbyRadius: opts.nearbyRadius,
   };
   const n = 2 ** L;
@@ -823,11 +846,11 @@ export function createApp(opts: AppOptions) {
       socket.join([...wanted]);
     });
 
-    /** Why this player may not paint here right now (null: they may). */
-    const reachError = (x: number, y: number) => {
+    /** Why this player may not paint here right now (null: they may). `reach` comes with their level. */
+    const reachError = (x: number, y: number, reach: number) => {
       const loc = locations.get(socket.id);
       if (!loc || Date.now() - loc.at > opts.locationTtlMs) return 'Waiting for your location.';
-      if (!isWithinReach(loc.cell, { x, y }, opts.reachRadius)) return 'That pixel is out of reach.';
+      if (!isWithinReach(loc.cell, { x, y }, reach)) return 'That pixel is out of reach.';
       return null;
     };
     /** After pixels changed: live updates, tiles, boards, and the counters of everyone involved. */
@@ -864,7 +887,7 @@ export function createApp(opts: AppOptions) {
       // On the competition canvas you always paint in your team's colour.
       const color = canvas === 'battle' ? TEAM_COLORS[player.team] : parseColor(msg?.color);
       if (color === null) return reply({ ok: false, error: 'Invalid color.' });
-      const notHere = reachError(x, y);
+      const notHere = reachError(x, y, reachFor(player.id));
       if (notHere) return reply({ ok: false, error: notHere });
       // Each pixel that changes uses a paint charge; they come back over time.
       const now = Date.now();
@@ -874,7 +897,10 @@ export function createApp(opts: AppOptions) {
         return reply({ ok: false, error: `Out of paint. One more in ${wait}.`, charges: chargeView(charges, now) });
       }
       const { pixel, prevOwnerId, changed } = store.paint(canvas, x, y, color, player.id, places.cached(x, y));
-      if (changed) store.setCharges(player.id, canvas, { count: charges.count - 1, at: charges.at });
+      if (changed) {
+        store.setCharges(player.id, canvas, { count: charges.count - 1, at: charges.at });
+        recordPainting(player.id, player.team, canvas, [{ pixel, prevOwnerId }]);
+      }
       const stats = ownStats(player.id);
       reply({ ok: true, changed, pixel, stats });
       if (changed) announce(canvas, [pixel], [prevOwnerId], stats);
@@ -882,7 +908,7 @@ export function createApp(opts: AppOptions) {
 
     // A whole draft at once (Free draw): each pixel is checked and charged like a single paint, in
     // the order given, and whatever cannot be painted yet is reported back.
-    const maxBatch = (2 * opts.reachRadius + 1) ** 2; // more than this cannot all be in reach
+    const maxBatch = squareSize(MAX_REACH) ** 2; // more than this cannot all be in reach
     socket.on('paintMany', (msg: { canvas?: unknown; pixels?: unknown }, ack?: (r: PaintManyResult) => void) => {
       const reply = (r: PaintManyResult) => typeof ack === 'function' && ack(r);
       const canvas = msg?.canvas ?? 'free';
@@ -910,10 +936,12 @@ export function createApp(opts: AppOptions) {
       const pixels: PixelDTO[] = [];
       const painted: PixelDTO[] = [];
       const prevOwners: (number | null)[] = [];
+      const newPaint: { pixel: PixelDTO; prevOwnerId: number | null }[] = []; // not erased
       const failed: { x: number; y: number; error: string }[] = [];
       let outOfPaint = '';
+      const reach = reachFor(player.id); // a level gained part-way through counts from the next paint
       for (const { x, y, color } of wanted.values()) {
-        const notHere = reachError(x, y);
+        const notHere = reachError(x, y, reach);
         if (notHere) {
           failed.push({ x, y, error: notHere });
           continue;
@@ -930,8 +958,10 @@ export function createApp(opts: AppOptions) {
         count--;
         painted.push(pixel);
         prevOwners.push(prevOwnerId);
+        if (color !== null) newPaint.push({ pixel, prevOwnerId });
       }
       if (painted.length) store.setCharges(player.id, canvas, { count, at: charges.at });
+      recordPainting(player.id, player.team, canvas, newPaint);
       const stats = ownStats(player.id);
       reply({ ok: true, pixels, changed: painted.length, failed, stats });
       if (painted.length) announce(canvas, painted, prevOwners, stats);

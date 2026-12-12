@@ -14,6 +14,7 @@ import {
 } from 'maplibre-gl';
 import { CHUNK_SIZE, cellRing, chunkKey, colorToHex, gridToLngLat, lngLatToCell, type Cell } from '../../shared/grid';
 import { ERASE, ERASED, type CanvasId, type EditTuple, type PixelDTO, type ServerConfig } from '../../shared/protocol';
+import { LEVELS } from '../../shared/levels';
 import { api } from './api';
 // MapLibre 6 ships its worker as a separate ES module; let Vite bundle it.
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
@@ -105,7 +106,8 @@ export class CanvasMap {
   private ready = false;
   private destroyed = false;
   private flashTimer = 0;
-  private radius: number;
+  /** Your reach (cells either side of yours), which grows with your level. */
+  private radius = LEVELS[0].reach;
   private draft: { x: number; y: number; color: string }[] = [];
   private tool: Tool = 'paint';
 
@@ -116,7 +118,13 @@ export class CanvasMap {
     private canvas: CanvasId,
   ) {
     this.level = cfg.gridLevel;
-    this.radius = cfg.reachRadius;
+  }
+
+  /** Your reach changed (a new level): the square around you is redrawn at its new size. */
+  setRadius(radius: number) {
+    if (radius === this.radius) return;
+    this.radius = radius;
+    this.setReach(this.reach);
   }
 
   /** Drop all loaded pixels and fetch the visible ones again (after a reconnect). */

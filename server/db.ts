@@ -7,6 +7,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { hashToken, newToken } from './auth.js';
 import { ERASED } from '../shared/protocol.js';
+import { STAT_KEYS, levelOf, xpOf, type Counts, type StatKey } from '../shared/levels.js';
 import type {
   CanvasId,
   CanvasStats,
@@ -126,6 +127,26 @@ const SCHEMA = `
     country    INTEGER NOT NULL,
     fetched_at INTEGER NOT NULL
   ) WITHOUT ROWID;
+  -- What each player has done, for achievements and levels (see shared/levels.ts): one row per count.
+  CREATE TABLE IF NOT EXISTS progress (
+    player_id INTEGER NOT NULL REFERENCES players(id),
+    stat      TEXT NOT NULL,
+    value     INTEGER NOT NULL,
+    PRIMARY KEY (player_id, stat)
+  ) WITHOUT ROWID;
+  -- The different days, places and colours each player has painted on, in and with (kind: the count
+  -- they add to). A day is a UTC day number; a place a ~1 km map tile; a colour 0xRRGGBB.
+  CREATE TABLE IF NOT EXISTS progress_marks (
+    player_id INTEGER NOT NULL REFERENCES players(id),
+    kind      TEXT NOT NULL,
+    mark      INTEGER NOT NULL,
+    PRIMARY KEY (player_id, kind, mark)
+  ) WITHOUT ROWID;
+  -- One-off jobs already done on this database (e.g. 'progress': past painting counted).
+  CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
   -- City borders (GeoJSON Polygon/MultiPolygon, from OpenStreetMap) for drawing on the map.
   -- geometry NULL: looked up, but OpenStreetMap has no outline for this city (e.g. a village point).
   CREATE TABLE IF NOT EXISTS area_shapes (
@@ -253,6 +274,17 @@ export class Store {
       citiesWithoutShape: p(`SELECT a.id, MIN(t.tile) AS tile FROM areas a JOIN place_tiles t ON t.city = a.id
                              WHERE a.kind = 'city' AND NOT EXISTS (SELECT 1 FROM area_shapes s WHERE s.id = a.id)
                              GROUP BY a.id LIMIT ?`),
+      progress: p('SELECT stat, value FROM progress WHERE player_id = ?'),
+      addStat: p(`INSERT INTO progress (player_id, stat, value) VALUES (?, ?, ?)
+                  ON CONFLICT (player_id, stat) DO UPDATE SET value = value + excluded.value`),
+      // The most pixels a player has owned at once (on either canvas).
+      bestOwned: p(`INSERT INTO progress (player_id, stat, value)
+                      SELECT ?, 'owned', COALESCE(MAX(owned), 0) FROM ownership WHERE player_id = ?
+                    ON CONFLICT (player_id, stat) DO UPDATE SET value = MAX(value, excluded.value)`),
+      addMark: p('INSERT OR IGNORE INTO progress_marks (player_id, kind, mark) VALUES (?, ?, ?)'),
+      teamOf: p('SELECT team FROM players WHERE id = ?'),
+      metaGet: p('SELECT value FROM meta WHERE key = ?'),
+      metaSet: p('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)'),
       // Pixels per team in every city / country (for colouring areas by the team that is winning).
       cityTeams: p(`SELECT p.city AS id, pl.team, COUNT(*) AS n FROM pixels p JOIN players pl ON pl.id = p.owner_id
                     WHERE p.canvas = ? AND p.city > 0 AND p.updated_at >= ? GROUP BY p.city, pl.team`),
@@ -388,6 +420,10 @@ export class Store {
     this.q.setHideName.run(hide ? 1 : 0, playerId);
   }
 
+  teamOf(playerId: number): Team | undefined {
+    return (this.q.teamOf.get(playerId) as { team: Team } | undefined)?.team;
+  }
+
   playerByName(username: string): Player | undefined {
     return this.q.playerByName.get(username) as Player | undefined;
   }
@@ -405,6 +441,7 @@ export class Store {
       team: p.team,
       free: this.canvasStats(id, 'free'),
       battle: this.canvasStats(id, 'battle'),
+      level: levelOf(xpOf(this.progress(id))),
     };
   }
 
@@ -536,6 +573,89 @@ export class Store {
   edits(canvas: CanvasId, x0: number, y0: number, x1: number, y1: number, limit: number): EditTuple[] {
     const rows = this.q.edits.all(canvas, x0, x1, y0, y1, limit) as { x: number; y: number; color: number; t: number }[];
     return rows.reverse().map((r) => [r.x, r.y, r.color, r.t]);
+  }
+
+  // ---------- achievements and levels ----------
+  /** A player's counts (see shared/levels.ts); 0 for anything they have not done yet. */
+  progress(playerId: number): Counts {
+    const counts = Object.fromEntries(STAT_KEYS.map((k) => [k, 0])) as Counts;
+    for (const r of this.q.progress.all(playerId) as { stat: string; value: number }[]) {
+      if (r.stat in counts) counts[r.stat as StatKey] = r.value;
+    }
+    return counts;
+  }
+
+  /**
+   * Adds what a player just did to their counts: `add` to the plain counts, and the days, places and
+   * colours in `marks` (each counted once, the first time). Their best "owned at once" is updated
+   * from their ownership counters.
+   */
+  recordProgress(
+    playerId: number,
+    add: Partial<Record<'painted' | 'battle' | 'captured', number>>,
+    marks: { kind: 'days' | 'places' | 'colors'; mark: number }[],
+  ) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const [stat, n] of Object.entries(add)) if (n) this.q.addStat.run(playerId, stat, n);
+      for (const { kind, mark } of marks) {
+        if (this.q.addMark.run(playerId, kind, mark).changes) this.q.addStat.run(playerId, kind, 1);
+      }
+      this.q.bestOwned.run(playerId, playerId);
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
+  /**
+   * Counts what everyone painted before achievements existed, from the edit history (once per
+   * database: true when it did). `placeShift`: cells per place tile, as a shift (see placeMark).
+   */
+  countPastProgress(placeShift: number): boolean {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (this.q.metaGet.get('progress')) {
+        this.db.exec('COMMIT');
+        return false;
+      }
+      this.db.exec(`
+        DELETE FROM progress;
+        DELETE FROM progress_marks;
+        INSERT INTO progress (player_id, stat, value)
+          SELECT player_id, 'painted', COUNT(*) FROM edits WHERE color != ${ERASED} GROUP BY player_id;
+        INSERT INTO progress (player_id, stat, value)
+          SELECT player_id, 'battle', COUNT(*) FROM edits WHERE canvas = 'battle' GROUP BY player_id;
+        INSERT INTO progress (player_id, stat, value)
+          SELECT e.player_id, 'captured', COUNT(*) FROM (
+            SELECT player_id, LAG(player_id) OVER (PARTITION BY x, y ORDER BY id) AS prev FROM edits WHERE canvas = 'battle'
+          ) e JOIN players a ON a.id = e.player_id JOIN players b ON b.id = e.prev
+          WHERE a.team != b.team GROUP BY e.player_id;
+        INSERT INTO progress (player_id, stat, value)
+          SELECT player_id, 'owned', MAX(owned) FROM ownership GROUP BY player_id;
+        INSERT OR IGNORE INTO progress_marks (player_id, kind, mark)
+          SELECT DISTINCT player_id, 'days', created_at / 86400000 FROM edits WHERE color != ${ERASED};
+        INSERT OR IGNORE INTO progress_marks (player_id, kind, mark)
+          SELECT DISTINCT player_id, 'colors', color FROM edits WHERE canvas = 'free' AND color != ${ERASED};
+      `);
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO progress_marks (player_id, kind, mark)
+             SELECT DISTINCT player_id, 'places', (x >> ?) * 65536 + (y >> ?) FROM edits WHERE color != ${ERASED}`,
+        )
+        .run(placeShift, placeShift);
+      this.db.exec(`
+        INSERT INTO progress (player_id, stat, value)
+          SELECT player_id, kind, COUNT(*) FROM progress_marks GROUP BY player_id, kind;
+      `);
+      this.q.metaSet.run('progress', String(Date.now()));
+      this.db.exec('COMMIT');
+      return true;
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
   }
 
   // ---------- paint charges ----------

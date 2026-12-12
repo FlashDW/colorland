@@ -3,6 +3,7 @@ import type { BoardScope, CanvasId, Leaderboard, Period, PlayerStats, Team } fro
 import { TEAM_NAMES } from '../../shared/protocol';
 import { api } from './api';
 import { IconClose } from './icons';
+import { AchievementList, LevelCard, levelLine } from './Levels';
 
 const fmt = (n: number) => n.toLocaleString();
 export const CANVAS_NAMES: Record<CanvasId, string> = { free: 'Free draw', battle: 'Competition' };
@@ -371,6 +372,11 @@ export function ProfilePanel({
           </div>
           <h3>{s.username}</h3>
           <span className={`team-badge ${s.team}`}>Team {TEAM_NAMES[s.team]}</span>
+          {isMe && me?.progress ? (
+            <LevelCard counts={me.progress} />
+          ) : (
+            typeof s.level === 'number' && <p className="level-line">{levelLine(s.level)}</p>
+          )}
           <div className="stats">
             {(['free', 'battle'] as const).map((c) => (
               <div className="stat" key={c}>
@@ -382,6 +388,7 @@ export function ProfilePanel({
               </div>
             ))}
           </div>
+          {isMe && me?.progress && <AchievementList counts={me.progress} />}
           {isMe && token && me && <PrivacySetting token={token} me={me} onSettings={onSettings} />}
           {isMe && token && (
             <div className="account">

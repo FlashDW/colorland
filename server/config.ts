@@ -30,8 +30,6 @@ export const config = {
   locationTtlMs: Number(env.LOCATION_TTL_MS ?? 2 * 60_000),
   /** Faster apparent movement than this (m/s) is treated as spoofing and ignored. */
   maxSpeedMps: Number(env.MAX_SPEED_MPS ?? 120),
-  /** Players paint within this many cells of their own: 5 → an 11×11 block. */
-  reachRadius: Number(env.REACH_RADIUS ?? 5),
   /** Paint charges per canvas: painting a pixel uses one; one comes back every CHARGE_SECONDS. */
   paintCharges: Number(env.PAINT_CHARGES ?? 50),
   chargeEveryMs: Number(env.CHARGE_SECONDS ?? 30) * 1000,

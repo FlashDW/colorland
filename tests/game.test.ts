@@ -12,6 +12,7 @@ import { TileRenderer } from '../server/tiles.js';
 import { assembleRings, hoodOutline, makeHood, Neighbourhoods, overpassProvider, parseOverpass, pointInRings, TooBigError, type Hood } from '../server/neighbourhoods.js';
 import { createServer, get } from 'node:http';
 import { lngLatToCell, gridToLngLat, isWithinReach } from '../shared/grid.js';
+import { MAX_REACH, squareSize } from '../shared/levels.js';
 import { ERASED, TEAM_COLORS, type Leaderboard, type LocationStatus, type PaintManyResult, type PaintResult, type PixelDTO, type PlayerStats } from '../shared/protocol.js';
 
 const LEVEL = 21;
@@ -41,7 +42,6 @@ const baseOpts: AppOptions = {
   maxSpeedMps: 120,
   devLocationAllowed: false,
   localTools: false,
-  reachRadius: 3,
   nearbyRadius: 1024,
   hoodProvider: fakeProvider,
   boardCacheMs: 0,
@@ -92,6 +92,9 @@ before(async () => {
   const b = await register('bob');
   alice = a.body.token; aliceTeam = a.body.team;
   bob = b.body.token; bobTeam = b.body.team;
+  // Alice and Bob have reached level 2 (a 7×7 square), which most of these tests were written for:
+  // 100 pixels painted (75 XP) and 10 in Competition (25 XP).
+  for (const name of ['alice', 'bob']) app.store.recordProgress(app.store.playerByName(name)!.id, { painted: 100, battle: 10 }, []);
 });
 after(async () => {
   sockets.forEach((s) => s.close());
@@ -239,7 +242,7 @@ test('painting requires a known, precise location', async () => {
   assert.equal((await locate(s, LAT, LNG, { accuracy: 900 })).ok, false);
 });
 
-test('only the 7×7 block around the player is editable', async () => {
+test('at level 2, only the 7×7 block around the player is editable', async () => {
   const s = await joinGame(alice);
   const loc = await locate(s, LAT, LNG);
   assert.ok(loc.ok);
@@ -409,19 +412,19 @@ test('painting uses paint charges, one per pixel that changes, each canvas its o
     assert.equal(same.ok && same.stats.charges!.free.count, 2);
     assert.ok((await paint(s, c.x + 1, c.y, '#ff0000')).ok);
     assert.ok((await paint(s, c.x + 2, c.y, '#ff0000')).ok);
-    const out = await paint(s, c.x + 3, c.y, '#ff0000');
+    const out = await paint(s, c.x - 1, c.y, '#ff0000');
     assert.equal(out.ok, false);
     assert.match(!out.ok ? out.error : '', /Out of paint\. One more in 0:0\d\./);
     assert.equal(!out.ok && out.charges?.count, 0);
     const pixels = (await (await fetch(`${url}/api/chunks/free/${Math.floor(c.x / 256)}/${Math.floor(c.y / 256)}`)).json()).pixels as PixelDTO[];
-    assert.equal(pixels.some((p) => p.x === c.x + 3 && p.y === c.y), false, 'not painted');
+    assert.equal(pixels.some((p) => p.x === c.x - 1 && p.y === c.y), false, 'not painted');
     // The competition canvas has its own charges.
-    const battle = await paint(s, c.x + 3, c.y, '#ff0000', 'battle');
+    const battle = await paint(s, c.x - 1, c.y, '#ff0000', 'battle');
     assert.ok(battle.ok && battle.changed);
     assert.equal(battle.ok && battle.stats.charges!.battle.count, 2);
     // One comes back after a while.
     await new Promise((r) => setTimeout(r, 450));
-    const again = await paint(s, c.x + 3, c.y, '#ff0000');
+    const again = await paint(s, c.x - 1, c.y, '#ff0000');
     assert.ok(again.ok && again.changed);
     assert.equal(again.ok && again.stats.charges!.free.count, 0);
   } finally {
@@ -454,8 +457,10 @@ test('a draft is painted in one go: each pixel checked and charged like a single
     assert.equal((await many([])).ok, false);
     const bad = await many([px(0, '#ff0000'), px(1, 'nope')]);
     assert.ok(!bad.ok && /Invalid color/.test(bad.error));
-    const tooMany = await many(Array.from({ length: 50 }, (_, i) => ({ x: c.x + (i % 7) - 3, y: c.y + Math.floor(i / 7) - 3, color: '#ff0000' })));
-    assert.ok(!tooMany.ok && /At most 49/.test(tooMany.error));
+    // More pixels than the biggest square (15×15) holds.
+    const side = squareSize(MAX_REACH);
+    const tooMany = await many(Array.from({ length: side * side + 1 }, (_, i) => ({ x: c.x + (i % side) - MAX_REACH, y: c.y + Math.floor(i / side) - MAX_REACH, color: '#ff0000' })));
+    assert.ok(!tooMany.ok && /At most 225/.test(tooMany.error));
 
     const watcher = await joinGame(alice);
     watcher.emit('subscribe', { canvas: 'free', keys: [`${Math.floor(c.x / 256)}:${Math.floor(c.y / 256)}`] });
@@ -467,16 +472,16 @@ test('a draft is painted in one go: each pixel checked and charged like a single
     const r = await many([
       px(0, '#ff0000'), // already yours in this colour: free
       px(1, '#0000ff'), // replaced by a later entry for the same pixel
-      px(9, '#0000ff'), // outside the 7×7 block
+      px(9, '#0000ff'), // outside a new player's 5×5 square
       px(2, '#0000ff'),
       px(1, '#00ff00'),
-      px(3, '#0000ff'), // the last charge
+      px(-2, '#0000ff'), // the last charge
       px(-1, '#0000ff'), // no paint left
     ]);
     assert.ok(r.ok);
     if (!r.ok) return;
     assert.equal(r.changed, 3);
-    assert.deepEqual(r.pixels.map((p) => [p.x - c.x, p.color]), [[0, 0xff0000], [2, 0x0000ff], [1, 0x00ff00], [3, 0x0000ff]]);
+    assert.deepEqual(r.pixels.map((p) => [p.x - c.x, p.color]), [[0, 0xff0000], [2, 0x0000ff], [1, 0x00ff00], [-2, 0x0000ff]]);
     assert.deepEqual(r.failed.map((f) => f.x - c.x), [9, -1]);
     assert.match(r.failed[0].error, /out of reach/);
     assert.match(r.failed[1].error, /Out of paint\. One more in \d:\d\d\./);
@@ -486,7 +491,7 @@ test('a draft is painted in one go: each pixel checked and charged like a single
     assert.equal(pixels.find((p) => p.x === c.x + 1 && p.y === c.y)?.color, 0x00ff00);
     assert.equal(pixels.some((p) => p.x === c.x - 1 && p.y === c.y), false, 'not painted');
     await new Promise((r) => setTimeout(r, 100));
-    assert.deepEqual(live.map((p) => p.x - c.x).sort(), [0, 1, 2, 3], 'everyone watching sees each change');
+    assert.deepEqual(live.map((p) => p.x - c.x).sort((a, b) => a - b), [-2, 0, 1, 2], 'everyone watching sees each change');
 
     // On the competition canvas, a draft (if one were sent) still paints in your team colour.
     const battle = await many([px(0, '#123456')], 'battle');
@@ -593,6 +598,143 @@ test('the eraser makes pixels unpainted again, in Free draw only, and costs pain
   // Painting there again works as before.
   assert.ok((await paint(s, c.x, c.y, '#ff0000')).ok);
   assert.equal((await chunkHere()).length, 1);
+});
+
+test('you start with a 5×5 square; achievements give XP, and levels make it bigger, up to 15×15', async () => {
+  const { body } = await register('newbie');
+  const s = await joinGame(body.token);
+  const P = { lat: 48.84, lng: 2.25 }; // away from the other tests' pixels
+  const c = lngLatToCell(P.lng, P.lat, LEVEL);
+  assert.ok((await locate(s, P.lat, P.lng)).ok);
+  const me = async () => (await (await fetch(`${url}/api/me`, { headers: { authorization: `Bearer ${body.token}` } })).json()) as PlayerStats;
+  const fresh = await me();
+  assert.equal(fresh.level, 1);
+  assert.deepEqual(fresh.progress, { painted: 0, days: 0, places: 0, colors: 0, battle: 0, captured: 0, owned: 0 });
+
+  assert.ok((await paint(s, c.x + 2, c.y - 2, '#111111')).ok, 'the corner of a 5×5 square');
+  const out = await paint(s, c.x + 3, c.y, '#111111');
+  assert.ok(!out.ok && /out of reach/.test(out.error));
+
+  // Ten more pixels in five colours: "First strokes" (10 painted) and "Colourful" (5 colours).
+  const colors = ['#111111', '#222222', '#333333', '#444444', '#555555'];
+  const cells: [number, number][] = [[c.x + 2, c.y - 2]];
+  let last: PaintResult | undefined;
+  for (let i = 0; i < 10; i++) {
+    const x = c.x - 2 + (i % 5), y = c.y + Math.floor(i / 5);
+    cells.push([x, y]);
+    last = await paint(s, x, y, colors[i % 5]);
+    assert.ok(last.ok);
+  }
+  const places = new Set(cells.map(([x, y]) => `${x >> 6}:${y >> 6}`)).size; // ~1 km tiles
+  assert.ok(last?.ok);
+  if (!last?.ok) return;
+  assert.deepEqual(last.stats.progress, { painted: 11, days: 1, places, colors: 5, battle: 0, captured: 0, owned: 11 });
+  assert.equal(last.stats.level, 1, `${places === 1 ? 50 : 75} XP is not level 2 yet`);
+  // Other players see your level, but not your progress.
+  const pub = await stats('newbie');
+  assert.equal(pub.level, 1);
+  assert.equal(pub.progress, undefined);
+
+  // 100 pixels painted: "Painter", +50 XP, level 2 and a 7×7 square.
+  const id = app.store.playerByName('newbie')!.id;
+  app.store.recordProgress(id, { painted: 89 }, []);
+  const lv2 = await paint(s, c.x + 3, c.y, '#111111');
+  assert.ok(lv2.ok && lv2.stats.level === 2);
+  assert.equal((await paint(s, c.x + 4, c.y, '#111111')).ok, false);
+  assert.equal((await stats('newbie')).level, 2);
+
+  // Everything in Painting, Competition and Takeovers, and a week of days: level 6 (2,400 XP and up),
+  // a 15×15 square, and no further.
+  const days = Array.from({ length: 7 }, (_, i) => ({ kind: 'days' as const, mark: i + 1 }));
+  app.store.recordProgress(id, { painted: 50_000, battle: 2_000, captured: 2_500 }, days);
+  const lv6 = await paint(s, c.x + MAX_REACH, c.y - MAX_REACH, '#111111');
+  assert.ok(lv6.ok && lv6.stats.level === 6);
+  assert.equal((await paint(s, c.x + MAX_REACH + 1, c.y, '#111111')).ok, false);
+  // A draft is checked against the square too.
+  const draft = (await s.emitWithAck('paintMany', {
+    canvas: 'free',
+    pixels: [{ x: c.x - MAX_REACH, y: c.y + MAX_REACH, color: '#222222' }, { x: c.x - MAX_REACH - 1, y: c.y, color: '#222222' }],
+  })) as PaintManyResult;
+  assert.ok(draft.ok && draft.changed === 1);
+  assert.deepEqual(draft.ok && draft.failed.map((f) => f.x - c.x), [-MAX_REACH - 1]);
+});
+
+test('what counts toward achievements: changes you paint, in each canvas, and pixels taken from the other team', async () => {
+  const players: Partial<Record<'red' | 'blue', { token: string; team: 'red' | 'blue'; username: string }>> = {};
+  for (let i = 0; !players.red || !players.blue; i++) {
+    const username = `counter${i}`;
+    const r = (await register(username)).body;
+    players[r.team as 'red' | 'blue'] ??= { ...r, username };
+  }
+  const red = await joinGame(players.red!.token);
+  const red2 = await joinGame(players.red!.token); // the same player on another device
+  const blue = await joinGame(players.blue!.token);
+  const P = { lat: 48.89, lng: 2.26 };
+  const c = lngLatToCell(P.lng, P.lat, LEVEL);
+  await locate(red, P.lat, P.lng);
+  await locate(blue, P.lat, P.lng);
+  const progress = async (token: string) =>
+    ((await (await fetch(`${url}/api/me`, { headers: { authorization: `Bearer ${token}` } })).json()) as PlayerStats).progress!;
+  const tile = (x: number, y: number) => `${x >> 6}:${y >> 6}`;
+
+  // Competition: red paints three, blue takes two of them, red takes one back.
+  for (const dx of [0, 1, 2]) assert.ok((await paint(red, c.x + dx, c.y, '#000000', 'battle')).ok);
+  for (const dx of [0, 1]) assert.ok((await paint(blue, c.x + dx, c.y, '#000000', 'battle')).ok);
+  const pushed = new Promise<PlayerStats>((res) => red2.on('me', (m: PlayerStats) => m.progress?.captured === 1 && res(m)));
+  assert.ok((await paint(red, c.x, c.y, '#000000', 'battle')).ok);
+  assert.equal((await pushed).progress?.battle, 4, 'your other devices hear about it');
+  const battlePlaces = new Set([0, 1, 2].map((dx) => tile(c.x + dx, c.y)));
+  assert.deepEqual(await progress(players.blue!.token), {
+    painted: 2, days: 1, places: new Set([0, 1].map((dx) => tile(c.x + dx, c.y))).size, colors: 0, battle: 2, captured: 2, owned: 2,
+  });
+
+  // Free draw: the same colour again changes nothing and counts nothing; erasing doesn't count;
+  // each colour counts once. The most pixels owned at once (3, in Competition) is kept.
+  assert.ok((await paint(red, c.x, c.y + 1, '#ff0000')).ok);
+  const same = await paint(red, c.x, c.y + 1, '#ff0000');
+  assert.ok(same.ok && !same.changed);
+  assert.ok((await paint(red, c.x + 1, c.y + 1, '#ff0000')).ok);
+  const batch = (await red.emitWithAck('paintMany', {
+    canvas: 'free',
+    pixels: [{ x: c.x + 2, y: c.y + 1, color: '#00ff00' }, { x: c.x, y: c.y + 1, color: 'erase' }],
+  })) as PaintManyResult;
+  assert.ok(batch.ok && batch.changed === 2);
+  const places = new Set([...battlePlaces, ...[0, 1, 2].map((dx) => tile(c.x + dx, c.y + 1))]).size;
+  assert.deepEqual(batch.ok && batch.stats.progress, { painted: 7, days: 1, places, colors: 2, battle: 4, captured: 1, owned: 3 });
+});
+
+test('painting from before achievements existed is counted once, from the history', () => {
+  const path = join(dir, 'history.db');
+  let store = new Store(path);
+  const a = store.createPlayer('old-a', 'x');
+  const b = store.createPlayer('old-b', 'x');
+  store.close();
+  const raw = new DatabaseSync(path);
+  raw.exec("UPDATE players SET team = 'red' WHERE username = 'old-a'; UPDATE players SET team = 'blue' WHERE username = 'old-b';");
+  raw.close();
+  store = new Store(path);
+  store.paint('free', 0, 0, 0xff0000, a.id);
+  store.paint('free', 1, 0, 0x00ff00, a.id);
+  store.paint('free', 200, 0, 0xff0000, a.id); // another ~1 km place
+  store.erase('free', 1, 0, a.id); // doesn't count
+  store.paint('battle', 0, 0, TEAM_COLORS.red, a.id);
+  store.paint('battle', 0, 0, TEAM_COLORS.blue, b.id); // b takes it
+  store.paint('battle', 0, 0, TEAM_COLORS.red, a.id); // a takes it back
+  store.paint('free', 0, 0, 0x0000ff, b.id);
+  // a's first edit was three days ago.
+  const first = new DatabaseSync(path);
+  first.prepare('UPDATE edits SET created_at = ? WHERE id = (SELECT MIN(id) FROM edits)').run(Date.now() - 3 * 86_400_000);
+  first.close();
+
+  assert.equal(store.countPastProgress(6), true);
+  assert.deepEqual(store.progress(a.id), { painted: 5, days: 2, places: 2, colors: 2, battle: 2, captured: 1, owned: 1 });
+  assert.deepEqual(store.progress(b.id), { painted: 2, days: 1, places: 1, colors: 1, battle: 1, captured: 1, owned: 1 });
+  assert.equal(store.statsById(a.id).level, 1);
+  // Only once: what is counted from then on is added as it happens.
+  store.recordProgress(a.id, { painted: 1 }, [{ kind: 'colors', mark: 0x00ff00 }, { kind: 'colors', mark: 0x123456 }]);
+  assert.equal(store.countPastProgress(6), false);
+  assert.deepEqual(store.progress(a.id), { painted: 6, days: 2, places: 2, colors: 3, battle: 2, captured: 1, owned: 1 });
+  store.close();
 });
 
 test('neighbourhood borders are looked up ahead of time where players have been or painted, and around there', async () => {

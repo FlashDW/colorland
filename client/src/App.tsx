@@ -31,6 +31,8 @@ import { chargesNow, formatWait, nextChargeIn } from '../../shared/charges';
 import { ChargeMeter, toLocalCharges, type LocalCharges } from './Charges';
 import { DevPanel } from './DevPanel';
 import { Draft, draftKey } from './draft';
+import { ACHIEVEMENTS, earned, reachOf } from '../../shared/levels';
+import { celebrationText } from './Levels';
 import { DraftBar } from './DraftBar';
 import { IconBoard, IconClose, IconLocate, IconPause, IconPlay, IconRefresh, IconReplay, Logo } from './icons';
 import { Onboarding } from './Onboarding';
@@ -40,6 +42,8 @@ import { useLocation, type GeoState } from './useLocation';
 
 type Panel = null | { kind: 'leaderboard' } | { kind: 'profile'; username: string };
 type Toast = { id: number; text: string; tone: 'ok' | 'info' | 'error' };
+/** Achievements just earned, or a new level. */
+type Celebration = { id: number; title: string; text: string };
 type Replay = { edits: EditTuple[]; truncated: boolean; pos: number; playing: boolean };
 
 const SIM_KEY = 'colorland.sim';
@@ -152,6 +156,8 @@ export function App() {
   const devEnabled = !!config?.devLocationAllowed;
   const [geo, refreshGeo] = useLocation(!!token, devEnabled ? sim : null);
   const paintColor = canvas === 'battle' && me ? colorToHex(TEAM_COLORS[me.team]) : color;
+  /** How many cells either side of yours you can paint: it grows with your level. */
+  const myReach = reachOf(me?.level ?? 1);
 
   const mapEl = useRef<HTMLDivElement>(null);
   const cm = useRef<CanvasMap | null>(null);
@@ -160,8 +166,8 @@ export function App() {
   const flewHome = useRef(false);
 
   // Latest values for map callbacks.
-  const live = useRef({ reach, paintColor, me, geo, reachError, canvas, replay, tool });
-  live.current = { reach, paintColor, me, geo, reachError, canvas, replay, tool };
+  const live = useRef({ reach, paintColor, me, geo, reachError, canvas, replay, tool, myReach });
+  live.current = { reach, paintColor, me, geo, reachError, canvas, replay, tool, myReach };
 
   const say = useCallback((text: string, tone: Toast['tone'] = 'info') => setToast({ id: Date.now(), text, tone }), []);
 
@@ -227,6 +233,26 @@ export function App() {
     const t = setTimeout(() => setToast(null), toast.tone === 'error' ? 3200 : 2400);
     return () => clearTimeout(t);
   }, [toast]);
+
+  // ---- achievements and levels ----
+  // Whenever your counts come back from the server, anything newly earned is celebrated.
+  const [celebration, setCelebration] = useState<Celebration | null>(null);
+  const seen = useRef<{ user: string; ids: Set<string>; level: number } | null>(null);
+  useEffect(() => {
+    if (!me?.progress) return;
+    const ids = new Set(earned(me.progress).map((a) => a.id));
+    const prev = seen.current;
+    seen.current = { user: me.username, ids, level: me.level };
+    if (!prev || prev.user !== me.username) return; // what you had when you arrived is not news
+    const fresh = ACHIEVEMENTS.filter((a) => ids.has(a.id) && !prev.ids.has(a.id));
+    const newLevel = me.level > prev.level ? me.level : null;
+    if (fresh.length || newLevel) setCelebration({ id: Date.now(), ...celebrationText(fresh, newLevel) });
+  }, [me]);
+  useEffect(() => {
+    if (!celebration) return;
+    const t = setTimeout(() => setCelebration(null), 6000);
+    return () => clearTimeout(t);
+  }, [celebration]);
 
   // ---- bootstrap ----
   useEffect(() => {
@@ -317,6 +343,7 @@ export function App() {
       cm.current = null;
     };
   }, [config]);
+  useEffect(() => cm.current?.setRadius(myReach), [myReach, config]);
 
   // ---- realtime ----
   useEffect(() => {
@@ -682,7 +709,7 @@ export function App() {
       else say('Still finding your location…');
       return;
     }
-    const r = config.reachRadius;
+    const r = live.current.myReach;
     const inReach = Math.abs(cell.x - reach.x) <= r && Math.abs(cell.y - reach.y) <= r;
     if (z < PAINT_MIN_ZOOM) {
       if (inReach || z < 12) {
@@ -818,7 +845,7 @@ export function App() {
       if (geo.status === 'denied') return say('Allow location access to paint the pixels around you.', 'error');
       return say(reachError || 'Still finding your location…', 'error');
     }
-    const r = config.reachRadius;
+    const r = live.current.myReach;
     const here = d.list().filter((p) => Math.abs(p.x - reach.x) <= r && Math.abs(p.y - reach.y) <= r);
     if (!here.length) return say('Your draft is outside your square. Go back there to paint it.', 'error');
     const t = Date.now();
@@ -931,7 +958,7 @@ export function App() {
   const showDraftBar = draftShown && (draft.current.size > 0 || draft.current.canUndo);
   let draftHere = 0;
   if (showDraftBar && reach && config) {
-    const r = config.reachRadius;
+    const r = myReach;
     for (const p of draft.current.list()) if (Math.abs(p.x - reach.x) <= r && Math.abs(p.y - reach.y) <= r) draftHere++;
   }
   const freePaint = charges.free ? chargesNow(charges.free, charges.free, now).count : null;
@@ -982,7 +1009,10 @@ export function App() {
               onClick={() => setPanel(panel?.kind === 'profile' && panel.username === me.username ? null : { kind: 'profile', username: me.username })}
               aria-label="Your profile"
             >
-              <span className={`me-avatar ${me.team}`}>{me.username[0].toUpperCase()}</span>
+              <span className="me-avatar-wrap">
+                <span className={`me-avatar ${me.team}`}>{me.username[0].toUpperCase()}</span>
+                <span className="me-level" title={`Level ${me.level}`} aria-label={`Level ${me.level}`}>{me.level}</span>
+              </span>
               {me.hasPassword === false && <span className="nudge-dot" title="Set a password to play on your other devices" />}
               <span className="me-name hide-md">{me.username}</span>
               <span className="me-count" title={`Pixels owned · ${CANVAS_NAMES[canvas]}`}>{me[canvas].owned.toLocaleString()}</span>
@@ -994,6 +1024,21 @@ export function App() {
       {status && (
         <button className={`status${status.action ? ' actionable' : ''}`} onClick={status.action} disabled={!status.action}>
           {status.text}
+        </button>
+      )}
+
+      {celebration && (
+        <button
+          key={celebration.id}
+          className="celebrate"
+          role="status"
+          onClick={() => {
+            setCelebration(null);
+            if (me) setPanel({ kind: 'profile', username: me.username });
+          }}
+        >
+          <b>{celebration.title}</b>
+          <span>{celebration.text}</span>
         </button>
       )}
 

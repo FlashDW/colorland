@@ -1,3 +1,5 @@
+import type { Counts } from './levels.js';
+
 /** The two shared canvases: anything-goes free drawing, and red-vs-blue competition. */
 export type CanvasId = 'free' | 'battle';
 export const CANVASES: CanvasId[] = ['free', 'battle'];
@@ -43,6 +45,13 @@ export interface PlayerStats {
   team: Team;
   free: CanvasStats;
   battle: CanvasStats;
+  /** 1 to 6 (see shared/levels.ts): the higher, the bigger the square you can paint in. */
+  level: number;
+  /**
+   * What you have done, counted for achievements, from which your XP and level follow (see
+   * shared/levels.ts). Only present for your own account.
+   */
+  progress?: Counts;
   /** Only present for your own account. */
   hasPassword?: boolean;
   /** Your paint charges on each canvas. Only present for your own account. */
@@ -132,8 +141,6 @@ export interface ServerConfig {
   overviewMaxZoom: number;
   devLocationAllowed: boolean;
   maxAccuracyMeters: number;
-  /** Players may paint cells within this many cells of their own (5 → an 11×11 block). */
-  reachRadius: number;
   /** Half-width, in cells, of the "nearby" leaderboard area. */
   nearbyRadius: number;
 }

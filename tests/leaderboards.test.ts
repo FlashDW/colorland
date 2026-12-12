@@ -70,7 +70,6 @@ const opts: AppOptions = {
   maxSpeedMps: 120,
   devLocationAllowed: false,
   localTools: false,
-  reachRadius: 3,
   nearbyRadius: 1024,
   hoodProvider: null,
   placeProvider: fakePlaces,
@@ -139,7 +138,7 @@ test('city, country and world leaderboards, over every time frame', async () => 
   const paris = cellOf(PARIS), lyon = cellOf(LYON), berlin = cellOf(BERLIN);
   for (let i = 0; i < 3; i++) assert.ok((await paint(ann, paris.x + i, paris.y)).ok);
   for (let i = 0; i < 2; i++) assert.ok((await paint(ben, lyon.x + i, lyon.y)).ok);
-  for (let i = 0; i < 4; i++) assert.ok((await paint(cat, berlin.x + i, berlin.y)).ok);
+  for (let i = 0; i < 4; i++) assert.ok((await paint(cat, berlin.x + i - 1, berlin.y)).ok); // a new player's 5×5 square
 
   const parisBoard = await board('city', 'all', PARIS);
   assert.deepEqual(parisBoard.area && [parisBoard.area.name, parisBoard.area.kind], ['Paris', 'city']);
@@ -159,7 +158,7 @@ test('city, country and world leaderboards, over every time frame', async () => 
   age(paris.x + 1, paris.y, 2 * DAY);
   age(paris.x + 2, paris.y, 2 * DAY);
   age(lyon.x + 1, lyon.y, 400 * DAY);
-  for (let i = 0; i < 4; i++) age(berlin.x + i, berlin.y, 40 * DAY);
+  for (let i = 0; i < 4; i++) age(berlin.x + i - 1, berlin.y, 40 * DAY);
   db.close();
 
   assert.deepEqual(ranking(await board('world', 'day')), [['ann', 1], ['ben', 1]]);

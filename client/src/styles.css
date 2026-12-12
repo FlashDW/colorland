@@ -377,3 +377,51 @@ button:disabled { cursor: default; }
   .app.has-draft .maplibregl-ctrl-bottom-right { bottom: calc(200px + var(--safe-b)); }
   .draft-bar { width: 100%; }
 }
+
+/* ---------- levels and achievements ---------- */
+.me-avatar-wrap { position: relative; display: inline-flex; margin-right: 4px; }
+.me-level {
+  position: absolute; right: -8px; bottom: -5px; min-width: 10px; height: 13px; padding: 0 2px; border-radius: 8px;
+  background: #ffb300; color: #3a2600; border: 2px solid var(--surface); box-sizing: content-box;
+  display: grid; place-items: center; font-size: 9.5px; font-weight: 800; line-height: 1; font-variant-numeric: tabular-nums;
+}
+.level-line { margin: -6px 0 16px; font-size: 13px; font-weight: 600; color: var(--ink-2); }
+.level-card { width: 100%; margin: -4px 0 14px; padding: 14px; border-radius: 12px; background: #fff8e1; }
+.level-head { display: flex; align-items: center; gap: 12px; }
+.level-badge {
+  width: 40px; height: 40px; border-radius: 12px; background: #ffb300; color: #3a2600;
+  display: grid; place-items: center; font-size: 20px; font-weight: 800; flex: none;
+}
+.level-title { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+.level-title b { font-size: 16px; }
+.level-xp { font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.level-next { margin: 8px 0 0; }
+.bar { height: 8px; margin-top: 12px; border-radius: 4px; background: rgba(0, 0, 0, 0.08); overflow: hidden; }
+.bar > span { display: block; height: 100%; border-radius: 4px; background: #ffb300; transition: width 300ms ease; }
+.level-card .bar { background: rgba(58, 38, 0, 0.12); }
+.bar.thin { height: 5px; margin-top: 6px; }
+.achievements { width: 100%; margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); }
+.achievements h4 { margin: 0 0 8px; font-size: 14px; }
+.achievements h4 .muted { font-weight: 500; margin-left: 4px; }
+.achievements ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.achievements li { background: var(--surface-2); border-radius: 12px; padding: 10px 12px; }
+.ach-head { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+.ach-count { margin-left: auto; font-size: 12.5px; font-weight: 600; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.pips { display: inline-flex; gap: 3px; }
+.pips > span { width: 7px; height: 7px; border-radius: 50%; background: rgba(0, 0, 0, 0.14); }
+.pips > span.on { background: #ffb300; }
+.ach-next { margin: 4px 0 0; display: flex; gap: 10px; align-items: baseline; justify-content: space-between; }
+.ach-next b { font-weight: 650; }
+.ach-xp { margin-left: auto; font-weight: 650; color: #8a5a00; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.ach-won, .ach-hint { margin: 6px 0 0; font-size: 12px; }
+.achievements li.done .bar > span { background: #43a047; }
+.celebrate {
+  position: absolute; top: calc(64px + var(--safe-t)); left: 50%; transform: translateX(-50%); z-index: 6;
+  display: flex; flex-direction: column; gap: 2px; align-items: center; text-align: center;
+  background: #fff8e1; color: #3a2600; border: 1.5px solid #ffb300; border-radius: 14px; box-shadow: var(--shadow);
+  padding: 9px 18px; max-width: min(420px, calc(100vw - 24px)); width: max-content; font-size: 13px; line-height: 1.35;
+  animation: celebrate-in 260ms cubic-bezier(0.2, 1.4, 0.4, 1);
+}
+.celebrate b { font-size: 15px; }
+.status ~ .celebrate { top: calc(108px + var(--safe-t)); }
+@keyframes celebrate-in { from { opacity: 0; transform: translate(-50%, -8px) scale(0.92); } }
