@@ -1,0 +1,24 @@
+const base = { width: 20, height: 20, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const };
+
+export const IconLocate = () => (
+  <svg {...base}><circle cx="12" cy="12" r="7" /><circle cx="12" cy="12" r="2" fill="currentColor" /><path d="M12 2v3M12 19v3M2 12h3M19 12h3" /></svg>
+);
+export const IconBoard = () => (
+  <svg {...base}><path d="M6 20V11M12 20V4M18 20v-6" /></svg>
+);
+export const IconClose = () => (
+  <svg {...base}><path d="M6 6l12 12M18 6L6 18" /></svg>
+);
+export const IconPlus = () => (
+  <svg {...base} width={16} height={16}><path d="M12 5v14M5 12h14" /></svg>
+);
+export const Logo = ({ size = 18 }: { size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 3 3" shapeRendering="crispEdges" aria-hidden>
+    <rect width="3" height="3" fill="#fff" />
+    <rect width="1" height="1" fill="#e53935" />
+    <rect x="2" width="1" height="1" fill="#ffd635" />
+    <rect x="1" y="1" width="1" height="1" fill="#1a1a1a" />
+    <rect y="2" width="1" height="1" fill="#00a368" />
+    <rect x="2" y="2" width="1" height="1" fill="#3690ea" />
+  </svg>
+);

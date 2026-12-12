@@ -1,0 +1,22 @@
+const env = process.env;
+const isProd = env.NODE_ENV === 'production';
+
+export const config = {
+  isProd,
+  port: Number(env.PORT ?? 3001),
+  dbPath: env.DB_PATH ?? 'data/colorland.db',
+  /**
+   * Grid level: the world is 2^level × 2^level pixels. 21 ≈ 19 m pixels at the equator
+   * (≈13 m at 45° latitude). Raise to 22 for ~10 m pixels, lower to 20 for ~38 m pixels.
+   * Changing this on a populated database re-maps existing pixels, so pick it before launch.
+   */
+  gridLevel: Number(env.GRID_LEVEL ?? 21),
+  /** Location fixes less precise than this are not accepted for painting. */
+  maxAccuracyMeters: Number(env.MAX_ACCURACY_M ?? 150),
+  /** A location older than this no longer grants painting rights. */
+  locationTtlMs: Number(env.LOCATION_TTL_MS ?? 2 * 60_000),
+  /** Faster apparent movement than this (m/s) is treated as spoofing and ignored. */
+  maxSpeedMps: Number(env.MAX_SPEED_MPS ?? 120),
+  /** Simulated locations are a development tool and are always refused in production. */
+  devLocationAllowed: !isProd && env.ALLOW_DEV_LOCATION !== 'false',
+};
