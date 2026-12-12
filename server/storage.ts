@@ -1,6 +1,6 @@
-import { existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 /** Where the game database lives if DB_PATH is not set. */
 export const LEGACY_DB_PATH = join('data', 'colorland.db');
@@ -12,6 +12,9 @@ export const LEGACY_DB_PATH = join('data', 'colorland.db');
  */
 export function defaultDbPath(env: NodeJS.ProcessEnv = process.env, platform = process.platform): string {
   if (env.DB_PATH) return env.DB_PATH;
+  // Hosted on Railway with a volume attached: keep the data on the volume (anything else is wiped
+  // on every update).
+  if (env.RAILWAY_VOLUME_MOUNT_PATH) return join(env.RAILWAY_VOLUME_MOUNT_PATH, 'colorland.db');
   if (platform === 'win32' && env.LOCALAPPDATA) return join(env.LOCALAPPDATA, 'Colorland', 'colorland.db');
   return LEGACY_DB_PATH;
 }
@@ -38,4 +41,32 @@ export function copyDatabaseOnce(from: string, to: string): boolean {
   } finally {
     rmSync(tmp, { force: true });
   }
+}
+
+/**
+ * Keeps one copy of the database per day in a "backups" folder next to it
+ * (colorland-YYYY-MM-DD.db), deleting all but the newest `keep`. Makes today's copy if it is
+ * missing (safe while the game is running) and returns its path; otherwise returns null.
+ */
+export function backupDatabase(dbPath: string, keep: number, now = new Date()): string | null {
+  if (!(keep > 0) || !existsSync(dbPath)) return null;
+  const dir = join(dirname(dbPath), 'backups');
+  const name = basename(dbPath).replace(/\.db$/, '');
+  const file = join(dir, `${name}-${now.toISOString().slice(0, 10)}.db`);
+  if (existsSync(file)) return null;
+  mkdirSync(dir, { recursive: true });
+  const tmp = `${file}.tmp`;
+  rmSync(tmp, { force: true });
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`VACUUM INTO '${tmp.replaceAll("'", "''")}'`);
+  } finally {
+    db.close();
+  }
+  renameSync(tmp, file);
+  const copies = readdirSync(dir)
+    .filter((f) => /^.+-\d{4}-\d{2}-\d{2}\.db$/.test(f) && f.startsWith(`${name}-`))
+    .sort();
+  for (const f of copies.slice(0, Math.max(0, copies.length - keep))) rmSync(join(dir, f), { force: true });
+  return file;
 }

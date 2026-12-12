@@ -2,6 +2,8 @@ import { defaultDbPath } from './storage.js';
 
 const env = process.env;
 const isProd = env.NODE_ENV === 'production';
+/** Hosted on Railway (it sets these on every service). */
+export const onRailway = !!(env.RAILWAY_PROJECT_ID || env.RAILWAY_ENVIRONMENT_NAME || env.RAILWAY_ENVIRONMENT);
 
 export const config = {
   isProd,
@@ -41,4 +43,14 @@ export const config = {
    * through a tunnel or proxy) still gets the testing tools. Used by the Play launchers.
    */
   localTools: env.LOCAL_TOOLS === '1' || process.argv.includes('--local-tools'),
+  /**
+   * Header with the visitor's real IP when hosted behind a proxy (see AppOptions.clientIpHeader).
+   * Railway and Fly.io are recognised automatically; elsewhere set CLIENT_IP_HEADER, but only to a
+   * header your host's proxy always overwrites, or visitors could fake their address.
+   */
+  clientIpHeader:
+    env.CLIENT_IP_HEADER?.trim().toLowerCase() ||
+    (onRailway ? 'x-real-ip' : env.FLY_APP_NAME ? 'fly-client-ip' : undefined),
+  /** Daily copies of the database kept next to it (0 = none). */
+  backups: Number(env.BACKUPS ?? 3),
 };

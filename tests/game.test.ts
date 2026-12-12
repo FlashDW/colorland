@@ -1,13 +1,13 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { io as connect, type Socket } from 'socket.io-client';
-import { createApp, isDirectLocal, type AppOptions } from '../server/app.js';
+import { clientIp, createApp, isDirectLocal, type AppOptions } from '../server/app.js';
 import { Store } from '../server/db.js';
-import { copyDatabaseOnce, defaultDbPath } from '../server/storage.js';
+import { backupDatabase, copyDatabaseOnce, defaultDbPath } from '../server/storage.js';
 import { TileRenderer } from '../server/tiles.js';
 import { assembleRings, makeHood, overpassProvider, parseOverpass, pointInRings, type Hood } from '../server/neighbourhoods.js';
 import { createServer, get } from 'node:http';
@@ -184,6 +184,30 @@ test('sign-ups through the tunnel are limited per visitor, but not from the host
   assert.equal((await viaTunnel('spam20x', '203.0.113.9')).status, 429);
   assert.equal((await viaTunnel('friend1', '198.51.100.7')).status, 200, 'another visitor is fine');
   assert.equal((await register('hostuser')).status, 200, 'the host computer is never limited');
+});
+
+test('hosted behind a provider\'s proxy, each visitor is told apart by the header the proxy sets', async () => {
+  // Without the setting, a visitor-supplied header from a non-local address is ignored.
+  assert.equal(clientIp('10.0.0.5', { 'x-real-ip': '203.0.113.9' }), '10.0.0.5');
+  assert.equal(clientIp('10.0.0.5', { 'x-real-ip': '203.0.113.9' }, 'x-real-ip'), '203.0.113.9');
+  assert.equal(clientIp('10.0.0.5', { 'x-forwarded-for': '1.2.3.4, 203.0.113.9' }, 'x-forwarded-for'), '203.0.113.9');
+  assert.equal(clientIp('10.0.0.5', {}, 'x-real-ip'), '10.0.0.5');
+
+  const hosted = createApp({ ...baseOpts, dbPath: join(dir, 'hosted.db'), clientIpHeader: 'x-real-ip' });
+  const base = `http://localhost:${await hosted.listen()}`;
+  try {
+    const signUp = (name: string, ip: string) =>
+      fetch(`${base}/api/register`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-real-ip': ip },
+        body: JSON.stringify({ username: name, password: 'secret123' }),
+      });
+    for (let i = 0; i < 20; i++) assert.equal((await signUp(`host${i}x`, '203.0.113.50')).status, 200);
+    assert.equal((await signUp('host20x', '203.0.113.50')).status, 429, 'one visitor is limited');
+    assert.equal((await signUp('neighbour', '198.51.100.70')).status, 200, 'other visitors are not');
+  } finally {
+    await hosted.close();
+  }
 });
 
 test('changing a password signs out the other devices', async () => {
@@ -538,6 +562,8 @@ test('on Windows the database moves out of the project folder (OneDrive) once, k
   assert.equal(defaultDbPath({ DB_PATH: 'x.db' }, 'win32'), 'x.db');
   assert.equal(defaultDbPath({ LOCALAPPDATA: 'C:\\Users\\a\\AppData\\Local' }, 'win32').endsWith('colorland.db'), true);
   assert.equal(defaultDbPath({}, 'linux'), join('data', 'colorland.db'));
+  assert.equal(defaultDbPath({ RAILWAY_VOLUME_MOUNT_PATH: '/data' }, 'linux'), join('/data', 'colorland.db'));
+  assert.equal(defaultDbPath({ RAILWAY_VOLUME_MOUNT_PATH: '/data', DB_PATH: '/x/y.db' }, 'linux'), '/x/y.db');
 
   const from = join(dir, 'legacy', 'colorland.db');
   const to = join(dir, 'appdata', 'Colorland', 'colorland.db');
@@ -554,6 +580,28 @@ test('on Windows the database moves out of the project folder (OneDrive) once, k
   assert.equal(moved.pixel('free', 1, 2)?.color, 0x123456);
   moved.close();
   assert.equal(copyDatabaseOnce(join(dir, 'missing.db'), join(dir, 'other.db')), false);
+});
+
+test('a copy of the database is kept each day, and only the newest few', () => {
+  const path = join(dir, 'backed', 'colorland.db');
+  const store = new Store(path);
+  const { id } = store.createPlayer('keeper', 'scrypt$x$y');
+  store.paint('free', 5, 6, 0xabcdef, id);
+  const day = (d: number) => new Date(Date.UTC(2026, 11, d, 12));
+  try {
+    const first = backupDatabase(path, 2, day(1));
+    assert.ok(first && existsSync(first), 'made while the game is running');
+    assert.equal(backupDatabase(path, 2, day(1)), null, 'one per day');
+    backupDatabase(path, 2, day(2));
+    backupDatabase(path, 2, day(3));
+    assert.deepEqual(readdirSync(join(dir, 'backed', 'backups')).sort(), ['colorland-2026-12-02.db', 'colorland-2026-12-03.db']);
+    assert.equal(backupDatabase(path, 0, day(4)), null, 'off');
+  } finally {
+    store.close();
+  }
+  const copy = new Store(join(dir, 'backed', 'backups', 'colorland-2026-12-03.db'));
+  assert.equal(copy.pixel('free', 5, 6)?.color, 0xabcdef);
+  copy.close();
 });
 
 test('OpenStreetMap relations are stitched into rings and tested correctly', () => {

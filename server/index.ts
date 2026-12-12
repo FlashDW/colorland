@@ -11,10 +11,10 @@ process.on('warning', (w) => {
   if (w.name !== 'ExperimentalWarning') console.warn(w);
 });
 
-const { config } = await import('./config.js');
+const { config, onRailway } = await import('./config.js');
 const { createApp } = await import('./app.js');
 const { overpassProvider } = await import('./neighbourhoods.js');
-const { LEGACY_DB_PATH, copyDatabaseOnce } = await import('./storage.js');
+const { LEGACY_DB_PATH, backupDatabase, copyDatabaseOnce } = await import('./storage.js');
 
 if (copyDatabaseOnce(LEGACY_DB_PATH, config.dbPath)) {
   console.log(`Moved the game data to ${config.dbPath} (the old copy in ${LEGACY_DB_PATH} is kept as a backup).`);
@@ -33,6 +33,23 @@ console.log(
     })`,
 );
 console.log(`Game data: ${resolve(config.dbPath)}`);
+if (onRailway && !process.env.RAILWAY_VOLUME_MOUNT_PATH && !process.env.DB_PATH) {
+  console.warn(
+    '\n*** WARNING: this Railway service has no volume, so the game data is wiped every time the ' +
+      'site updates or restarts.\n*** In Railway, attach a volume to this service (mount path /data).\n',
+  );
+}
+// A copy of the database each day (kept next to it, in "backups"), checked hourly.
+const backup = () => {
+  try {
+    const file = backupDatabase(config.dbPath, config.backups);
+    if (file) console.log(`Saved today's backup of the game data: ${resolve(file)}`);
+  } catch (e) {
+    console.warn(`[backup] could not save a backup: ${(e as Error).message}`);
+  }
+};
+backup();
+setInterval(backup, 3600_000).unref();
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.on(sig, () => app.close().then(() => process.exit(0)));
 }

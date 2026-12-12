@@ -55,6 +55,12 @@ export interface AppOptions {
   /** How long a local leaderboard waits for a first neighbourhood lookup (default 12 s). */
   hoodWaitMs?: number;
   staticDir?: string;
+  /**
+   * When hosted behind a provider's proxy, the request header that carries the visitor's real IP
+   * (set by that proxy, overwriting anything the visitor sent), e.g. x-real-ip on Railway.
+   * Without it, every visitor would look like the proxy, and share one sign-up/log-in limit.
+   */
+  clientIpHeader?: string;
 }
 
 /** Server-side knowledge of where a connected player is. Never sent to other players. */
@@ -75,7 +81,13 @@ const PROXY_HEADERS = ['cf-connecting-ip', 'cf-ray', 'x-forwarded-for', 'forward
 const isProxied = (headers: Headers) => PROXY_HEADERS.some((h) => headers[h] !== undefined);
 
 /** The visitor's IP. Behind the local Cloudflare tunnel every request comes from localhost. */
-export function clientIp(addr: string | undefined, headers: Headers): string {
+export function clientIp(addr: string | undefined, headers: Headers, trustedHeader?: string): string {
+  if (trustedHeader) {
+    const v = headers[trustedHeader];
+    // A list is "client, proxy, …" with the hosting proxy's own entry last: take that one.
+    const ip = (Array.isArray(v) ? v.at(-1) : v)?.split(',').at(-1)?.trim();
+    if (ip) return ip;
+  }
   if (isLoopback(addr)) {
     const cf = headers['cf-connecting-ip'];
     if (typeof cf === 'string' && cf) return cf;
@@ -163,7 +175,7 @@ export function createApp(opts: AppOptions) {
     if (store.playerByName(username)) return res.status(409).json({ error: 'That name is taken.' });
     // Sign-ups from the computer running the server are never limited; visitors are.
     const local = isDirectLocal(req.socket.remoteAddress, req.headers);
-    const ip = clientIp(req.socket.remoteAddress, req.headers);
+    const ip = clientIp(req.socket.remoteAddress, req.headers, opts.clientIpHeader);
     const wait = local ? 0 : signupByIp.retryAfter(ip);
     if (wait) return tooMany(res, wait);
     try {
@@ -179,7 +191,7 @@ export function createApp(opts: AppOptions) {
   app.post('/api/login', async (req, res) => {
     const username = String(req.body?.username ?? '').trim();
     const password = String(req.body?.password ?? '');
-    const ip = clientIp(req.socket.remoteAddress, req.headers);
+    const ip = clientIp(req.socket.remoteAddress, req.headers, opts.clientIpHeader);
     const nameKey = username.toLowerCase();
     const wait = Math.max(loginByName.retryAfter(nameKey), loginByIp.retryAfter(ip));
     if (wait) return tooMany(res, wait);

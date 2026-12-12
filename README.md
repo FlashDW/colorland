@@ -59,8 +59,37 @@ real, precise (≤ 150 m) location.
 
 On Windows: `%LOCALAPPDATA%\Colorland\colorland.db` (kept out of OneDrive, whose syncing can damage
 a database that is in use). Elsewhere: `data/colorland.db` in the project folder. Set `DB_PATH` to
-choose another place. The server prints the location when it starts. To back up, copy the file while
-the game is closed.
+choose another place. The server prints the location when it starts. Each day it also saves a copy
+in a `backups` folder next to the database and keeps the newest 3 (`BACKUPS=0` turns this off,
+`BACKUPS=7` keeps a week).
+
+## Put it online
+
+To have Colorland always on at a real web address (no computer left running, the same link every
+time, and it updates itself whenever `main` changes), host it on [Railway](https://railway.com).
+It needs a server that stays running and a disk that keeps the database, so free "static site"
+hosts will not work. Railway's Hobby plan is $5 a month, which covers a game this size.
+
+1. Sign up at railway.com with your GitHub account and pick the Hobby plan.
+2. **New Project → Deploy from GitHub repo**, and choose this repository (allow Railway to see it
+   if asked). It builds with the `Dockerfile`, which takes a few minutes the first time.
+3. **Add a volume, or the game data is wiped on every update:** right-click the service on the
+   project canvas → **Attach volume**, and set the mount path to `/data`. The server finds it by
+   itself (the log shows `Game data: /data/colorland.db`; without a volume it prints a WARNING).
+4. **Settings → Networking → Generate Domain** gives the game an address such as
+   `https://colorland-production.up.railway.app`. Open it on any phone or computer.
+
+From then on every push to `main` redeploys the site, and nothing needs to be running at home.
+The Play launchers still work for trying changes locally; they use their own separate database.
+
+**Your own domain** (e.g. `colorland.fun`): buy one from a registrar such as Cloudflare, Porkbun or
+Namecheap (usually $10–15 a year), then in Railway **Settings → Networking → Custom Domain**, type
+it in and add the DNS record Railway shows at your registrar. Railway sets up HTTPS by itself.
+
+**Other hosts:** the `Dockerfile` runs anywhere that keeps a disk (Fly.io, Render with a paid
+instance and a disk, a VPS). Point `DB_PATH` at the disk, run a single instance (the database is
+one SQLite file), and set `CLIENT_IP_HEADER` to the header your host's proxy sets to the visitor's
+real IP (Fly.io is recognised automatically), so sign-up and log-in limits apply per visitor.
 
 ## Develop
 
