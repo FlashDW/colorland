@@ -30,15 +30,16 @@ Geolocation only works on `localhost` or over HTTPS, so deploy behind TLS for ph
 
 ### Play on your phone
 
-1. `npm run phone` (builds the game and starts it on port 3001; leave it running).
-2. In a second terminal, open a free HTTPS tunnel with
-   [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)
-   (Windows: `winget install --id Cloudflare.cloudflared`):
-   `cloudflared tunnel --url http://localhost:3001`
-3. Open the `https://….trycloudflare.com` address it prints on your phone and allow location access.
+**Windows:** double-click **`Play on phone.bat`**. It updates the game, installs the free Cloudflare
+tunnel tool the first time, starts everything and shows a QR code: scan it with your phone's camera
+and allow location access. Keep the window open while you play; close it to stop.
+(**`Play on computer.bat`** does the same for playing in your computer's browser.)
 
-The address changes every time you start the tunnel, and works only while your computer is on and both
-commands are running.
+Other systems: install
+[cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/),
+then run `npm run phone`.
+
+The link changes every time and only works while your computer is on and the window is open.
 
 ```bash
 npm test           # server gameplay tests (reach, overwrite, persistence, realtime, leaderboard)
