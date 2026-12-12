@@ -210,18 +210,25 @@ function findCloudflared() {
 }
 
 let tunnelStarts = [];
+// Cloudflare limits how many free quick links one internet connection can open (HTTP 429). Retrying
+// right away only extends the limit, so wait longer each time and keep the window open meanwhile.
+const LIMITED_WAITS_S = [30, 60, 120, 300];
+let limitedTries = 0;
 function startTunnel(cloudflared) {
   tunnelStarts = [...tunnelStarts.filter((t) => Date.now() - t < 300_000), Date.now()];
   say('Opening a secure link for your phone...');
+  let limited = false;
   const tunnel = spawn(cloudflared, ['tunnel', '--no-autoupdate', '--url', LOCAL], { stdio: ['ignore', 'pipe', 'pipe'] });
   children.add(tunnel);
   tunnel.on('error', (e) => fail(`Could not start cloudflared: ${e.message}`));
   let shown = false;
   const onOutput = (buf) => {
     toFile(String(buf));
+    if (/status 429|Too Many Requests|Tunnelstore request failed/i.test(String(buf))) limited = true;
     const m = String(buf).match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/);
     if (!m || shown) return;
     shown = true;
+    limitedTries = 0;
     say('\n' + line);
     say('  Colorland is ready. Scan this with your phone camera:\n');
     qrcode.generate(m[0], { small: true }, (q) => say(q.replace(/^/gm, '  ')));
@@ -241,6 +248,19 @@ function startTunnel(cloudflared) {
     children.delete(tunnel);
     clearTimeout(slow);
     if (stopping) return;
+    if (limited) {
+      tunnelStarts = [];
+      const wait = LIMITED_WAITS_S[Math.min(limitedTries++, LIMITED_WAITS_S.length - 1)];
+      const when = wait < 60 ? `${wait} seconds` : `${wait / 60} minute${wait === 60 ? '' : 's'}`;
+      say(
+        `\nCloudflare is not handing out new free links to your internet connection right now (too many` +
+          `\nrequests: it limits how often one connection can open them). This usually clears up within` +
+          `\nminutes, sometimes an hour. Trying again in ${when}; leave this window open.` +
+          `\nMeanwhile you can still play on this computer: ${LOCAL}`,
+      );
+      setTimeout(() => startTunnel(cloudflared), wait * 1000);
+      return;
+    }
     if (tunnelStarts.length >= 3) fail(`The secure link (cloudflared) keeps closing (code ${code}).`);
     say(`\nThe secure link closed (code ${code}). Opening a new one: the QR code will change.`);
     setTimeout(() => startTunnel(cloudflared), 2000);

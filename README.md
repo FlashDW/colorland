@@ -38,7 +38,9 @@ first, so there is nothing to re-download by hand.
 
 Both can be open at once: they share one game server, and if you close one window the other keeps
 the game running. Keep at least one window open while you play. The phone link changes every time,
-so on the phone you log in with your username and password.
+so on the phone you log in with your username and password. If Cloudflare says "429" (too many
+requests), it is briefly limiting free links from your internet connection: leave the window open
+and it tries again by itself, waiting a little longer each time.
 
 **Other systems:** `npm install`, then `npm run play` (computer) or `npm run phone` (phone; install
 [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)
