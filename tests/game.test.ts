@@ -9,7 +9,7 @@ import { clientIp, createApp, isDirectLocal, type AppOptions } from '../server/a
 import { Store } from '../server/db.js';
 import { backupDatabase, copyDatabaseOnce, defaultDbPath } from '../server/storage.js';
 import { TileRenderer } from '../server/tiles.js';
-import { assembleRings, makeHood, overpassProvider, parseOverpass, pointInRings, type Hood } from '../server/neighbourhoods.js';
+import { assembleRings, hoodOutline, makeHood, Neighbourhoods, overpassProvider, parseOverpass, pointInRings, type Hood } from '../server/neighbourhoods.js';
 import { createServer, get } from 'node:http';
 import { lngLatToCell, gridToLngLat, isWithinReach } from '../shared/grid.js';
 import type { Leaderboard, LocationStatus, PaintResult, PixelDTO } from '../shared/protocol.js';
@@ -44,6 +44,7 @@ const baseOpts: AppOptions = {
   reachRadius: 3,
   nearbyRadius: 1024,
   hoodProvider: fakeProvider,
+  boardCacheMs: 0,
 };
 
 let app: ReturnType<typeof createApp>;
@@ -310,8 +311,7 @@ test('local leaderboard uses the real neighbourhood boundary, looked up once', a
   const local = await board(`canvas=free&scope=nearby&x=${home.x}&y=${home.y}`);
   assert.equal(local.area?.name, 'Gros-Caillou');
   assert.deepEqual(local.entries.map((e) => [e.username, e.value]), [['alice', 46], ['bob', 3]]);
-  assert.ok(local.borders!.features.length >= 2, 'neighbouring borders are included');
-  assert.equal(local.borders!.features.find((f) => f.properties!.current)!.properties!.name, 'Gros-Caillou');
+  assert.equal(local.area?.id, 'r1');
   await board(`canvas=free&scope=nearby&x=${home.x}&y=${home.y}`);
   assert.ok(providerCalls - callsBefore <= 1, 'boundaries are cached');
   // A pixel just over the border into Grenelle counts there, not in Gros-Caillou.
@@ -319,6 +319,15 @@ test('local leaderboard uses the real neighbourhood boundary, looked up once', a
   const grenelle = await board(`canvas=free&scope=nearby&x=${g.x}&y=${g.y}`);
   assert.equal(grenelle.area?.name, 'Grenelle');
   assert.equal(grenelle.entries.length, 0);
+  // Any neighbourhood can be picked on the map by its id.
+  const picked = await board('canvas=free&scope=hood&area=r1');
+  assert.deepEqual([picked.area?.name, picked.entries[0].username], ['Gros-Caillou', 'alice']);
+  // The map shows both, with the competition score of each (one pixel was painted at home).
+  const map = await (await fetch(`${url}/api/areas?canvas=battle&scope=hood&w=${LNG - 0.01}&s=${LAT - 0.01}&e=${LNG + 0.01}&n=${LAT + 0.01}`)).json();
+  assert.deepEqual(map.areas.map((a: { id: string }) => a.id).sort(), ['r1', 'r2']);
+  assert.equal(map.areas[0].geometry.type, 'MultiPolygon');
+  assert.equal(map.scores.r1.red + map.scores.r1.blue, 1);
+  assert.equal(map.scores.r2.red + map.scores.r2.blue, 0);
 });
 
 test('local leaderboard falls back to a radius where there is no neighbourhood data', async () => {
@@ -353,7 +362,10 @@ test('outside any neighbourhood the town is used; slow or failed lookups are exp
     };
     const town = await at(SUBURB);
     assert.equal(town.area?.name, 'Mt. Lebanon');
-    assert.deepEqual(town.borders!.features.map((f) => f.properties!.name), ['Mt. Lebanon'], 'only town borders');
+    // On the map: the town (no neighbourhoods of its own) and the neighbourhood next to it.
+    const { lat, lng } = SUBURB;
+    const map = await (await fetch(`${url}/api/areas?scope=hood&w=${lng - 0.06}&s=${lat - 0.05}&e=${lng + 0.06}&n=${lat + 0.05}`)).json();
+    assert.deepEqual(map.areas.map((a: { name: string }) => a.name).sort(), ['Mt. Lebanon', 'Some Neighbourhood']);
 
     const waiting = await at(SLOW);
     assert.equal(waiting.area?.id, null);
@@ -630,34 +642,86 @@ test('OpenStreetMap relations are stitched into rings and tested correctly', () 
   assert.ok(pointInRings(-79.925, 40.445, hoods[0].rings));
 });
 
-test('neighbourhood lookups move on to another Overpass server when one is busy', async () => {
+test('neighbourhood outlines for the map: holes stay holes, and only the smallest areas are shown', () => {
+  const sq = (x: number, y: number, d: number): [number, number][] => [[x, y], [x + d, y], [x + d, y + d], [x, y + d], [x, y]];
+  // A ring with a hole, and a separate island.
+  const outline = hoodOutline([sq(0, 0, 0.1), sq(0.04, 0.04, 0.02), sq(0.5, 0.5, 0.05)]);
+  assert.equal(outline.coordinates.length, 2, 'two polygons');
+  const big = outline.coordinates.find((p) => p[0].some(([x]) => x === 0.1))!;
+  assert.equal(big.length, 2, 'the hole belongs to the ring around it');
+
+  const store = new Store(join(dir, 'outlines.db'));
+  // A city made of four neighbourhoods; a town with no neighbourhoods; a district with one small one.
+  const city = makeHood('r1', 'Big City', 'town', [sq(0, 0, 0.1)])!;
+  const quarters = [[0, 0], [0.05, 0], [0, 0.05], [0.05, 0.05]].map(([x, y], i) =>
+    makeHood(`r${10 + i}`, `Quarter ${i + 1}`, 'neighbourhood', [sq(x, y, 0.05)])!);
+  const village = makeHood('r4', 'Small Town', 'town', [sq(0.2, 0, 0.05)])!;
+  const district = makeHood('r5', 'Old District', 'neighbourhood', [sq(0.4, 0, 0.1)])!;
+  const corner = makeHood('r6', 'Little Corner', 'neighbourhood', [sq(0.4, 0, 0.02)])!;
+  store.saveHoods('t', [city, ...quarters, village, district, corner]);
+  const shown = new Neighbourhoods(store, null).inView(-0.1, -0.1, 0.6, 0.2).map((h) => h.name);
+  assert.deepEqual(
+    shown.sort(),
+    ['Little Corner', 'Old District', 'Quarter 1', 'Quarter 2', 'Quarter 3', 'Quarter 4', 'Small Town'],
+    'the city is shown as its neighbourhoods; a district mostly without them stays',
+  );
+  store.close();
+});
+
+test('neighbourhood lookups move on to another Overpass server when one is busy, and retry later', async () => {
   const hits: string[] = [];
-  const answers: Record<string, () => [number, object]> = {
-    busy: () => [429, {}],
-    partial: () => [200, { remark: 'runtime error: Query timed out in "query" at line 3', elements: [] }],
-    good: () => [200, {
-      elements: [{
-        type: 'way', id: 1, tags: { place: 'neighbourhood', name: 'Shadyside' },
-        geometry: [{ lat: 0, lon: 0 }, { lat: 0, lon: 0.01 }, { lat: 0.01, lon: 0.01 }, { lat: 0, lon: 0 }],
-      }],
-    }],
+  let flaky = 0;
+  const good = { elements: [{
+    type: 'way', id: 1, tags: { place: 'neighbourhood', name: 'Shadyside' },
+    geometry: [{ lat: 0, lon: 0 }, { lat: 0, lon: 0.01 }, { lat: 0.01, lon: 0.01 }, { lat: 0, lon: 0 }],
+  }] };
+  const xmlError = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en" lang="en"><head><title>OSM3S Response</title></head>
+<body><p><strong style="color:#FF0000">Error</strong>: runtime error: open64: 0 Success /osm3s_osm_base Dispatcher_Client::request_read_and_idx::rate_limited. Please check /api/status for the quota of your IP address. </p></body></html>`;
+  const answers: Record<string, () => [number, string]> = {
+    busy: () => [429, '{}'],
+    capacity: () => [502, '# 502 Gateway Timeout\n\nThis Overpass API server is currently at capacity. All query workers are busy\nand the request queue is full.'],
+    xml: () => [200, xmlError],
+    partial: () => [200, JSON.stringify({ remark: 'runtime error: Query timed out in "query" at line 3', elements: [] })],
+    good: () => [200, JSON.stringify(good)],
+    // Busy twice, then fine.
+    flaky: () => (++flaky <= 2 ? [502, 'at capacity'] : [200, JSON.stringify(good)]),
+    broken: () => [400, '<p><strong>Error</strong>: line 2: parse error: unknown query</p>'],
   };
   const server = createServer((req, res) => {
     const name = req.url!.slice(1);
     hits.push(name);
     const [status, body] = answers[name]();
-    res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
+    res.writeHead(status, { 'content-type': body.startsWith('<') ? 'text/html' : 'application/json' }).end(body);
   });
   await new Promise<void>((r) => server.listen(0, r));
   const base = `http://localhost:${(server.address() as { port: number }).port}`;
+  const bbox = { south: 0, west: 0, north: 1, east: 1 };
   try {
-    const lookup = overpassProvider([`${base}/busy`, `${base}/partial`, `${base}/good`]);
-    const bbox = { south: 0, west: 0, north: 1, east: 1 };
+    const lookup = overpassProvider([`${base}/busy`, `${base}/partial`, `${base}/good`], [10]);
     const [a, b] = await Promise.all([lookup(bbox), lookup(bbox)]);
     assert.equal(a[0].name, 'Shadyside');
     assert.equal(b[0].name, 'Shadyside');
     assert.deepEqual(hits, ['busy', 'partial', 'good', 'good'], 'one at a time; then the working server first');
-    await assert.rejects(overpassProvider([`${base}/busy`, `${base}/partial`])(bbox), /HTTP 429.*timed out/);
+
+    // Every server busy: wait, then try them all again.
+    hits.length = 0;
+    const hoods = await overpassProvider([`${base}/capacity`, `${base}/flaky`], [10, 10, 10])(bbox);
+    assert.equal(hoods[0].name, 'Shadyside');
+    assert.deepEqual(hits, ['capacity', 'flaky', 'capacity', 'flaky', 'capacity', 'flaky']);
+
+    // Still busy after every retry: give up, saying what each server said.
+    hits.length = 0;
+    await assert.rejects(
+      overpassProvider([`${base}/capacity`, `${base}/xml`], [10, 10])(bbox),
+      (e: Error) => /HTTP 502: .*at capacity/.test(e.message) && /rate_limited/.test(e.message) && !/<|DOCTYPE/.test(e.message),
+    );
+    assert.equal(hits.length, 6, 'three rounds');
+    // A real error (not busy) is not retried.
+    hits.length = 0;
+    await assert.rejects(overpassProvider([`${base}/broken`], [10, 10])(bbox), /HTTP 400: line 2: parse error/);
+    assert.equal(hits.length, 1);
   } finally {
     server.close();
   }

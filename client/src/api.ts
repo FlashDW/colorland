@@ -1,4 +1,4 @@
-import type { AuthResult, BoardScope, CanvasId, EditTuple, Leaderboard, Period, PixelDTO, PlayerStats, ServerConfig } from '../../shared/protocol';
+import type { AreaMap, AreaScope, AuthResult, BoardScope, CanvasId, EditTuple, Leaderboard, Period, PixelDTO, PlayerStats, ServerConfig } from '../../shared/protocol';
 
 const TOKEN_KEY = 'colorland.token';
 
@@ -7,12 +7,13 @@ export const setToken = (t: string) => localStorage.setItem(TOKEN_KEY, t);
 export const clearToken = () => localStorage.removeItem(TOKEN_KEY);
 
 async function json<T>(r: Response): Promise<T> {
-  const body = await r.json().catch(() => ({}));
   if (!r.ok) {
+    const body = await r.json().catch(() => ({}));
     const err = new Error((body as { error?: string }).error ?? `Request failed (${r.status})`);
     throw Object.assign(err, { status: r.status });
   }
-  return body as T;
+  // A reply cut short (e.g. its request was cancelled) is an error, not an empty answer.
+  return (await r.json()) as T;
 }
 
 const post = (path: string, body: object, token?: string | null) =>
@@ -33,19 +34,30 @@ export const api = {
     fetch('/api/me', { headers: { authorization: `Bearer ${token}` } }).then((r) => json<PlayerStats>(r)),
   player: (username: string) =>
     fetch(`/api/players/${encodeURIComponent(username)}`).then((r) => json<PlayerStats>(r)),
-  /** A leaderboard; every scope but the world is the area around cell `at`. With a token it includes your place. */
+  /**
+   * A leaderboard. Every scope but the world is for an area: the one around cell `where`, or one
+   * picked on the map (`{ area: id }`). With a token it includes your place.
+   */
   leaderboard: (
     canvas: CanvasId,
     scope: BoardScope,
     period: Period,
-    at: { x: number; y: number } | null,
+    where: { x: number; y: number } | { area: string } | null,
     token: string | null,
     signal?: AbortSignal,
-  ) =>
-    fetch(`/api/leaderboard?canvas=${canvas}&scope=${scope}&period=${period}${at ? `&x=${at.x}&y=${at.y}` : ''}`, {
+  ) => {
+    const at = !where ? '' : 'area' in where ? `&area=${encodeURIComponent(where.area)}` : `&x=${where.x}&y=${where.y}`;
+    return fetch(`/api/leaderboard?canvas=${canvas}&scope=${scope}&period=${period}${at}`, {
       signal,
       headers: token ? { authorization: `Bearer ${token}` } : {},
-    }).then((r) => json<Leaderboard>(r)),
+    }).then((r) => json<Leaderboard>(r));
+  },
+  /** Neighbourhoods or cities in a view (outlines except for `have`), and team totals per area. */
+  areas: (canvas: CanvasId, scope: AreaScope, period: Period, view: number[], have: string[], signal?: AbortSignal) => {
+    const [w, s, e, n] = view.map((v) => v.toFixed(5));
+    const q = `canvas=${canvas}&scope=${scope}&period=${period}&w=${w}&s=${s}&e=${e}&n=${n}&have=${have.map(encodeURIComponent).join(',')}`;
+    return fetch(`/api/areas?${q}`, { signal }).then((r) => json<AreaMap>(r));
+  },
   chunk: (canvas: CanvasId, cx: number, cy: number, signal?: AbortSignal) =>
     fetch(`/api/chunks/${canvas}/${cx}/${cy}`, { signal }).then((r) => json<{ pixels: PixelDTO[] }>(r)),
   heat: (canvas: CanvasId, level: number, a: { x0: number; y0: number; x1: number; y1: number }, signal?: AbortSignal) =>

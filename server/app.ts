@@ -6,8 +6,9 @@ import { Server, type Socket } from 'socket.io';
 import { Store, type Player } from './db.js';
 import { TileRenderer } from './tiles.js';
 import { hashPassword, hashToken, PASSWORD_MIN, Throttle, validPassword, verifyPassword } from './auth.js';
-import { Neighbourhoods, pointInRings, tierOf, type HoodProvider } from './neighbourhoods.js';
-import { Places, type PlaceProvider } from './places.js';
+import { readFileSync } from 'node:fs';
+import { hoodOutline, Neighbourhoods, pointInRings, type Hood, type HoodProvider } from './neighbourhoods.js';
+import { Places, type PlaceProvider, type ShapeProvider } from './places.js';
 import {
   CHUNK_SIZE,
   cellSizeMeters,
@@ -27,6 +28,8 @@ import {
   PERIOD_MS,
   TEAM_COLORS,
   isCanvasId,
+  type AreaMap,
+  type AreaScope,
   type AuthResult,
   type BoardScope,
   type CanvasId,
@@ -63,6 +66,8 @@ export interface AppOptions {
   hoodWaitMs?: number;
   /** Where city and country names come from; null turns city and country boards off. */
   placeProvider?: PlaceProvider | null;
+  /** Where city outlines come from (for drawing city borders); null: none. */
+  shapeProvider?: ShapeProvider | null;
   /** How long a city or country leaderboard waits for a first lookup (default 8 s). */
   placeWaitMs?: number;
   /** How long a leaderboard is reused before it is counted again (default 10 s). */
@@ -124,15 +129,28 @@ const HEAT_LIMIT = 20_000;
 const BOARD_TOP = 20;
 /** How often pixels painted before their area was known get their city and country filled in. */
 const BACKFILL_EVERY_MS = 120_000;
+/** Largest map views (degrees across) that show neighbourhood or city borders. */
+const HOOD_VIEW_MAX = 0.8;
+const CITY_VIEW_MAX = 8;
+/** Views up to this size (degrees) also look up a few points, so nearby cities get borders. */
+const CITY_SAMPLE_MAX = 1.5;
+
+/** Country names by ISO code, from the country borders that ship with the game. */
+const COUNTRY_NAMES = new Map<string, string>(
+  (JSON.parse(readFileSync(new URL('../shared/countries.json', import.meta.url), 'utf8')) as GeoJSON.FeatureCollection).features.map(
+    (f) => [f.properties!.id as string, f.properties!.name as string],
+  ),
+);
 
 export function createApp(opts: AppOptions) {
   const store = new Store(opts.dbPath);
   const hoods = new Neighbourhoods(store, opts.hoodProvider, opts.hoodWaitMs);
   const L = opts.gridLevel;
-  const places = new Places(store, opts.placeProvider ?? null, L, opts.placeWaitMs);
+  const places = new Places(store, opts.placeProvider ?? null, L, opts.placeWaitMs, opts.shapeProvider ?? null);
   const backfill = () => {
     try {
       places.backfill();
+      void places.backfillShapes();
     } catch (e) {
       console.error('[places] backfill failed', e);
     }
@@ -326,6 +344,24 @@ export function createApp(opts: AppOptions) {
     return { canvas, scope: 'world', period, ...finishBoard(rows, me) };
   }
 
+  const countryCode = (key: string) => key.slice('country:'.length);
+
+  /** A city or country board, for its area id (0: none found here). */
+  function areaBoard(canvas: CanvasId, kind: 'city' | 'country', id: number, period: Period, me: string | undefined): Leaderboard {
+    const row = store.areaById(id)!;
+    const rows = cachedRows(`${canvas}|${kind}:${id}|${period}`, () => store.boardRows(canvas, sinceOf(period), { kind, id }));
+    const shape = kind === 'city' ? store.shape(id) : undefined;
+    const bbox = shape?.geometry ? ([shape.west, shape.south, shape.east, shape.north] as [number, number, number, number]) : undefined;
+    return {
+      canvas, scope: kind, period, ...finishBoard(rows, me),
+      area: { id: kind === 'country' ? countryCode(row.key) : String(id), name: row.name, kind, ...(bbox && { bbox }) },
+    };
+  }
+
+  const emptyBoard = (canvas: CanvasId, scope: BoardScope, period: Period, me: string | undefined, area: Leaderboard['area']): Leaderboard => ({
+    canvas, scope, period, entries: [], teams: { red: 0, blue: 0 }, players: 0, you: me ? { rank: null, value: 0 } : undefined, area,
+  });
+
   /** The city or country containing cell (x, y), in a time frame. */
   async function placeBoard(
     canvas: CanvasId,
@@ -340,68 +376,78 @@ export function createApp(opts: AppOptions) {
     if (!found) {
       const name = kind === 'city' ? 'Your city' : 'Your country';
       const status = place ? 'ready' : places.status(x, y);
-      return {
-        canvas, scope: kind, period, entries: [], teams: { red: 0, blue: 0 }, players: 0,
-        you: me ? { rank: null, value: 0 } : undefined,
-        area: { id: null, name, kind, status },
-      };
+      return emptyBoard(canvas, kind, period, me, { id: null, name, kind, status });
     }
-    const rows = cachedRows(`${canvas}|${kind}:${found.id}|${period}`, () =>
-      store.boardRows(canvas, sinceOf(period), { kind, id: found.id }),
-    );
-    return { canvas, scope: kind, period, ...finishBoard(rows, me), area: { id: String(found.id), name: found.name, kind } };
+    return areaBoard(canvas, kind, found.id, period, me);
+  }
+
+  /** Pixels per player inside a neighbourhood, painted at or after `since`. */
+  function hoodRows(canvas: CanvasId, hood: Hood, since: number): LeaderboardEntry[] {
+    const nw = lngLatToCell(hood.west, hood.north, L);
+    const se = lngLatToCell(hood.east, hood.south, L);
+    const tally = new Map<string, LeaderboardEntry>();
+    for (const p of store.region(canvas, nw.x, nw.y, se.x, se.y)) {
+      if (p.t < since) continue;
+      const [plng, plat] = gridToLngLat(p.x + 0.5, p.y + 0.5, L);
+      if (!pointInRings(plng, plat, hood.rings)) continue;
+      const e = tally.get(p.owner!) ?? { username: p.owner!, team: (p.team ?? 'red') as Team, value: 0 };
+      e.value++;
+      tally.set(p.owner!, e);
+    }
+    return [...tally.values()].sort((a, b) => b.value - a.value || a.username.localeCompare(b.username));
+  }
+
+  function hoodBoardOf(canvas: CanvasId, hood: Hood, period: Period, me: string | undefined): Leaderboard {
+    const rows = cachedRows(`${canvas}|hood:${hood.id}|${period}`, () => hoodRows(canvas, hood, sinceOf(period)));
+    return {
+      canvas, scope: 'hood', period, ...finishBoard(rows, me),
+      area: { id: hood.id, name: hood.name, kind: hood.kind, bbox: [hood.west, hood.south, hood.east, hood.north] },
+    };
   }
 
   /** Leaderboard for the neighbourhood containing cell (x, y), or a fixed radius around it. */
   async function hoodBoard(canvas: CanvasId, x: number, y: number, period: Period, me: string | undefined): Promise<Leaderboard> {
     const [lng, lat] = gridToLngLat(x + 0.5, y + 0.5, L);
     const hood = await hoods.at(lng, lat);
+    if (hood) return hoodBoardOf(canvas, hood, period, me);
     const since = sinceOf(period);
-    let pixels: PixelDTO[];
-    let area: Leaderboard['area'];
-    if (hood) {
-      const nw = lngLatToCell(hood.west, hood.north, L);
-      const se = lngLatToCell(hood.east, hood.south, L);
-      pixels = store.region(canvas, nw.x, nw.y, se.x, se.y).filter((p) => {
-        if (p.t < since) return false;
-        const [plng, plat] = gridToLngLat(p.x + 0.5, p.y + 0.5, L);
-        return pointInRings(plng, plat, hood.rings);
-      });
-      area = { id: hood.id, name: hood.name, kind: hood.kind };
-    } else {
-      const r = opts.nearbyRadius;
-      pixels = store.region(canvas, x - r, y - r, x + r, y + r).filter((p) => p.t >= since);
-      const km = Math.max(1, Math.round((cellSizeMeters(lat, L) * r) / 1000));
-      area = { id: null, name: `Within ~${km} km`, kind: 'radius', status: hoods.status(lng, lat) };
-    }
+    const r = opts.nearbyRadius;
     const tally = new Map<string, LeaderboardEntry>();
-    for (const p of pixels) {
+    for (const p of store.region(canvas, x - r, y - r, x + r, y + r)) {
+      if (p.t < since) continue;
       const e = tally.get(p.owner!) ?? { username: p.owner!, team: (p.team ?? 'red') as Team, value: 0 };
       e.value++;
       tally.set(p.owner!, e);
     }
     const rows = [...tally.values()].sort((a, b) => b.value - a.value || a.username.localeCompare(b.username));
-    const dLat = 0.05;
-    const dLng = dLat / Math.max(0.2, Math.cos((lat * Math.PI) / 180));
-    // Borders of areas like yours: neighbourhoods, or towns if you are in a town without them.
-    const tier = hood ? tierOf(hood.kind) : 'hood';
-    const near = hoods.near(lng - dLng, lat - dLat, lng + dLng, lat + dLat).filter((h) => tierOf(h.kind) === tier);
-    if (hood && !near.some((h) => h.id === hood.id)) near.push(hood);
-    const borders: GeoJSON.FeatureCollection = {
-      type: 'FeatureCollection',
-      features: near.map((h) => ({
-        type: 'Feature',
-        properties: { id: h.id, name: h.name, current: h.id === hood?.id },
-        geometry: { type: 'MultiLineString', coordinates: h.rings },
-      })),
-    };
-    return { canvas, scope: 'hood', period, ...finishBoard(rows, me), area, borders };
+    const km = Math.max(1, Math.round((cellSizeMeters(lat, L) * r) / 1000));
+    const area = { id: null, name: `Within ~${km} km`, kind: 'radius', status: hoods.status(lng, lat) };
+    return { canvas, scope: 'hood', period, ...finishBoard(rows, me), area };
+  }
+
+  /** The board of a given area (picked on the map), or null if there is no such area. */
+  function pickedBoard(canvas: CanvasId, scope: AreaScope, id: string, period: Period, me: string | undefined): Leaderboard | null {
+    if (scope === 'hood') {
+      const hood = hoods.byId(id);
+      return hood ? hoodBoardOf(canvas, hood, period, me) : null;
+    }
+    if (scope === 'city') {
+      const row = /^\d{1,12}$/.test(id) ? store.areaById(Number(id)) : undefined;
+      return row?.kind === 'city' ? areaBoard(canvas, 'city', row.id, period, me) : null;
+    }
+    if (!/^[a-z]{2}$/.test(id)) return null;
+    const row = store.areaByKey(`country:${id}`);
+    if (row) return areaBoard(canvas, 'country', row.id, period, me);
+    // Nobody has painted there yet: an empty board, named from the country borders.
+    const name = COUNTRY_NAMES.get(id);
+    return name ? emptyBoard(canvas, 'country', period, me, { id, name, kind: 'country' }) : null;
   }
 
   /**
-   * GET /api/leaderboard?canvas&scope&period&x&y — scope hood (alias nearby), city, country or
-   * world (default); period day, week, month, year or all (default). Every scope but the world
-   * needs the asking player's cell. With a sign-in token, the board includes your own place.
+   * GET /api/leaderboard?canvas&scope&period&x&y|area — scope hood (alias nearby), city, country
+   * or world (default); period day, week, month, year or all (default). Other scopes than the world
+   * need the asking player's cell, or `area`: an area picked on the map. With a sign-in token, the
+   * board includes your own place.
    */
   app.get('/api/leaderboard', async (req, res) => {
     const canvas = req.query.canvas ?? 'free';
@@ -414,6 +460,10 @@ export function createApp(opts: AppOptions) {
     const period = rawPeriod as Period;
     const me = tokenOf(req) ? playerOf(req)?.username : undefined;
     if (scope === 'world') return res.json(worldPeriodBoard(canvas, period, me));
+    if (typeof req.query.area === 'string') {
+      const board = req.query.area.length <= 40 ? pickedBoard(canvas, scope, req.query.area, period, me) : null;
+      return board ? res.json(board) : res.status(404).json({ error: 'No such area' });
+    }
     const x = Number(req.query.x);
     const y = Number(req.query.y);
     if (!isCellInt(x) || !isCellInt(y)) return res.status(400).json({ error: 'Bad location' });
@@ -423,6 +473,89 @@ export function createApp(opts: AppOptions) {
       console.error(e);
       res.status(500).json({ error: 'Could not load this leaderboard.' });
     }
+  });
+
+  // ---------- area borders on the map ----------
+  /** Team totals are reused for a few seconds, like boards. */
+  const teamCache = new Map<string, { at: number; value: unknown }>();
+  function cached<T>(key: string, compute: () => T): T {
+    const hit = teamCache.get(key);
+    if (hit && Date.now() - hit.at < (opts.boardCacheMs ?? 10_000)) return hit.value as T;
+    const value = compute();
+    teamCache.delete(key);
+    teamCache.set(key, { at: Date.now(), value });
+    if (teamCache.size > 2000) teamCache.delete(teamCache.keys().next().value!);
+    return value;
+  }
+  const teamsOf = (rows: LeaderboardEntry[]) => {
+    const t: Record<Team, number> = { red: 0, blue: 0 };
+    for (const r of rows) t[r.team] += r.value;
+    return t;
+  };
+  const outlines = new Map<string, GeoJSON.MultiPolygon>();
+  const outlineOf = (h: Hood) => {
+    let o = outlines.get(h.id);
+    if (!o) {
+      o = hoodOutline(h.rings);
+      outlines.set(h.id, o);
+      if (outlines.size > 3000) outlines.delete(outlines.keys().next().value!);
+    }
+    return o;
+  };
+
+  /**
+   * GET /api/areas?canvas&scope&period&w&s&e&n&have — the neighbourhoods or cities in a map view
+   * (lng/lat bounds), with their outlines (except those listed in `have`), and on the competition
+   * canvas, the pixels each team has in each area (countries too). Also starts lookups for the view.
+   */
+  app.get('/api/areas', (req, res) => {
+    const canvas = req.query.canvas ?? 'free';
+    const scope = req.query.scope;
+    const period = req.query.period ?? 'all';
+    const [w, s, e, n] = ['w', 's', 'e', 'n'].map((k) => Number(req.query[k]));
+    if (!isCanvasId(canvas) || !['hood', 'city', 'country'].includes(scope as string) || !PERIODS.includes(period as Period)) {
+      return res.status(400).json({ error: 'Bad request' });
+    }
+    if (![w, s, e, n].every(Number.isFinite) || w >= e || s >= n) return res.status(400).json({ error: 'Bad view' });
+    const west = Math.max(-180, w), east = Math.min(180, e), south = Math.max(-85.06, s), north = Math.min(85.06, n);
+    const have = new Set(String(req.query.have ?? '').split(',').filter(Boolean).slice(0, 1000));
+    const since = sinceOf(period as Period);
+    const battle = canvas === 'battle';
+    const out: AreaMap = { canvas, scope: scope as AreaScope, period: period as Period, areas: [], scores: {} };
+    const tag = `${canvas}|${period}`;
+    if (scope === 'country') {
+      if (battle) {
+        const teams = cached(`${tag}|countries`, () => store.teamsByArea(canvas, 'country', since));
+        for (const [key, t] of teams) out.scores[countryCode(key)] = t;
+      }
+      return res.json(out);
+    }
+    if (scope === 'hood') {
+      if (east - west > HOOD_VIEW_MAX || north - south > HOOD_VIEW_MAX) return res.json({ ...out, zoomIn: true });
+      out.pending = hoods.prefetch(west, south, east, north);
+      for (const h of hoods.inView(west, south, east, north)) {
+        out.areas.push({
+          id: h.id, name: h.name, kind: h.kind, bbox: [h.west, h.south, h.east, h.north],
+          ...(!have.has(h.id) && { geometry: outlineOf(h) }),
+        });
+        if (battle) out.scores[h.id] = cached(`${tag}|hood:${h.id}`, () => teamsOf(hoodRows(canvas, h, since)));
+      }
+      return res.json(out);
+    }
+    if (east - west > CITY_VIEW_MAX || north - south > CITY_VIEW_MAX) return res.json({ ...out, zoomIn: true });
+    if (east - west <= CITY_SAMPLE_MAX && north - south <= CITY_SAMPLE_MAX) places.sampleView(west, south, east, north);
+    out.pending = places.pending > 0;
+    const teams = battle ? cached(`${tag}|cities`, () => store.teamsByArea(canvas, 'city', since)) : null;
+    for (const c of store.shapesIn(west, south, east, north)) {
+      const id = String(c.id);
+      out.areas.push({
+        id, name: c.name, kind: 'city', bbox: [c.west!, c.south!, c.east!, c.north!],
+        ...(!have.has(id) && { geometry: JSON.parse(c.geometry!) }),
+      });
+      const t = teams?.get(id);
+      if (t) out.scores[id] = t;
+    }
+    res.json(out);
   });
 
   /** Painted pixels of one chunk (CHUNK_SIZE² cells). Unlisted pixels are white. */

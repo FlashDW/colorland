@@ -4,6 +4,8 @@ import { cellSizeMeters, colorToHex, gridToLngLat, lngLatToCell, type Cell } fro
 import {
   BOARD_SCOPES,
   PERIODS,
+  type AreaMap,
+  type AreaScope,
   TEAM_COLORS,
   TEAM_NAMES,
   type BoardScope,
@@ -18,7 +20,8 @@ import {
   type ServerConfig,
 } from '../../shared/protocol';
 import { api, clearToken, getToken, setToken } from './api';
-import { CanvasMap, LIVE_MIN_ZOOM, PAINT_MIN_ZOOM } from './canvasMap';
+import { CanvasMap, LIVE_MIN_ZOOM, PAINT_MIN_ZOOM, type AreaProps } from './canvasMap';
+import countriesUrl from '../../shared/countries.json?url';
 import { DevPanel } from './DevPanel';
 import { IconBoard, IconClose, IconLocate, IconPause, IconPlay, IconReplay, Logo } from './icons';
 import { Onboarding } from './Onboarding';
@@ -45,6 +48,53 @@ const savedPeriod = (): Period => {
   const p = localStorage.getItem(PERIOD_KEY);
   return PERIODS.includes(p as Period) ? (p as Period) : 'all';
 };
+type BBox = [number, number, number, number];
+type Outline = GeoJSON.Polygon | GeoJSON.MultiPolygon;
+type AreaFeature = GeoJSON.Feature<Outline, AreaProps>;
+type Country = GeoJSON.Feature<GeoJSON.MultiPolygon, { id: string; name: string; size: number }>;
+
+const bboxOf = (polys: number[][][][]): BBox => {
+  let w = 180, s = 90, e = -180, n = -90;
+  for (const p of polys) for (const [x, y] of p[0]) (w = Math.min(w, x)), (e = Math.max(e, x)), (s = Math.min(s, y)), (n = Math.max(n, y));
+  return [w, s, e, n];
+};
+const overlaps = (a: BBox, b: number[]) => a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1];
+const inRing = (x: number, y: number, ring: number[][]) => {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, yi] = ring[i], [xj, yj] = ring[j];
+    if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+};
+
+/** Country borders (shipped with the game), loaded the first time the Country tab is opened. */
+let countriesLoad: Promise<Country[]> | null = null;
+const loadCountries = () =>
+  (countriesLoad ??= fetch(countriesUrl)
+    .then((r) => r.json() as Promise<GeoJSON.FeatureCollection<GeoJSON.MultiPolygon, { id: string; name: string }>>)
+    .then((fc) =>
+      fc.features.map((f) => {
+        const [w, s, e, n] = bboxOf(f.geometry.coordinates);
+        return { ...f, properties: { ...f.properties, size: (e - w) * (n - s) } };
+      }),
+    )
+    .catch((e) => {
+      countriesLoad = null;
+      throw e;
+    }));
+
+/** The part of a country to show: the piece you are in, or else its biggest piece (not every island). */
+function countryBox(countries: Country[], id: string, near: [number, number] | null): BBox | undefined {
+  const parts = countries.filter((c) => c.properties.id === id).flatMap((c) => c.geometry.coordinates);
+  if (!parts.length) return undefined;
+  const here = near && parts.find((p) => inRing(near[0], near[1], p[0]));
+  if (here) return bboxOf([here]);
+  return parts.map((p) => bboxOf([p])).sort((a, b) => (b[2] - b[0]) * (b[3] - b[1]) - (a[2] - a[0]) * (a[3] - a[1]))[0];
+}
+const FIT_MAX_ZOOM: Record<AreaScope, number> = { hood: 16, city: 13, country: 9 };
+const TEAM_FILL = { red: colorToHex(TEAM_COLORS.red), blue: colorToHex(TEAM_COLORS.blue) };
+
 /** Replays take 0.15 s per edit, between 3 and 8 seconds in total. */
 const replayMs = (edits: number) => Math.max(3000, Math.min(8000, edits * 150));
 
@@ -54,7 +104,14 @@ export function App() {
   const [token, setTok] = useState<string | null>(getToken());
   const [me, setMe] = useState<PlayerStats | null>(null);
   const [world, setWorld] = useState<Record<CanvasId, Leaderboard | null>>({ free: null, battle: null });
-  const [board, setBoard] = useState<Leaderboard | null>(null);
+  const [board, setBoard] = useState<{ key: string; board: Leaderboard } | null>(null);
+  /** An area picked on the map (its board shows instead of the one for where you are). */
+  const [picked, setPicked] = useState<{ scope: AreaScope; id: string } | null>(null);
+  /** The areas you are in, from the boards for where you are. */
+  const [myArea, setMyArea] = useState<Partial<Record<AreaScope, { id: string; bbox?: BBox }>>>({});
+  const [areaData, setAreaData] = useState<(Omit<AreaMap, 'areas'> & { areas: Omit<AreaMap['areas'][number], 'geometry'>[] }) | null>(null);
+  const [countries, setCountries] = useState<Country[] | null>(null);
+  const [mapMoves, setMapMoves] = useState(0);
   const [boardState, setBoardState] = useState<BoardState>('loading');
   const [scope, setScope] = useState<BoardScope>(savedScope);
   const [period, setPeriod] = useState<Period>(savedPeriod);
@@ -162,6 +219,8 @@ export function App() {
           socket.current?.emit('subscribe', { canvas: live.current.canvas, keys });
         },
         onCellClick: (cell, z) => handleCellClick(cell, z),
+        onAreaClick: (id) => handleAreaClick(id),
+        onMoveEnd: () => setMapMoves((n) => n + 1),
         onPaintCell: (cell, dragging) => paintCell(cell, dragging),
       },
       live.current.canvas,
@@ -252,27 +311,52 @@ export function App() {
     }
   }, [reach]);
 
-  // ---- leaderboards (+ neighbourhood borders while the local one is open) ----
+  // ---- leaderboards, and the areas they rank drawn on the map ----
   const boardOpen = panel?.kind === 'leaderboard';
   // The world, all time, comes live over the socket; every other board is fetched and refreshed.
   const liveWorld = scope === 'world' && period === 'all';
-  // Boards for an area are reloaded when you move to another ~1 km tile.
-  const areaKey = scope === 'world' ? 'world' : reach ? `${reach.x >> 6}:${reach.y >> 6}` : 'none';
+  const areaScope: AreaScope | null = boardOpen && scope !== 'world' ? scope : null;
+  const pickedId = picked && picked.scope === scope ? picked.id : null;
+  const boardKey = `${canvas}|${scope}|${period}|${pickedId ?? ''}`;
+  // Boards for where you are reload when you move to another ~1 km tile.
+  const areaKey = scope === 'world' || pickedId ? 'fixed' : reach ? `${reach.x >> 6}:${reach.y >> 6}` : 'none';
+  /** Set when a tab is chosen: once its board arrives, the map shows that whole area. */
+  const fitNext = useRef<AreaScope | null>(null);
+  const hereLngLat = (): [number, number] | null => {
+    const at = live.current.reach ?? cm.current?.centerCell();
+    return at && config ? (gridToLngLat(at.x + 0.5, at.y + 0.5, config.gridLevel) as [number, number]) : null;
+  };
+  const showArea = async (s: AreaScope, area: Leaderboard['area']) => {
+    if (!area?.id) return;
+    const bbox = s === 'country' ? countryBox(await loadCountries(), area.id, hereLngLat()) : area.bbox;
+    if (bbox) cm.current?.fitArea(bbox, FIT_MAX_ZOOM[s]);
+  };
   useEffect(() => {
-    if (!boardOpen || liveWorld || !cm.current) {
-      cm.current?.setBorders(null);
-      return;
-    }
-    if (scope !== 'hood') cm.current.setBorders(null);
+    if (!boardOpen || liveWorld || !cm.current) return;
     const ctrl = new AbortController();
     const load = () => {
-      const at = scope === 'world' ? null : (live.current.reach ?? cm.current?.centerCell() ?? null);
-      if (scope !== 'world' && !at) return;
-      api.leaderboard(canvas, scope, period, at, token, ctrl.signal).then(
+      let where: { x: number; y: number } | { area: string } | null = null;
+      if (pickedId) where = { area: pickedId };
+      else if (scope !== 'world') {
+        const at = live.current.reach ?? cm.current?.centerCell();
+        if (!at) return;
+        where = at;
+      }
+      api.leaderboard(canvas, scope, period, where, token, ctrl.signal).then(
         (l) => {
-          setBoard(l);
+          setBoard({ key: boardKey, board: l });
           setBoardState('ready');
-          if (scope === 'hood') cm.current?.setBorders(l.borders ?? null);
+          if (scope === 'world' || pickedId) return;
+          const id = l.area?.id ?? null;
+          setMyArea((m) =>
+            m[scope]?.id === id && m[scope]?.bbox?.join() === l.area?.bbox?.join()
+              ? m
+              : { ...m, [scope]: id ? { id, bbox: l.area?.bbox } : undefined },
+          );
+          if (fitNext.current === scope) {
+            fitNext.current = null;
+            void showArea(scope, l.area);
+          }
         },
         // A failed refresh keeps the board that is already showing.
         (e: Error) => e.name !== 'AbortError' && setBoardState((st) => (st === 'ready' ? st : 'error')),
@@ -284,17 +368,102 @@ export function App() {
     return () => {
       ctrl.abort();
       clearInterval(t);
-      cm.current?.setBorders(null);
     };
-  }, [boardOpen, liveWorld, scope, period, canvas, areaKey, token]);
+  }, [boardOpen, liveWorld, scope, period, canvas, areaKey, token, pickedId]);
+  useEffect(() => {
+    if (!boardOpen) setPicked(null);
+  }, [boardOpen]);
+
+  // Outlines already downloaded, by "scope:id" (they rarely change).
+  const outlines = useRef(new Map<string, { outline: Outline; bbox: BBox }>());
+  useEffect(() => {
+    if (areaScope === 'country' && !countries) loadCountries().then(setCountries, () => say("Couldn't load the country borders.", 'error'));
+  }, [areaScope, countries]);
+  // The areas in view (and their team totals), reloaded when the map moves and every 15 s.
+  useEffect(() => {
+    if (!areaScope || !cm.current) {
+      setAreaData(null);
+      return;
+    }
+    const ctrl = new AbortController();
+    let again: ReturnType<typeof setTimeout> | undefined;
+    const load = () => {
+      const m = cm.current;
+      if (!m) return;
+      const view = m.viewBounds();
+      const prefix = `${areaScope}:`;
+      const have = [...outlines.current]
+        .filter(([k, v]) => k.startsWith(prefix) && overlaps(v.bbox, view))
+        .map(([k]) => k.slice(prefix.length))
+        .slice(0, 400);
+      api.areas(canvas, areaScope, period, view, have, ctrl.signal).then(
+        (r) => {
+          for (const a of r.areas) if (a.geometry) outlines.current.set(prefix + a.id, { outline: a.geometry, bbox: a.bbox });
+          setAreaData({ ...r, areas: r.areas.map(({ geometry: _, ...a }) => a) });
+          clearTimeout(again);
+          if (r.pending) again = setTimeout(load, 4000); // lookups for this view are still running
+        },
+        () => {},
+      );
+    };
+    const soon = setTimeout(load, areaScope === 'country' ? 0 : 300);
+    const every = setInterval(load, 15_000);
+    return () => {
+      ctrl.abort();
+      clearTimeout(soon);
+      clearTimeout(again);
+      clearInterval(every);
+    };
+  }, [areaScope, canvas, period, areaScope === 'country' ? 0 : mapMoves]);
+  // Draw them: the one showing on the board stands out; on the competition canvas each is
+  // filled with the colour of the team that has more pixels there.
+  useEffect(() => {
+    const m = cm.current;
+    if (!m) return;
+    if (!areaScope) return m.setAreas(null);
+    const data = areaData?.scope === areaScope && areaData.canvas === canvas ? areaData : null;
+    const scores = canvas === 'battle' ? (data?.scores ?? {}) : {};
+    const mine = myArea[areaScope]?.id;
+    const selected = pickedId ?? mine;
+    const props = (id: string, name: string, size: number): AreaProps => {
+      const t = scores[id];
+      const fill = !t || t.red === t.blue ? '' : t.red > t.blue ? TEAM_FILL.red : TEAM_FILL.blue;
+      return { id, name, fill, mine: id === mine, selected: id === selected, size };
+    };
+    const features: AreaFeature[] =
+      areaScope === 'country'
+        ? (countries ?? []).map((c) => ({ type: 'Feature', geometry: c.geometry, properties: props(c.properties.id, c.properties.name, c.properties.size) }))
+        : (data?.areas ?? []).flatMap((a) => {
+            const o = outlines.current.get(`${areaScope}:${a.id}`);
+            const [w, s, e, n] = a.bbox;
+            return o ? [{ type: 'Feature' as const, geometry: o.outline, properties: props(a.id, a.name, (e - w) * (n - s)) }] : [];
+          });
+    m.setAreas(features);
+  }, [areaScope, areaData, countries, canvas, pickedId, myArea]);
+  useEffect(() => () => cm.current?.setAreas(null), []);
+
+  const boardLive = useRef({ boardOpen, scope, myArea });
+  boardLive.current = { boardOpen, scope, myArea };
+  /** An area tapped on the map: show its leaderboard (or yours again, if it is yours). */
+  function handleAreaClick(id: string) {
+    const { boardOpen, scope, myArea } = boardLive.current;
+    if (!boardOpen || scope === 'world') return;
+    setPicked(id === myArea[scope]?.id ? null : { scope, id });
+  }
+  const chooseScope = (s: BoardScope) => {
+    setScope(s);
+    setPicked(null);
+    fitNext.current = s === 'world' ? null : s;
+  };
+
   const liveBoard = world[canvas];
   const shownBoard: Leaderboard | null = liveWorld
     ? liveBoard && {
         ...liveBoard,
         you: me ? { rank: me[canvas].owned ? me[canvas].rank : null, value: me[canvas].owned } : undefined,
       }
-    : board && board.canvas === canvas && board.scope === scope && board.period === period
-      ? board
+    : board?.key === boardKey
+      ? board.board
       : null;
   const shownState: BoardState = liveWorld ? (liveBoard ? 'ready' : 'loading') : boardState;
 
@@ -586,11 +755,15 @@ export function App() {
         <LeaderboardPanel
           canvas={canvas}
           scope={scope}
-          onScope={setScope}
+          onScope={chooseScope}
           period={period}
           onPeriod={setPeriod}
           board={shownBoard}
           state={shownState}
+          picked={!!pickedId}
+          onBackToMine={() => setPicked(null)}
+          onShowOnMap={() => scope !== 'world' && void showArea(scope, shownBoard?.area)}
+          mapNote={areaData?.scope === scope && areaData.zoomIn ? `Zoom in to see ${scope === 'hood' ? 'neighbourhood' : 'city'} borders.` : null}
           me={me}
           onClose={() => setPanel(null)}
           onOpenPlayer={(u) => setPanel({ kind: 'profile', username: u })}

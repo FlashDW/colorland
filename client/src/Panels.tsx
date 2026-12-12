@@ -77,14 +77,7 @@ function AreaLine({ scope, board, state }: { scope: Exclude<BoardScope, 'world'>
   if (!board) return <span className="muted">Finding your {word}…</span>;
   const area = board.area;
   if (!area) return null;
-  if (area.id) {
-    return (
-      <>
-        <span className="area-title">{area.name}</span>
-        {scope === 'hood' && <span className="muted small"> · borders shown on the map</span>}
-      </>
-    );
-  }
+  if (area.id) return <span className="area-title">{area.name}</span>;
   const status = area.status;
   const why =
     status === 'pending'
@@ -119,6 +112,10 @@ export function LeaderboardPanel({
   me,
   onClose,
   onOpenPlayer,
+  picked,
+  onBackToMine,
+  onShowOnMap,
+  mapNote,
 }: {
   canvas: CanvasId;
   scope: BoardScope;
@@ -131,6 +128,12 @@ export function LeaderboardPanel({
   me: PlayerStats | null;
   onClose: () => void;
   onOpenPlayer: (u: string) => void;
+  /** The board is for an area picked on the map, not the one you are in. */
+  picked: boolean;
+  onBackToMine: () => void;
+  onShowOnMap: () => void;
+  /** Why no borders are drawn (e.g. zoomed out too far). */
+  mapNote: string | null;
 }) {
   const rows = board?.entries ?? [];
   // Equal scores share a rank (1, 1, 3), matching the rank on profiles.
@@ -162,6 +165,20 @@ export function LeaderboardPanel({
       {scope !== 'world' && (
         <div className="area-name">
           <AreaLine scope={scope} board={board} state={state} />
+          {(board?.area?.id || picked) && (
+            <span className="area-actions">
+              {board?.area?.id && (
+                <button className="link small-link" onClick={onShowOnMap}>
+                  Show on map
+                </button>
+              )}
+              {picked && (
+                <button className="link small-link" onClick={onBackToMine}>
+                  Back to your {AREA_WORD[scope]}
+                </button>
+              )}
+            </span>
+          )}
         </div>
       )}
       {canvas === 'battle' && board && <TeamScore teams={board.teams} />}
@@ -196,6 +213,12 @@ export function LeaderboardPanel({
         </div>
       )}
       {players && <p className="muted small center">{players}</p>}
+      {scope !== 'world' && (
+        <p className="muted small map-hint">
+          {mapNote ?? `Tap any ${AREA_WORD[scope]} on the map to see its leaderboard.`}
+          {canvas === 'battle' && !mapNote && ' Each is coloured by the team with more pixels there.'}
+        </p>
+      )}
     </Sheet>
   );
 }

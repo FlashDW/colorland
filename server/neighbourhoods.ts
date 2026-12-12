@@ -31,7 +31,11 @@ export type HoodProvider = (bbox: BBox) => Promise<Hood[]>;
 const TILE_LEVEL = 12;
 /** Bumped when the query changes, so areas looked up with an older query are fetched again. */
 const QUERY_VERSION = 2;
-const RETRY_AFTER_FAILURE_MS = 45_000;
+/** After a failed lookup, a tile waits this long before it is tried again, doubling each time (to 30 min). */
+const RETRY_AFTER_FAILURE_MS = 60_000;
+const MAX_RETRY_AFTER_MS = 30 * 60_000;
+/** When every server is busy, wait this long before trying them all again (the servers ask for backoff). */
+const BUSY_BACKOFF_MS = [5_000, 15_000, 45_000];
 const REFRESH_AFTER_MS = 30 * 24 * 3600_000;
 
 // ---------- geometry ----------
@@ -105,6 +109,60 @@ export function makeHood(id: string, name: string, kind: string, rings: Ring[], 
   return { id, name, kind, area, west, south, east, north, rings };
 }
 
+/** Douglas–Peucker simplification of a closed ring (tolerance in degrees); keeps at least a triangle. */
+export function simplifyRing(ring: Ring, tol: number): Ring {
+  if (ring.length <= 5) return ring;
+  const keep = new Uint8Array(ring.length);
+  keep[0] = keep[ring.length - 1] = 1;
+  const stack: [number, number][] = [[0, ring.length - 1]];
+  while (stack.length) {
+    const [a, b] = stack.pop()!;
+    const [ax, ay] = ring[a];
+    const [bx, by] = ring[b];
+    const dx = bx - ax, dy = by - ay;
+    const len = Math.hypot(dx, dy);
+    let worst = -1, at = -1;
+    for (let i = a + 1; i < b; i++) {
+      // Distance to the segment a–b, or to point a when they coincide (the ends of a closed ring).
+      const d = len ? Math.abs(dy * ring[i][0] - dx * ring[i][1] + bx * ay - by * ax) / len : Math.hypot(ring[i][0] - ax, ring[i][1] - ay);
+      if (d > worst) (worst = d), (at = i);
+    }
+    if (worst > tol) {
+      keep[at] = 1;
+      stack.push([a, at], [at, b]);
+    }
+  }
+  const out = ring.filter((_, i) => keep[i]);
+  return out.length >= 4 ? out : ring;
+}
+
+/**
+ * A neighbourhood's rings as a GeoJSON MultiPolygon for drawing: each ring inside an odd number
+ * of others is a hole in the smallest ring around it. Simplified to about 5 m, coordinates to ~1 m.
+ */
+export function hoodOutline(rings: Ring[], tol = 5e-5): GeoJSON.MultiPolygon {
+  const r5 = (v: number) => Math.round(v * 1e5) / 1e5;
+  const info = rings.map((r) => ({ r, area: ringArea(r), depth: 0 }));
+  const inside = (a: { r: Ring }, b: { r: Ring }) => pointInRings(a.r[0][0], a.r[0][1], [b.r]);
+  for (const a of info) for (const b of info) if (a !== b && b.area > a.area && inside(a, b)) a.depth++;
+  const outers = info.filter((x) => x.depth % 2 === 0).sort((a, b) => a.area - b.area);
+  const polys = outers.map((o) => [o.r]);
+  for (const hole of info.filter((x) => x.depth % 2 === 1)) {
+    const k = outers.findIndex((o) => o.area > hole.area && inside(hole, o));
+    if (k >= 0) polys[k].push(hole.r);
+  }
+  return {
+    type: 'MultiPolygon',
+    coordinates: polys.map((p) => p.map((r) => simplifyRing(r, tol).map(([x, y]) => [r5(x), r5(y)]))),
+  };
+}
+
+/** A point inside a neighbourhood (its box centre if that is inside, else a corner of its outline). */
+function innerPoint(h: Hood): [number, number] {
+  const c: [number, number] = [(h.west + h.east) / 2, (h.south + h.north) / 2];
+  return pointInRings(c[0], c[1], h.rings) ? c : h.rings[0][0];
+}
+
 // ---------- OpenStreetMap (Overpass) ----------
 
 interface OsmGeomPoint { lat: number; lon: number }
@@ -159,6 +217,22 @@ export const OVERPASS_SERVERS = [
   'https://overpass.private.coffee/api/interpreter',
 ];
 
+/** A server that is busy (or rate-limiting us): worth trying again a little later. */
+class BusyError extends Error {}
+
+/** The readable part of an error page (Overpass sends HTML/XML, or plain text, when it cannot answer). */
+export function errorPageText(text: string): string {
+  const plain = text
+    .replace(/<\?xml[^>]*>|<!DOCTYPE[^>]*>|<(script|style|head)[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&[a-z]+;/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const error = /\bError\s*:\s*(.+)/i.exec(plain)?.[1] ?? plain.replace(/^#\s*/, '');
+  return error.slice(0, 160) || '(empty reply)';
+}
+const BUSY_RE = /rate.?limit|too many|capacity|busy|timeout|timed out|try again/i;
+
 async function queryOverpass(url: string, { south, west, north, east }: BBox): Promise<Hood[]> {
   const b = `${south},${west},${north},${east}`;
   const query = `[out:json][timeout:30];
@@ -177,13 +251,25 @@ out geom;`;
       'user-agent': 'Colorland/0.1 (prototype game; neighbourhood leaderboards)',
     },
     body: 'data=' + encodeURIComponent(query),
-    signal: AbortSignal.timeout(40_000),
+    // A busy server can take a minute to answer even a modest query.
+    signal: AbortSignal.timeout(120_000),
   });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const json = (await res.json()) as { remark?: unknown };
+  const text = await res.text();
+  if (!res.ok) {
+    const why = `HTTP ${res.status}: ${errorPageText(text)}`;
+    throw [429, 502, 503, 504].includes(res.status) ? new BusyError(why) : new Error(why);
+  }
+  let json: { remark?: unknown };
+  try {
+    json = JSON.parse(text);
+  } catch {
+    // Some servers answer "200" with an error page instead of data.
+    const why = `not data: ${errorPageText(text)}`;
+    throw BUSY_RE.test(why) ? new BusyError(why) : new Error(why);
+  }
   // A query that ran out of time or memory still answers 200, with partial data and a remark.
   if (typeof json.remark === 'string' && /error|timed out|out of memory/i.test(json.remark)) {
-    throw new Error(json.remark.slice(0, 120));
+    throw new BusyError(json.remark.slice(0, 120));
   }
   return parseOverpass(json as Parameters<typeof parseOverpass>[0]);
 }
@@ -195,24 +281,34 @@ out geom;`;
  */
 export function overpassProvider(
   urls = process.env.OVERPASS_URL?.split(',').map((u) => u.trim()).filter(Boolean) ?? OVERPASS_SERVERS,
+  backoffMs = BUSY_BACKOFF_MS,
 ): HoodProvider {
   let preferred = 0;
   let queue: Promise<unknown> = Promise.resolve();
   return (bbox) => {
+    const where = `${((bbox.north + bbox.south) / 2).toFixed(2)}, ${((bbox.east + bbox.west) / 2).toFixed(2)}`;
     const run = async () => {
-      const errors: string[] = [];
-      for (let i = 0; i < urls.length; i++) {
-        const k = (preferred + i) % urls.length;
-        try {
-          const started = Date.now();
-          const hoods = await queryOverpass(urls[k], bbox);
-          preferred = k;
-          const where = `${((bbox.north + bbox.south) / 2).toFixed(2)}, ${((bbox.east + bbox.west) / 2).toFixed(2)}`;
-          console.log(`[neighbourhoods] ${hoods.length} areas around ${where} from ${new URL(urls[k]).host} (${((Date.now() - started) / 1000).toFixed(1)} s)`);
-          return hoods;
-        } catch (e) {
-          errors.push(`${new URL(urls[k]).host}: ${(e as Error).message}`);
+      let errors: string[] = [];
+      for (let round = 0; ; round++) {
+        let busy = false;
+        errors = [];
+        for (let i = 0; i < urls.length; i++) {
+          const k = (preferred + i) % urls.length;
+          try {
+            const started = Date.now();
+            const hoods = await queryOverpass(urls[k], bbox);
+            preferred = k;
+            console.log(`[neighbourhoods] ${hoods.length} areas around ${where} from ${new URL(urls[k]).host} (${((Date.now() - started) / 1000).toFixed(1)} s)`);
+            return hoods;
+          } catch (e) {
+            busy ||= e instanceof BusyError || (e as Error).name === 'TimeoutError';
+            errors.push(`${new URL(urls[k]).host}: ${(e as Error).message}`);
+          }
         }
+        // Every server failed. If any was only busy, wait (longer each time) and try them all again.
+        if (!busy || round >= backoffMs.length) break;
+        console.log(`[neighbourhoods] servers busy around ${where}; trying again in ${backoffMs[round] / 1000} s`);
+        await new Promise((r) => setTimeout(r, backoffMs[round]));
       }
       throw new Error(errors.join('; '));
     };
@@ -228,7 +324,9 @@ const fromStored = (h: StoredHood): Hood => ({ ...h, rings: JSON.parse(h.rings) 
 
 export class Neighbourhoods {
   private inFlight = new Map<string, Promise<void>>();
-  private failedAt = new Map<string, number>();
+  /** Whether a neighbourhood is covered by smaller ones (reset whenever new ones are saved). */
+  private covered = new Map<string, boolean>();
+  private failedAt = new Map<string, { at: number; wait: number }>();
 
   constructor(
     private store: Store,
@@ -257,7 +355,8 @@ export class Neighbourhoods {
     const t = this.tileOf(lng, lat);
     const fetched = this.store.coverage(t.key);
     if (fetched && Date.now() - fetched < REFRESH_AFTER_MS) return;
-    if (Date.now() - (this.failedAt.get(t.key) ?? 0) < RETRY_AFTER_FAILURE_MS) return;
+    const failed = this.failedAt.get(t.key);
+    if (failed && Date.now() - failed.at < failed.wait) return;
     let job = this.inFlight.get(t.key);
     if (!job) {
       const [west, north] = gridToLngLat(t.x, t.y, TILE_LEVEL);
@@ -265,11 +364,15 @@ export class Neighbourhoods {
       job = this.provider({ south, west, north, east })
         .then((hoods) => {
           this.store.saveHoods(t.key, hoods);
+          this.covered.clear();
           this.failedAt.delete(t.key);
         })
         .catch((e) => {
-          this.failedAt.set(t.key, Date.now());
-          console.warn(`[neighbourhoods] lookup failed (${(e as Error).message}); using radius fallback`);
+          const wait = failed ? Math.min(MAX_RETRY_AFTER_MS, failed.wait * 2) : RETRY_AFTER_FAILURE_MS;
+          this.failedAt.set(t.key, { at: Date.now(), wait });
+          console.warn(
+            `[neighbourhoods] lookup failed (${(e as Error).message}); using radius fallback, trying again in ${Math.round(wait / 60_000)} min`,
+          );
         })
         .finally(() => this.inFlight.delete(t.key));
       this.inFlight.set(t.key, job);
@@ -293,6 +396,61 @@ export class Neighbourhoods {
       .filter((h) => pointInRings(lng, lat, h.rings))
       .sort((a, b) => a.area - b.area);
     return matches[0] ?? null;
+  }
+
+  byId(id: string): Hood | null {
+    const h = this.store.hoodById(id);
+    return h ? fromStored(h) : null;
+  }
+
+  /**
+   * Starts looking up every lookup tile a map view touches, if it touches at most `maxTiles`.
+   * True while any of them is still being looked up.
+   */
+  prefetch(west: number, south: number, east: number, north: number, maxTiles = 4): boolean {
+    if (!this.provider) return false;
+    const a = lngLatToCell(west, north, TILE_LEVEL);
+    const b = lngLatToCell(east, south, TILE_LEVEL);
+    if ((b.x - a.x + 1) * (b.y - a.y + 1) > maxTiles) return false;
+    let pending = false;
+    for (let x = a.x; x <= b.x; x++) {
+      for (let y = a.y; y <= b.y; y++) {
+        const [lng, lat] = gridToLngLat(x + 0.5, y + 0.5, TILE_LEVEL);
+        void this.ensure(lng, lat);
+        if (this.inFlight.has(this.tileOf(lng, lat).key)) pending = true;
+      }
+    }
+    return pending;
+  }
+
+  /**
+   * True if smaller neighbourhoods cover (nearly) all of this one, like a city made of
+   * neighbourhoods: then those are shown instead. One with only a few small ones inside stays.
+   */
+  private isCovered(h: Hood): boolean {
+    let known = this.covered.get(h.id);
+    if (known === undefined) {
+      const inside = this.store
+        .hoodsIn(h.west, h.south, h.east, h.north)
+        .map(fromStored)
+        .filter((o) => o.id !== h.id && o.area < h.area * 0.9 && pointInRings(...innerPoint(o), h.rings));
+      known = inside.reduce((sum, o) => sum + o.area, 0) >= h.area * 0.85;
+      this.covered.set(h.id, known);
+    }
+    return known;
+  }
+
+  /**
+   * The neighbourhoods to draw in a map view: the smallest areas, as the local leaderboard uses
+   * (a town only where it has no neighbourhoods of its own). A click picks the smallest one there.
+   */
+  inView(west: number, south: number, east: number, north: number, limit = 300): Hood[] {
+    return this.store
+      .hoodsIn(west, south, east, north)
+      .map(fromStored)
+      .filter((h) => !this.isCovered(h))
+      .sort((a, b) => a.area - b.area)
+      .slice(0, limit);
   }
 
   /** Neighbourhoods whose bounding box overlaps the given box (for drawing borders). */

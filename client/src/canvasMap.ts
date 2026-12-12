@@ -1,7 +1,8 @@
 /**
  * Imperative MapLibre wrapper that renders the Colorland canvas:
  *   basemap → white "canvas wash" → overview raster tiles (zoomed out) →
- *   live vector pixels (zoomed in) → grid lines → neighbourhood borders → your reach area → feedback.
+ *   live vector pixels (zoomed in) → grid lines → area borders → your reach area → feedback.
+ *   (Area fills, for the open leaderboard, sit under the overview so pixels stay true to colour.)
  */
 import {
   setWorkerUrl,
@@ -46,6 +47,23 @@ export interface CanvasMapEvents {
   onPaintCell: (cell: Cell, dragging: boolean) => void;
   onZoom: (zoom: number) => void;
   onVisibleChunks: (keys: string[]) => void;
+  /** A click or tap on an area drawn for the open leaderboard (not on a pixel you can paint). */
+  onAreaClick?: (id: string) => void;
+  /** The map stopped moving (for loading what the new view needs). */
+  onMoveEnd?: () => void;
+}
+
+/** Properties of an area drawn on the map (see setAreas). */
+export interface AreaProps {
+  id: string;
+  name: string;
+  /** Team colour to fill it with ('' for none). */
+  fill: string;
+  /** Your own area / the one whose leaderboard is showing. */
+  mine: boolean;
+  selected: boolean;
+  /** Bounding-box size, so a click picks the smallest area under it. */
+  size: number;
 }
 
 async function loadStyle(): Promise<string | StyleSpecification> {
@@ -143,7 +161,10 @@ export class CanvasMap {
     if (this.destroyed) return;
     this.addLayers();
     this.ready = true;
-    this.map.on('moveend', () => this.updateViewport());
+    this.map.on('moveend', () => {
+      this.updateViewport();
+      this.ev.onMoveEnd?.();
+    });
     // Keep the heat map's detail in step while zooming or flying (it only refetches when the block
     // size changes or the view leaves the area it already has).
     let heatTimer: ReturnType<typeof setTimeout> | null = null;
@@ -201,6 +222,20 @@ export class CanvasMap {
         ],
       },
     });
+    // Areas of the open leaderboard: filled with the winning team's colour on the competition
+    // canvas (nearly invisible otherwise, but still there to be clicked).
+    m.addSource('areas', { type: 'geojson', data: fc() });
+    m.addLayer({
+      id: 'areas-fill',
+      type: 'fill',
+      source: 'areas',
+      layout: { 'fill-sort-key': ['-', 0, ['get', 'size']] }, // smaller areas on top of bigger ones
+      paint: {
+        'fill-color': ['case', ['!=', ['get', 'fill'], ''], ['get', 'fill'], '#111111'],
+        'fill-opacity': ['case', ['!=', ['get', 'fill'], ''], ['case', ['get', 'selected'], 0.42, 0.26], ['get', 'selected'], 0.06, 0.01],
+        'fill-antialias': false,
+      },
+    });
     m.addSource('overview', {
       type: 'raster',
       tiles: [this.tileUrl()],
@@ -234,17 +269,16 @@ export class CanvasMap {
         'line-width': 1,
       },
     });
-    // Neighbourhood borders: only shown while the local leaderboard is open.
-    m.addSource('hoods', { type: 'geojson', data: fc() });
+    // Their borders: the area whose leaderboard is showing stands out.
     m.addLayer({
-      id: 'hoods',
+      id: 'areas-line',
       type: 'line',
-      source: 'hoods',
+      source: 'areas',
+      layout: { 'line-join': 'round' },
       paint: {
         'line-color': '#111111',
-        'line-opacity': ['case', ['get', 'current'], 0.45, 0.18],
-        'line-width': ['case', ['get', 'current'], 2, 1],
-        'line-dasharray': [3, 2],
+        'line-opacity': ['case', ['get', 'selected'], 0.85, ['get', 'mine'], 0.55, 0.32],
+        'line-width': ['case', ['get', 'selected'], 2.5, ['get', 'mine'], 1.8, 1],
       },
     });
     m.addSource('replay', { type: 'geojson', data: fc(), buffer: 0, tolerance: 0 });
@@ -630,6 +664,8 @@ export class CanvasMap {
     m.on('click', (e) => {
       const cell = this.cellAt(e.lngLat);
       if (this.paintable(cell)) return; // already painted when pressed
+      const area = this.areaAt(e.point);
+      if (area && this.ev.onAreaClick) return this.ev.onAreaClick(area);
       this.ev.onCellClick(cell, m.getZoom());
     });
 
@@ -647,6 +683,9 @@ export class CanvasMap {
       const cell = this.cellAt(e.lngLat);
       if (this.gesture) this.dragTo(cell);
       this.updateHover(cell);
+      // Areas can be clicked (outside your square, where a click paints).
+      const pointer = this.hasAreas && !this.paintable(cell) && !!this.areaAt(e.point);
+      m.getCanvas().style.cursor = pointer ? 'pointer' : '';
     });
     m.on('mouseout', () => this.updateHover(null));
     window.addEventListener('mouseup', this.endGesture);
@@ -809,9 +848,38 @@ export class CanvasMap {
     });
   }
 
-  setBorders(borders: GeoJSON.FeatureCollection | null) {
+  private hasAreas = false;
+
+  /** Draws the areas of the open leaderboard (null: none). */
+  setAreas(areas: GeoJSON.Feature<GeoJSON.Polygon | GeoJSON.MultiPolygon, AreaProps>[] | null) {
     if (!this.ready) return;
-    (this.map.getSource('hoods') as GeoJSONSource).setData(borders ?? fc());
+    this.hasAreas = !!areas?.length;
+    (this.map.getSource('areas') as GeoJSONSource).setData(fc(areas ?? []));
+    if (!this.hasAreas) this.map.getCanvas().style.cursor = '';
+  }
+
+  /** The id of the smallest area drawn at a screen point. */
+  private areaAt(point: { x: number; y: number }): string | null {
+    if (!this.hasAreas) return null;
+    const hits = this.map.queryRenderedFeatures([point.x, point.y], { layers: ['areas-fill'] });
+    const best = hits.sort((a, b) => (a.properties.size as number) - (b.properties.size as number))[0];
+    return best ? String(best.properties.id) : null;
+  }
+
+  /** The map's view as [west, south, east, north]. */
+  viewBounds(): [number, number, number, number] {
+    const b = this.map.getBounds();
+    return [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()];
+  }
+
+  /** Shows a whole area, leaving room for the panel that covers part of the map. */
+  fitArea([w, s, e, n]: [number, number, number, number], maxZoom: number) {
+    if (!this.ready) return;
+    const phone = window.innerWidth <= 720;
+    const padding = phone
+      ? { top: 80, bottom: Math.round(window.innerHeight * 0.56) + 16, left: 24, right: 24 }
+      : { top: 90, bottom: 150, left: 60, right: 400 };
+    this.map.fitBounds([[w, s], [e, n]], { padding, maxZoom, duration: 900 });
   }
 
   /** Cell rectangle currently on screen (for time-lapse requests). */

@@ -114,6 +114,15 @@ const SCHEMA = `
     country    INTEGER NOT NULL,
     fetched_at INTEGER NOT NULL
   ) WITHOUT ROWID;
+  -- City borders (GeoJSON Polygon/MultiPolygon, from OpenStreetMap) for drawing on the map.
+  -- geometry NULL: looked up, but OpenStreetMap has no outline for this city (e.g. a village point).
+  CREATE TABLE IF NOT EXISTS area_shapes (
+    id         INTEGER PRIMARY KEY,
+    osm        TEXT,
+    west REAL, south REAL, east REAL, north REAL,
+    geometry   TEXT,
+    fetched_at INTEGER NOT NULL
+  );
 `;
 
 const INDEXES = `
@@ -126,6 +135,7 @@ const INDEXES = `
   CREATE INDEX IF NOT EXISTS pixels_city ON pixels (canvas, city, updated_at);
   CREATE INDEX IF NOT EXISTS pixels_country ON pixels (canvas, country, updated_at);
   CREATE INDEX IF NOT EXISTS pixels_unplaced ON pixels (x, y) WHERE country IS NULL;
+  CREATE INDEX IF NOT EXISTS area_shapes_bbox ON area_shapes (west, east, south, north);
 `;
 
 const randomTeam = (): Team => (Math.random() < 0.5 ? 'red' : 'blue');
@@ -208,6 +218,23 @@ export class Store {
       stampPlaces: p(`UPDATE pixels SET city = ?, country = ?
                       WHERE canvas = ? AND x BETWEEN ? AND ? AND y BETWEEN ? AND ? AND country IS NULL`),
       unplacedTiles: p('SELECT DISTINCT (x >> ?) AS tx, (y >> ?) AS ty FROM pixels WHERE country IS NULL LIMIT ?'),
+      areaById: p('SELECT id, kind, key, name FROM areas WHERE id = ?'),
+      areaByKey: p('SELECT id, kind, key, name FROM areas WHERE key = ?'),
+      hoodById: p('SELECT * FROM neighbourhoods WHERE id = ?'),
+      saveShape: p(`INSERT OR REPLACE INTO area_shapes (id, osm, west, south, east, north, geometry, fetched_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`),
+      shape: p('SELECT id, osm, west, south, east, north, geometry, fetched_at FROM area_shapes WHERE id = ?'),
+      shapesIn: p(`SELECT s.id, a.name, s.west, s.south, s.east, s.north, s.geometry FROM area_shapes s JOIN areas a ON a.id = s.id
+                   WHERE s.geometry IS NOT NULL AND s.east >= ? AND s.west <= ? AND s.north >= ? AND s.south <= ? LIMIT ?`),
+      citiesWithoutShape: p(`SELECT a.id, MIN(t.tile) AS tile FROM areas a JOIN place_tiles t ON t.city = a.id
+                             WHERE a.kind = 'city' AND NOT EXISTS (SELECT 1 FROM area_shapes s WHERE s.id = a.id)
+                             GROUP BY a.id LIMIT ?`),
+      // Pixels per team in every city / country (for colouring areas by the team that is winning).
+      cityTeams: p(`SELECT p.city AS id, pl.team, COUNT(*) AS n FROM pixels p JOIN players pl ON pl.id = p.owner_id
+                    WHERE p.canvas = ? AND p.city > 0 AND p.updated_at >= ? GROUP BY p.city, pl.team`),
+      countryTeams: p(`SELECT a.key AS id, pl.team, COUNT(*) AS n FROM pixels p JOIN players pl ON pl.id = p.owner_id
+                       JOIN areas a ON a.id = p.country
+                       WHERE p.canvas = ? AND p.country > 0 AND p.updated_at >= ? GROUP BY p.country, pl.team`),
     };
   }
 
@@ -464,6 +491,58 @@ export class Store {
     return rows as unknown as LeaderboardEntry[];
   }
 
+  areaById(id: number): AreaRow | undefined {
+    return this.q.areaById.get(id) as AreaRow | undefined;
+  }
+
+  areaByKey(key: string): AreaRow | undefined {
+    return this.q.areaByKey.get(key) as AreaRow | undefined;
+  }
+
+  hoodById(id: string): StoredHood | undefined {
+    return this.q.hoodById.get(id) as StoredHood | undefined;
+  }
+
+  /** Records a city's outline (null: OpenStreetMap has none), with its bounding box. */
+  saveShape(id: number, osm: string | null, shape: { geometry: string; bbox: [number, number, number, number] } | null) {
+    const [w, s, e, n] = shape?.bbox ?? [null, null, null, null];
+    this.q.saveShape.run(id, osm, w, s, e, n, shape?.geometry ?? null, Date.now());
+  }
+
+  shape(id: number): ShapeRow | undefined {
+    return this.q.shape.get(id) as ShapeRow | undefined;
+  }
+
+  /** City outlines overlapping a box. */
+  shapesIn(west: number, south: number, east: number, north: number, limit = 200): (ShapeRow & { name: string })[] {
+    return this.q.shapesIn.all(west, east, south, north, limit) as unknown as (ShapeRow & { name: string })[];
+  }
+
+  /** Cities whose outline has not been looked up yet, each with one of its lookup tiles. */
+  citiesWithoutShape(limit: number): { id: number; tile: string }[] {
+    return this.q.citiesWithoutShape.all(limit) as { id: number; tile: string }[];
+  }
+
+  /**
+   * Pixels per team in each city (keyed by area id) or country (keyed by its "country:xx" key),
+   * painted at or after `since`.
+   */
+  teamsByArea(canvas: CanvasId, kind: 'city' | 'country', since: number): Map<string, Record<Team, number>> {
+    const rows = (kind === 'city' ? this.q.cityTeams : this.q.countryTeams).all(canvas, since) as {
+      id: number | string;
+      team: Team;
+      n: number;
+    }[];
+    const out = new Map<string, Record<Team, number>>();
+    for (const r of rows) {
+      const key = String(r.id);
+      const t = out.get(key) ?? { red: 0, blue: 0 };
+      t[r.team] += r.n;
+      out.set(key, t);
+    }
+    return out;
+  }
+
   /** The id of a city or country, added the first time it is seen. */
   areaId(kind: 'city' | 'country', key: string, name: string): number {
     return (this.q.areaId.get(kind, key, name) as { id: number }).id;
@@ -506,6 +585,23 @@ export class Store {
 }
 
 /** Ids in the areas table; 0 = none (e.g. at sea). */
+export interface AreaRow {
+  id: number;
+  kind: 'city' | 'country';
+  key: string;
+  name: string;
+}
+export interface ShapeRow {
+  id: number;
+  osm: string | null;
+  west: number | null;
+  south: number | null;
+  east: number | null;
+  north: number | null;
+  geometry: string | null;
+  fetched_at: number;
+}
+
 export interface PlaceIds {
   city: number;
   country: number;

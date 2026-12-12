@@ -65,9 +65,42 @@ export interface Leaderboard {
    * The area ranked (not for the world). `status` explains a missing area: the OpenStreetMap
    * lookup is still running, failed, found nothing here ('ready'), or is turned off.
    */
-  area?: { id: string | null; name: string; kind: string; status?: 'ready' | 'pending' | 'failed' | 'off' };
-  /** Neighbourhood only: faint neighbourhood borders to draw while the board is open. */
-  borders?: GeoJSON.FeatureCollection;
+  area?: {
+    /** Neighbourhood: OpenStreetMap id ("r123"); city: a number; country: its ISO code ("fr"). */
+    id: string | null;
+    name: string;
+    kind: string;
+    status?: 'ready' | 'pending' | 'failed' | 'off';
+    /** [west, south, east, north], when the area's outline is known. */
+    bbox?: [number, number, number, number];
+  };
+}
+
+/** Areas that can be drawn on the map and picked: every scope but the world. */
+export type AreaScope = Exclude<BoardScope, 'world'>;
+
+/** The areas of one kind in a map view, for drawing their borders (GET /api/areas). */
+export interface AreaMap {
+  canvas: CanvasId;
+  scope: AreaScope;
+  period: Period;
+  /**
+   * Neighbourhoods or cities in view (countries ship with the game). `geometry` is left out for
+   * areas the client said it already has.
+   */
+  areas: {
+    id: string;
+    name: string;
+    kind: string;
+    bbox: [number, number, number, number];
+    geometry?: GeoJSON.Polygon | GeoJSON.MultiPolygon;
+  }[];
+  /** Competition canvas: pixels per team in each area (by id), for colouring it by the winner. */
+  scores: Record<string, Record<Team, number>>;
+  /** Lookups for this view are still running: ask again shortly. */
+  pending?: boolean;
+  /** The view is too large to show these borders. */
+  zoomIn?: boolean;
 }
 
 export interface ServerConfig {

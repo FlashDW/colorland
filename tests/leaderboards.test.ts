@@ -13,7 +13,7 @@ import { createApp, type AppOptions } from '../server/app.js';
 import { Store } from '../server/db.js';
 import { Places, parseNominatim, PLACE_TILE_LEVEL, type PlaceInfo } from '../server/places.js';
 import { lngLatToCell } from '../shared/grid.js';
-import type { Leaderboard, LocationStatus, PaintResult } from '../shared/protocol.js';
+import type { AreaMap, Leaderboard, LocationStatus, PaintResult } from '../shared/protocol.js';
 
 const LEVEL = 21;
 const DAY = 24 * 3600_000;
@@ -28,10 +28,20 @@ const FAIL = { lat: 10.5, lng: 10.5 }; // lookups fail
 
 const inBox = (lat: number, lng: number, p: { lat: number; lng: number }, d = 0.1) =>
   Math.abs(lat - p.lat) < d && Math.abs(lng - p.lng) < d;
-const place = (cc: string, city: string, country: string): PlaceInfo => ({
-  city: { key: `city:${cc}::${city.toLowerCase()}`, name: city },
+const place = (cc: string, city: string, country: string, osm?: string): PlaceInfo => ({
+  city: { key: `city:${cc}::${city.toLowerCase()}`, name: city, ...(osm && { osm }) },
   country: { key: `country:${cc}`, name: country },
 });
+const squareAround = (p: { lat: number; lng: number }, d = 0.05): GeoJSON.Polygon => ({
+  type: 'Polygon',
+  coordinates: [[[p.lng - d, p.lat - d], [p.lng + d, p.lat - d], [p.lng + d, p.lat + d], [p.lng - d, p.lat + d], [p.lng - d, p.lat - d]]],
+});
+let shapeLookups = 0;
+/** City outlines: Paris and Lyon have one; Berlin's reply names no outline; Rome is a point. */
+const fakeShapes = async (osm: string) => {
+  shapeLookups++;
+  return ({ R1: squareAround(PARIS), R2: squareAround(LYON), R4: null } as Record<string, GeoJSON.Polygon | null>)[osm] ?? null;
+};
 
 let lookups = 0;
 let releaseRome = () => {};
@@ -42,10 +52,10 @@ const fakePlaces = async (lng: number, lat: number): Promise<PlaceInfo> => {
   if (inBox(lat, lng, FAIL)) throw new Error('HTTP 503');
   if (inBox(lat, lng, ROME)) {
     await romeGate;
-    return place('it', 'Rome', 'Italy');
+    return place('it', 'Rome', 'Italy', 'R4');
   }
-  if (inBox(lat, lng, PARIS)) return place('fr', 'Paris', 'France');
-  if (inBox(lat, lng, LYON)) return place('fr', 'Lyon', 'France');
+  if (inBox(lat, lng, PARIS)) return place('fr', 'Paris', 'France', 'R1');
+  if (inBox(lat, lng, LYON)) return place('fr', 'Lyon', 'France', 'R2');
   if (inBox(lat, lng, BERLIN)) return place('de', 'Berlin', 'Germany');
   return { city: null, country: null };
 };
@@ -64,6 +74,7 @@ const opts: AppOptions = {
   nearbyRadius: 1024,
   hoodProvider: null,
   placeProvider: fakePlaces,
+  shapeProvider: fakeShapes,
   placeWaitMs: 300,
   boardCacheMs: 0,
 };
@@ -215,6 +226,97 @@ test('leaderboard requests are checked; "nearby" still means the neighbourhood b
   assert.equal(world.scope, 'world');
   assert.equal(world.period, 'all');
   assert.equal(world.players, 4, 'all time, the world board counts every registered player');
+});
+
+async function areas(q: string): Promise<AreaMap> {
+  const r = await fetch(`${url}/api/areas?${q}`);
+  assert.equal(r.status, 200, await r.clone().text());
+  return r.json() as Promise<AreaMap>;
+}
+const around = (p: { lat: number; lng: number }, d = 0.3) => `w=${p.lng - d}&s=${p.lat - d}&e=${p.lng + d}&n=${p.lat + d}`;
+
+test('city borders on the map, coloured by the winning team on the competition canvas', async () => {
+  const paris = (await board('city', 'all', PARIS)).area!;
+  // The outline is fetched once when the city is first found.
+  let map = await areas(`scope=city&${around(PARIS)}`);
+  assert.deepEqual(map.areas.map((a) => [a.id, a.name]), [[paris.id, 'Paris']]);
+  assert.equal(map.areas[0].geometry?.type, 'Polygon');
+  assert.deepEqual(map.areas[0].bbox.map((v) => Math.round(v * 100) / 100), [2.24, 48.81, 2.34, 48.91]);
+  assert.deepEqual(map.scores, {}, 'no team colours on the free canvas');
+  assert.equal((await board('city', 'all', PARIS)).area?.bbox?.length, 4, 'the board knows where the city is');
+  map = await areas(`scope=city&${around(PARIS)}&have=${paris.id}`);
+  assert.equal(map.areas[0].geometry, undefined, 'outlines the client already has are not sent again');
+
+  // Competition: ann and ben paint in Paris; the colour is whoever has more there.
+  const ann = await enter('ann', PARIS);
+  const ben = await enter('ben', { lat: PARIS.lat + 0.0002, lng: PARIS.lng });
+  const c = cellOf(PARIS);
+  const battle = (s: Socket, x: number, y: number) => s.emitWithAck('paint', { canvas: 'battle', x, y, color: '#000000' }) as Promise<PaintResult>;
+  for (let i = 0; i < 3; i++) assert.ok((await battle(ann, c.x + i, c.y + 2)).ok);
+  assert.ok((await battle(ben, c.x, c.y - 2)).ok);
+  const expect: Record<'red' | 'blue', number> = { red: 0, blue: 0 };
+  expect[teams.ann] += 3;
+  expect[teams.ben] += 1;
+  map = await areas(`canvas=battle&scope=city&${around(PARIS)}`);
+  assert.deepEqual(map.scores[paris.id!], expect);
+  const countries = await areas(`canvas=battle&scope=country&w=-10&s=35&e=20&n=60`);
+  assert.deepEqual(countries.scores.fr, expect, 'countries are scored by their ISO code');
+  assert.deepEqual(countries.areas, [], 'country borders ship with the game');
+  assert.deepEqual((await areas('canvas=battle&scope=city&period=day&' + around(LYON))).scores, {});
+
+  // Views too big for city borders say so.
+  assert.equal((await areas('scope=city&w=-20&s=30&e=20&n=60')).zoomIn, true);
+  assert.equal((await areas('scope=hood&' + around(PARIS))).zoomIn, undefined);
+  assert.equal((await areas('scope=hood&w=0&s=45&e=5&n=50')).zoomIn, true);
+});
+
+test('any city, country or neighbourhood picked on the map has a leaderboard', async () => {
+  const parisId = (await board('city', 'all', PARIS)).area!.id!;
+  const picked = async (scope: string, id: string, period = 'all') => {
+    const r = await fetch(`${url}/api/leaderboard?canvas=free&scope=${scope}&period=${period}&area=${encodeURIComponent(id)}`);
+    return { status: r.status, body: (await r.json()) as Leaderboard };
+  };
+  const city = await picked('city', parisId);
+  assert.equal(city.body.area?.name, 'Paris');
+  assert.deepEqual(ranking(city.body), [['ann', 3]]);
+  const france = await picked('country', 'fr', 'day');
+  assert.deepEqual(france.body.area && [france.body.area.id, france.body.area.name], ['fr', 'France']);
+  assert.deepEqual(ranking(france.body), [['ann', 1], ['ben', 1]]);
+  assert.equal((await board('country', 'all', BERLIN)).area?.id, 'de', 'your own country board uses the same id');
+  const japan = await picked('country', 'jp');
+  assert.deepEqual([japan.status, japan.body.area?.name, japan.body.entries.length], [200, 'Japan', 0], 'nobody has painted there yet');
+  assert.equal((await picked('country', 'zz')).status, 404);
+  assert.equal((await picked('city', '999999')).status, 404);
+  assert.equal((await picked('city', 'fr')).status, 404);
+  assert.equal((await picked('hood', 'r404')).status, 404);
+});
+
+test('cities found before outlines existed get one in the background', async () => {
+  const store = new Store(join(dir, 'shapes.db'));
+  let named = false;
+  // At first the reply does not say which object the city is (as for cities found by older versions).
+  const provider = async (lng: number, lat: number) => {
+    const p = await fakePlaces(lng, lat);
+    if (!named && p.city) delete p.city.osm;
+    return p;
+  };
+  const places = new Places(store, provider, LEVEL, 1000, fakeShapes);
+  const p = cellOf(PARIS), r = cellOf(ROME);
+  releaseRome();
+  const paris = await places.at(p.x, p.y);
+  await places.at(r.x, r.y);
+  assert.equal(store.shape(paris!.city!.id), undefined);
+  named = true;
+  const before = shapeLookups;
+  await places.backfillShapes();
+  assert.equal(store.shape(paris!.city!.id)?.osm, 'R1');
+  assert.ok(store.shapesIn(2, 48, 3, 49).length === 1);
+  const rome = (await places.at(r.x, r.y))!.city!.id;
+  assert.equal(store.shape(rome)?.geometry, null, 'Rome has no outline: remembered, not asked again');
+  assert.equal(shapeLookups - before, 2);
+  await places.backfillShapes();
+  assert.equal(shapeLookups - before, 2);
+  store.close();
 });
 
 test('Places: older pixels get their city and country in the background', async () => {
