@@ -13,7 +13,7 @@ import {
   type StyleSpecification,
 } from 'maplibre-gl';
 import { CHUNK_SIZE, cellRing, chunkKey, colorToHex, gridToLngLat, lngLatToCell, type Cell } from '../../shared/grid';
-import type { CanvasId, EditTuple, PixelDTO, ServerConfig } from '../../shared/protocol';
+import { ERASE, ERASED, type CanvasId, type EditTuple, type PixelDTO, type ServerConfig } from '../../shared/protocol';
 import { api } from './api';
 // MapLibre 6 ships its worker as a separate ES module; let Vite bundle it.
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
@@ -51,6 +51,8 @@ export interface CanvasMapEvents {
   onPaintCell: (cell: Cell, dragging: boolean, stroke: number) => void;
   onZoom: (zoom: number) => void;
   onVisibleChunks: (keys: string[]) => void;
+  /** With the eyedropper: a click or tap on this cell (anywhere on the map). */
+  onPickCell?: (cell: Cell) => void;
   /** A click or tap on an area drawn for the open leaderboard (not on a pixel you can paint). */
   onAreaClick?: (id: string) => void;
   /** The map stopped moving (for loading what the new view needs). */
@@ -58,6 +60,9 @@ export interface CanvasMapEvents {
 }
 
 /** Properties of an area drawn on the map (see setAreas). */
+/** Free draw's tools: paint with a colour, erase, or pick a colour from the map (eyedropper). */
+export type Tool = 'paint' | 'erase' | 'pick';
+
 export interface AreaProps {
   id: string;
   name: string;
@@ -102,6 +107,7 @@ export class CanvasMap {
   private flashTimer = 0;
   private radius: number;
   private draft: { x: number; y: number; color: string }[] = [];
+  private tool: Tool = 'paint';
 
   constructor(
     private container: HTMLElement,
@@ -297,11 +303,25 @@ export class CanvasMap {
     });
     // Your draft (Free draw): pixels not painted yet, each with a dashed outline.
     m.addSource('draft', { type: 'geojson', data: fc(), buffer: 0, tolerance: 0 });
+    // Pixels to be erased: a white veil with a cross over them.
     m.addLayer({
       id: 'draft-fill',
       type: 'fill',
       source: 'draft',
-      paint: { 'fill-color': ['get', 'c'], 'fill-antialias': false },
+      paint: { 'fill-color': ['get', 'c'], 'fill-opacity': ['case', ['get', 'erase'], 0.72, 1], 'fill-antialias': false },
+    });
+    m.addLayer({
+      id: 'draft-erase-x',
+      type: 'line',
+      source: 'draft',
+      filter: ['==', ['get', 'k'], 'x'],
+      minzoom: PAINT_MIN_ZOOM,
+      layout: { 'line-cap': 'round' },
+      paint: {
+        'line-color': '#111111',
+        'line-opacity': 0.6,
+        'line-width': ['interpolate', ['linear'], ['zoom'], PAINT_MIN_ZOOM, 1.5, 18, 2, 20, 3],
+      },
     });
     // Black dashes over a solid white line: bold, and visible on any colour (light or dark).
     const draftLineWidth = ['interpolate', ['linear'], ['zoom'], PAINT_MIN_ZOOM, 2, 18, 3, 20, 4] as ExpressionSpecification;
@@ -309,6 +329,7 @@ export class CanvasMap {
       id: 'draft-line-under',
       type: 'line',
       source: 'draft',
+      filter: ['!=', ['get', 'k'], 'x'],
       minzoom: PAINT_MIN_ZOOM,
       paint: { 'line-color': '#ffffff', 'line-width': draftLineWidth },
     });
@@ -316,6 +337,7 @@ export class CanvasMap {
       id: 'draft-line',
       type: 'line',
       source: 'draft',
+      filter: ['!=', ['get', 'k'], 'x'],
       minzoom: PAINT_MIN_ZOOM,
       paint: { 'line-color': '#111111', 'line-width': draftLineWidth, 'line-dasharray': [1.6, 1.6] },
     });
@@ -545,8 +567,10 @@ export class CanvasMap {
     this.queueRender();
   }
 
+  /** The pixel at a cell, if painted (an erased one is kept only to order updates, as ERASED). */
   getPixel(x: number, y: number): PixelDTO | undefined {
-    return this.chunkFor(x, y)?.get(this.localIndex(x, y));
+    const p = this.chunkFor(x, y)?.get(this.localIndex(x, y));
+    return p && p.color !== ERASED ? p : undefined;
   }
 
   private queueRender() {
@@ -560,6 +584,7 @@ export class CanvasMap {
         const store = this.chunks.get(k);
         if (!store) continue;
         for (const p of store.values()) {
+          if (p.color === ERASED) continue;
           features.push({
             type: 'Feature',
             properties: { c: colorToHex(p.color) },
@@ -626,11 +651,20 @@ export class CanvasMap {
   setDraft(pixels: { x: number; y: number; color: string }[]) {
     this.draft = pixels;
     if (!this.ready) return;
-    const features: GeoJSON.Feature[] = pixels.map((p) => ({
-      type: 'Feature',
-      properties: { c: p.color },
-      geometry: { type: 'Polygon', coordinates: [cellRing(p.x, p.y, this.level)] },
-    }));
+    const features: GeoJSON.Feature[] = [];
+    for (const p of pixels) {
+      const erase = p.color === ERASE;
+      features.push({
+        type: 'Feature',
+        properties: { c: erase ? '#ffffff' : p.color, erase, k: 'cell' },
+        geometry: { type: 'Polygon', coordinates: [cellRing(p.x, p.y, this.level)] },
+      });
+      if (!erase) continue;
+      const at = (fx: number, fy: number) => gridToLngLat(p.x + fx, p.y + fy, this.level);
+      for (const line of [[at(0.28, 0.28), at(0.72, 0.72)], [at(0.72, 0.28), at(0.28, 0.72)]]) {
+        features.push({ type: 'Feature', properties: { k: 'x', erase }, geometry: { type: 'LineString', coordinates: line } });
+      }
+    }
     (this.map.getSource('draft') as GeoJSONSource).setData(fc(features));
   }
 
@@ -638,17 +672,28 @@ export class CanvasMap {
     this.color = hex;
   }
 
+  /** Free draw's tool (Competition always paints). The eyedropper picks instead of painting. */
+  setTool(tool: Tool) {
+    this.tool = tool;
+    this.gesture = null;
+    this.hoverKey = '';
+    if (this.ready) (this.map.getSource('hover') as GeoJSONSource).setData(fc());
+  }
+
   private hoverKey = '';
   private updateHover(cell: Cell | null) {
     if (!this.ready) return;
-    const ok = this.paintable(cell);
-    const key = ok ? `${cell!.x}:${cell!.y}:${this.color}` : '';
-    this.map.getCanvas().style.cursor = ok ? 'pointer' : '';
+    // The eyedropper outlines any pixel close enough to see; painting and erasing, those you can reach.
+    const picking = this.tool === 'pick';
+    const ok = picking ? !!cell && this.map.getZoom() >= LIVE_MIN_ZOOM : this.paintable(cell);
+    const fill = picking ? 'rgba(0,0,0,0)' : this.tool === 'erase' ? '#ffffff' : this.color;
+    const key = ok ? `${cell!.x}:${cell!.y}:${fill}` : '';
+    this.map.getCanvas().style.cursor = picking ? 'crosshair' : ok ? 'pointer' : '';
     if (key === this.hoverKey) return;
     this.hoverKey = key;
     (this.map.getSource('hover') as GeoJSONSource).setData(
       ok
-        ? fc([{ type: 'Feature', properties: { c: this.color }, geometry: { type: 'Polygon', coordinates: [cellRing(cell!.x, cell!.y, this.level)] } }])
+        ? fc([{ type: 'Feature', properties: { c: fill }, geometry: { type: 'Polygon', coordinates: [cellRing(cell!.x, cell!.y, this.level)] } }])
         : fc(),
     );
   }
@@ -691,7 +736,7 @@ export class CanvasMap {
 
   private paintable(cell: Cell | null): cell is Cell {
     return (
-      !!cell && !!this.reach && !this.replaying && this.map.getZoom() >= PAINT_MIN_ZOOM &&
+      !!cell && !!this.reach && !this.replaying && this.tool !== 'pick' && this.map.getZoom() >= PAINT_MIN_ZOOM &&
       Math.abs(cell.x - this.reach.x) <= this.radius && Math.abs(cell.y - this.reach.y) <= this.radius
     );
   }
@@ -706,6 +751,7 @@ export class CanvasMap {
 
     m.on('click', (e) => {
       const cell = this.cellAt(e.lngLat);
+      if (this.tool === 'pick' && !this.replaying && this.ev.onPickCell) return this.ev.onPickCell(cell);
       if (this.paintable(cell)) return; // already painted when pressed
       const area = this.areaAt(e.point);
       if (area && this.ev.onAreaClick) return this.ev.onAreaClick(area);
@@ -727,8 +773,8 @@ export class CanvasMap {
       if (this.gesture) this.dragTo(cell);
       this.updateHover(cell);
       // Areas can be clicked (outside your square, where a click paints).
-      const pointer = this.hasAreas && !this.paintable(cell) && !!this.areaAt(e.point);
-      m.getCanvas().style.cursor = pointer ? 'pointer' : '';
+      const pointer = this.hasAreas && this.tool !== 'pick' && !this.paintable(cell) && !!this.areaAt(e.point);
+      if (pointer) m.getCanvas().style.cursor = 'pointer';
     });
     m.on('mouseout', () => this.updateHover(null));
     window.addEventListener('mouseup', this.endGesture);
@@ -981,6 +1027,10 @@ export class CanvasMap {
     }
     for (let i = this.replayShown; i < count; i++) {
       const [x, y, color] = this.replayEdits[i];
+      if (color === ERASED) {
+        this.replayState.delete(y * 2 ** this.level + x);
+        continue;
+      }
       this.replayState.set(y * 2 ** this.level + x, {
         type: 'Feature',
         properties: { c: colorToHex(color) },

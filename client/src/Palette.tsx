@@ -1,4 +1,5 @@
-import { IconPlus } from './icons';
+import type { Tool } from './canvasMap';
+import { IconEraser, IconPicker, IconPlus } from './icons';
 
 export const PALETTE = [
   '#ffffff', '#d4d7d9', '#898d90', '#1a1a1a',
@@ -24,30 +25,42 @@ function PickerInput({ value, label, onChange }: { value: string; label: string;
 export function Palette({
   color,
   custom,
+  tool,
   onPick,
   onCustom,
+  onTool,
 }: {
   color: string;
   custom: string | null;
+  /** Painting, erasing, or picking a colour off the map. */
+  tool: Tool;
   onPick: (c: string) => void;
   onCustom: (c: string) => void;
+  onTool: (t: Tool) => void;
 }) {
-  const customSelected = custom !== null && color === custom && !PALETTE.includes(custom);
+  const painting = tool === 'paint';
+  const customSelected = painting && custom !== null && color === custom && !PALETTE.includes(custom);
   const light = custom && isLight(custom) ? ' light' : '';
   return (
     <div className="palette" role="radiogroup" aria-label="Color">
       <div className="palette-current">
-        <span className="palette-chip" style={{ background: color }} />
-        <span className="palette-hex">{color.toUpperCase()}</span>
+        {painting ? (
+          <>
+            <span className="palette-chip" style={{ background: color }} />
+            <span className="palette-hex">{color.toUpperCase()}</span>
+          </>
+        ) : (
+          <span className="palette-tool-name">{tool === 'erase' ? 'Eraser' : 'Tap a pixel'}</span>
+        )}
       </div>
       <div className="palette-swatches">
         {PALETTE.map((c) => (
           <button
             key={c}
             role="radio"
-            aria-checked={color === c}
+            aria-checked={painting && color === c}
             aria-label={c}
-            className={`swatch${color === c ? ' selected' : ''}${isLight(c) ? ' light' : ''}`}
+            className={`swatch${painting && color === c ? ' selected' : ''}${isLight(c) ? ' light' : ''}`}
             style={{ background: c }}
             onClick={() => onPick(c)}
           />
@@ -70,6 +83,26 @@ export function Palette({
             <PickerInput value={custom} label="Choose another custom color" onChange={onCustom} />
           </span>
         )}
+        <button
+          role="radio"
+          aria-checked={tool === 'pick'}
+          aria-label="Eyedropper: pick a colour from the map"
+          title="Eyedropper: tap a pixel to paint in its colour (I)"
+          className={`swatch tool${tool === 'pick' ? ' selected' : ''}`}
+          onClick={() => onTool(tool === 'pick' ? 'paint' : 'pick')}
+        >
+          <IconPicker />
+        </button>
+        <button
+          role="radio"
+          aria-checked={tool === 'erase'}
+          aria-label="Eraser: make pixels unpainted again"
+          title="Eraser: make pixels unpainted again (E)"
+          className={`swatch tool${tool === 'erase' ? ' selected' : ''}`}
+          onClick={() => onTool(tool === 'erase' ? 'paint' : 'erase')}
+        >
+          <IconEraser />
+        </button>
       </div>
     </div>
   );

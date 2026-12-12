@@ -30,6 +30,8 @@ export const api = {
   logout: (token: string) => post('/api/logout', {}, token).catch(() => undefined),
   setPassword: (token: string, password: string, current?: string) =>
     post('/api/password', { password, current }, token).then((r) => json<{ ok: true; signedOutOthers: boolean }>(r)),
+  settings: (token: string, settings: { hideName: boolean }) =>
+    post('/api/settings', settings, token).then((r) => json<PlayerStats>(r)),
   me: (token: string) =>
     fetch('/api/me', { headers: { authorization: `Bearer ${token}` } }).then((r) => json<PlayerStats>(r)),
   player: (username: string) =>
@@ -58,8 +60,13 @@ export const api = {
     const q = `canvas=${canvas}&scope=${scope}&period=${period}&w=${w}&s=${s}&e=${e}&n=${n}&have=${have.map(encodeURIComponent).join(',')}`;
     return fetch(`/api/areas?${q}`, { signal }).then((r) => json<AreaMap>(r));
   },
-  chunk: (canvas: CanvasId, cx: number, cy: number, signal?: AbortSignal) =>
-    fetch(`/api/chunks/${canvas}/${cx}/${cy}`, { signal }).then((r) => json<{ pixels: PixelDTO[] }>(r)),
+  /** Painted pixels of a chunk. Signed in, your own pixels keep your name even if you hide it. */
+  chunk: (canvas: CanvasId, cx: number, cy: number, signal?: AbortSignal) => {
+    const token = getToken();
+    return fetch(`/api/chunks/${canvas}/${cx}/${cy}`, { signal, headers: token ? { authorization: `Bearer ${token}` } : {} }).then((r) =>
+      json<{ pixels: PixelDTO[] }>(r),
+    );
+  },
   heat: (canvas: CanvasId, level: number, a: { x0: number; y0: number; x1: number; y1: number }, signal?: AbortSignal) =>
     fetch(`/api/heat?canvas=${canvas}&level=${level}&x0=${a.x0}&y0=${a.y0}&x1=${a.x1}&y1=${a.y1}`, { signal }).then((r) =>
       json<{ level: number; cells: number[] }>(r),

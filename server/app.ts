@@ -7,8 +7,8 @@ import { Store, type Player } from './db.js';
 import { TileRenderer } from './tiles.js';
 import { hashPassword, hashToken, PASSWORD_MIN, Throttle, validPassword, verifyPassword } from './auth.js';
 import { readFileSync } from 'node:fs';
-import { hoodOutline, Neighbourhoods, pointInRings, type Hood, type HoodProvider } from './neighbourhoods.js';
-import { Places, type PlaceProvider, type ShapeProvider } from './places.js';
+import { hoodOutline, Neighbourhoods, pointInRings, TILE_LEVEL as HOOD_TILE_LEVEL, type Hood, type HoodProvider } from './neighbourhoods.js';
+import { Places, PLACE_TILE_LEVEL, type PlaceProvider, type ShapeProvider } from './places.js';
 import { chargesNow, formatWait, nextChargeIn, type StoredCharges } from '../shared/charges.js';
 import {
   CHUNK_SIZE,
@@ -25,6 +25,7 @@ import {
 import {
   BOARD_SCOPES,
   CANVASES,
+  ERASE,
   PERIODS,
   PERIOD_MS,
   TEAM_COLORS,
@@ -80,6 +81,11 @@ export interface AppOptions {
   placeWaitMs?: number;
   /** How long a leaderboard is reused before it is counted again (default 10 s). */
   boardCacheMs?: number;
+  /**
+   * Look up neighbourhood borders ahead of time wherever players have been or painted, and next to
+   * those: a first round soon after start, then one every `everyMs` (off when not given).
+   */
+  prepareBorders?: { everyMs: number; firstAfterMs?: number; pauseMs?: number };
   staticDir?: string;
   /**
    * When hosted behind a provider's proxy, the request header that carries the visitor's real IP
@@ -171,6 +177,7 @@ export function createApp(opts: AppOptions) {
     return {
       ...store.statsById(id),
       charges: { free: chargeView(chargesOf(id, 'free', now), now), battle: chargeView(chargesOf(id, 'battle', now), now) },
+      hideName: store.hidesName(id),
     };
   };
   const backfill = () => {
@@ -184,6 +191,54 @@ export function createApp(opts: AppOptions) {
   const backfillTimers = opts.placeProvider
     ? [setTimeout(backfill, 2000).unref(), setInterval(backfill, BACKFILL_EVERY_MS).unref()]
     : [];
+  // ---- neighbourhood borders, looked up ahead of time ----
+  // Wherever players have been located or have painted (busiest first), then the areas around
+  // those, so the Local tab and its borders are ready before anyone opens them there.
+  let preparing: Promise<number> | null = null;
+  let closing = false;
+  const prepareBorders = (): Promise<number> => {
+    if (preparing) return preparing;
+    const active = store.activeTiles(HOOD_TILE_LEVEL, L, PLACE_TILE_LEVEL);
+    const seen = new Set(active.map((t) => `${t.x}:${t.y}`));
+    const around: { x: number; y: number }[] = [];
+    const last = 2 ** HOOD_TILE_LEVEL - 1;
+    for (const t of active) {
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const x = t.x + dx;
+          const y = t.y + dy;
+          if (x < 0 || y < 0 || x > last || y > last || seen.has(`${x}:${y}`)) continue;
+          seen.add(`${x}:${y}`);
+          around.push({ x, y });
+        }
+      }
+    }
+    const todo = [...active, ...around].slice(0, 600);
+    const started = Date.now();
+    preparing = hoods
+      .prepare(todo, { pauseMs: opts.prepareBorders?.pauseMs, stopped: () => closing })
+      .then((made) => {
+        if (made) {
+          const min = ((Date.now() - started) / 60_000).toFixed(1);
+          console.log(`[neighbourhoods] prepared ${made} area lookup${made === 1 ? '' : 's'} ahead of time (${min} min, ${todo.length} areas checked)`);
+        }
+        return made;
+      })
+      .catch((e) => {
+        console.error('[neighbourhoods] preparing borders failed', e);
+        return 0;
+      })
+      .finally(() => (preparing = null));
+    return preparing;
+  };
+  const prepareTimers =
+    opts.prepareBorders && opts.hoodProvider
+      ? [
+          setTimeout(() => void prepareBorders(), opts.prepareBorders.firstAfterMs ?? 30_000).unref(),
+          setInterval(() => void prepareBorders(), opts.prepareBorders.everyMs).unref(),
+        ]
+      : [];
+
   const tiles = Object.fromEntries(CANVASES.map((c) => [c, new TileRenderer(store, L, c)])) as Record<CanvasId, TileRenderer>;
   const app = express();
   app.use(express.json({ limit: '16kb' }));
@@ -319,6 +374,18 @@ export function createApp(opts: AppOptions) {
     const player = playerOf(req);
     if (!player) return res.status(401).json({ error: 'Unknown player' });
     res.json({ ...ownStats(player.id), hasPassword: store.hasPassword(player.id) });
+  });
+
+  /** Your settings: `hideName` keeps your name off your pixels for everyone else. */
+  app.post('/api/settings', (req, res) => {
+    const player = playerOf(req);
+    if (!player) return res.status(401).json({ error: 'Unknown player' });
+    const hideName = req.body?.hideName;
+    if (typeof hideName !== 'boolean') return res.status(400).json({ error: 'Nothing to change.' });
+    store.setHideName(player.id, hideName);
+    const stats = ownStats(player.id);
+    io.to(`p:${player.id}`).emit('me', stats); // your other devices
+    res.json({ ...stats, hasPassword: store.hasPassword(player.id) });
   });
 
   app.get('/api/players/:username', (req, res) => {
@@ -596,7 +663,9 @@ export function createApp(opts: AppOptions) {
     }
     const x0 = cx * CHUNK_SIZE;
     const y0 = cy * CHUNK_SIZE;
-    res.json({ cx, cy, pixels: store.region(canvas, x0, y0, x0 + CHUNK_SIZE - 1, y0 + CHUNK_SIZE - 1) });
+    // Names of players who hide them are left out (except your own, when you are signed in).
+    const viewer = playerOf(req)?.id ?? 0;
+    res.json({ cx, cy, pixels: store.regionSeenBy(canvas, x0, y0, x0 + CHUNK_SIZE - 1, y0 + CHUNK_SIZE - 1, viewer) });
   });
 
   /** Edit history of a rectangle for time-lapse replay (most recent EDIT_REPLAY_LIMIT edits). */
@@ -763,10 +832,18 @@ export function createApp(opts: AppOptions) {
     };
     /** After pixels changed: live updates, tiles, boards, and the counters of everyone involved. */
     const announce = (canvas: CanvasId, pixels: PixelDTO[], prevOwners: Iterable<number | null>, stats: PlayerStats) => {
+      // A player who hides their name: everyone else gets their pixels without it, their own devices with it.
+      const hidden = stats.hideName === true;
+      const mine = `p:${player.id}`;
       for (const pixel of pixels) {
         tiles[canvas].invalidate(pixel.x, pixel.y);
         const { cx, cy } = chunkOf(pixel);
-        io.to(`c:${canvas}:${chunkKey(cx, cy)}`).emit('pixel', { canvas, pixel });
+        const room = `c:${canvas}:${chunkKey(cx, cy)}`;
+        if (!hidden || pixel.owner === null) io.to(room).emit('pixel', { canvas, pixel });
+        else {
+          io.to(room).except(mine).emit('pixel', { canvas, pixel: { ...pixel, owner: null } });
+          io.to(mine).emit('pixel', { canvas, pixel });
+        }
       }
       scheduleLeaderboard(canvas);
       scheduleOverview(canvas);
@@ -813,13 +890,16 @@ export function createApp(opts: AppOptions) {
       const list = msg?.pixels;
       if (!Array.isArray(list) || list.length === 0) return reply({ ok: false, error: 'Nothing to paint.' });
       if (list.length > maxBatch) return reply({ ok: false, error: `At most ${maxBatch} pixels at once.` });
-      const wanted = new Map<string, { x: number; y: number; color: number }>(); // later entries win
+      // color null: erase (Free draw only). Later entries for the same pixel win.
+      const wanted = new Map<string, { x: number; y: number; color: number | null }>();
       for (const item of list as { x?: unknown; y?: unknown; color?: unknown }[]) {
         const x = Number(item?.x);
         const y = Number(item?.y);
         if (!isCellInt(x) || !isCellInt(y)) return reply({ ok: false, error: 'Invalid pixel.' });
-        const color = canvas === 'battle' ? TEAM_COLORS[player.team] : parseColor(item?.color);
-        if (color === null) return reply({ ok: false, error: 'Invalid color.' });
+        const erase = item?.color === ERASE;
+        if (erase && canvas !== 'free') return reply({ ok: false, error: 'The eraser is for Free draw.' });
+        const color = erase ? null : canvas === 'battle' ? TEAM_COLORS[player.team] : parseColor(item?.color);
+        if (color === null && !erase) return reply({ ok: false, error: 'Invalid color.' });
         const key = `${x}:${y}`;
         wanted.delete(key);
         wanted.set(key, { x, y, color });
@@ -843,7 +923,8 @@ export function createApp(opts: AppOptions) {
           failed.push({ x, y, error: outOfPaint });
           continue;
         }
-        const { pixel, prevOwnerId, changed } = store.paint(canvas, x, y, color, player.id, places.cached(x, y));
+        const { pixel, prevOwnerId, changed } =
+          color === null ? store.erase(canvas, x, y, player.id) : store.paint(canvas, x, y, color, player.id, places.cached(x, y));
         pixels.push(pixel);
         if (!changed) continue;
         count--;
@@ -863,6 +944,8 @@ export function createApp(opts: AppOptions) {
     http,
     io,
     store,
+    /** One round of looking up borders ahead of time (see prepareBorders): how many lookups it made. */
+    prepareBorders,
     listen: () =>
       new Promise<number>((res) => {
         http.listen(opts.port, () => {
@@ -872,7 +955,8 @@ export function createApp(opts: AppOptions) {
       }),
     close: () =>
       new Promise<void>((res) => {
-        for (const t of [...lbTimers.values(), ...overviewTimers.values(), ...backfillTimers]) clearTimeout(t);
+        closing = true;
+        for (const t of [...lbTimers.values(), ...overviewTimers.values(), ...backfillTimers, ...prepareTimers]) clearTimeout(t);
         io.close();
         http.close(() => {
           store.close();

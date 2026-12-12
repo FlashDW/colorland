@@ -22,6 +22,15 @@ Ctrl+Z on a computer), **Delete** (tap twice) and **Paint**, which puts the draf
 charge per pixel that changes. Pixels it has no paint for yet, or that are outside your square now,
 stay in the draft for later. In **Competition**, a tap or drag paints straight away.
 
+Free draw's palette also has an **eraser** (makes pixels unpainted again, so the map shows through;
+it uses paint like painting does, and works on anyone's pixels inside your square) and an
+**eyedropper** (tap any pixel on the map to paint in its colour). On a computer, B, E and I switch
+between brush, eraser and eyedropper.
+
+Your pixels show your name to anyone who taps them. To keep others from telling which pixels are
+yours (around your home, say), turn on **Hide my name on my pixels** in your profile: other players
+then see your pixels without a name, while you still see yours. Leaderboards still list you.
+
 To move the map, drag from outside the square (or use two fingers). The refresh button at the bottom
 right asks your device for a fresh location, for when your square hasn't caught up with where you
 are. Zoomed out, a heat map shows where people have been painting.
@@ -35,8 +44,9 @@ neither, the area within about 13 km. Cities come from OpenStreetMap too, and co
 the map shows the borders of every neighbourhood, city or country (whichever tab is open): tap one
 to see its leaderboard. In **Competition**, each area is filled with the colour of the team that owns
 more of its pixels over the chosen time frame. Neighbourhood borders come from a free, shared map
-server, so the first look at a new place can take a minute or two (the panel says when it is still
-loading); after that they are kept and appear at once. The
+server, so the first look at a brand-new place can take a minute or two (the panel says when it is
+still loading); the server looks them up ahead of time wherever players have been or painted, and
+after that they are kept and appear at once. The
 **time-lapse** button replays how the area on screen was painted. Accounts have a username and
 password, so you can log in on several devices.
 
@@ -140,9 +150,10 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
 - **Launchers** (`scripts/launch.mjs`): rebuild the client only when its files changed, start or
   share the production server (`--local-tools`) on port 5173, and for phones run a Cloudflare quick
   tunnel and print its QR code.
-- **Storage** (`server/db.ts`): `players` (scrypt-hashed passwords, team), `sessions` (one per
+- **Storage** (`server/db.ts`): `players` (scrypt-hashed passwords, team, whether they hide their name
+  on their pixels), `sessions` (one per
   device), `pixels` and `edits` per canvas (unpainted pixels are implicitly white; edits are the
-  time-lapse history), `ownership` (pixels owned per player per canvas, updated in the same transaction
+  time-lapse history; an erased pixel is an edit of colour -1), `ownership` (pixels owned per player per canvas, updated in the same transaction
   as each edit), `charges` (paint charges per player per canvas: the count at a moment, so the ones
   that came back since are worked out on the next paint; `shared/charges.ts`). Older databases are
   upgraded automatically on start. `REACH_RADIUS` (default 5, an 11×11 block), `PAINT_CHARGES`
@@ -156,7 +167,10 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
   answering fastest; a busy server rests for 5, 15, then 45 s while the others carry on. Map views
   ask for the areas nearest the middle first, at most four at a time, and the areas around each
   player are looked up in the background as soon as their location arrives, so their own
-  surroundings are usually ready before they open the map. A city or town is used only where it
+  surroundings are usually ready before they open the map. Borders are also prepared ahead of time:
+  half a minute after the server starts and every six hours, it goes through every lookup area where
+  players have painted or been located (busiest first), then the areas next to those, one lookup at a
+  time and only while nothing else is being looked up (`PREPARE_BORDERS=off` stops this). A city or town is used only where it
   has no neighbourhoods of its own. A failed area waits from one minute up to 30 minutes before it
   is asked about again. Set `NEIGHBOURHOODS=off` to disable lookups; `OVERPASS_URL` (one URL or a
   comma-separated list) replaces the public servers. All SQL lives in one class to ease a move to

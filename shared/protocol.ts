@@ -7,10 +7,17 @@ export type Team = 'red' | 'blue';
 export const TEAM_COLORS: Record<Team, number> = { red: 0xe53935, blue: 0x1e6fe5 };
 export const TEAM_NAMES: Record<Team, string> = { red: 'Red', blue: 'Blue' };
 
+/** A pixel's colour in live updates and the time-lapse when it has been erased (unpainted again). */
+export const ERASED = -1;
+/** The "colour" of an eraser stroke in a Free-draw draft. */
+export const ERASE = 'erase';
+
 export interface PixelDTO {
   x: number;
   y: number;
+  /** 0xRRGGBB, or ERASED. */
   color: number;
+  /** Who painted it; null when they hide their name (or it has been erased). */
   owner: string | null;
   team?: Team | null;
   t: number;
@@ -40,6 +47,8 @@ export interface PlayerStats {
   hasPassword?: boolean;
   /** Your paint charges on each canvas. Only present for your own account. */
   charges?: Record<CanvasId, Charges>;
+  /** Other players see your pixels without your name. Only present for your own account. */
+  hideName?: boolean;
 }
 
 export interface LeaderboardEntry {
@@ -157,7 +166,7 @@ export type PaintResult =
   | { ok: true; changed: boolean; pixel: PixelDTO; stats: PlayerStats }
   | { ok: false; error: string; /** Set when you are out of paint. */ charges?: Charges };
 
-/** One pixel of a draft being painted (colour as '#rrggbb'). */
+/** One pixel of a draft being painted (colour as '#rrggbb', or ERASE to make it unpainted again). */
 export interface DraftPixel {
   x: number;
   y: number;

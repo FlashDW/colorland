@@ -12,7 +12,7 @@ import { TileRenderer } from '../server/tiles.js';
 import { assembleRings, hoodOutline, makeHood, Neighbourhoods, overpassProvider, parseOverpass, pointInRings, TooBigError, type Hood } from '../server/neighbourhoods.js';
 import { createServer, get } from 'node:http';
 import { lngLatToCell, gridToLngLat, isWithinReach } from '../shared/grid.js';
-import { TEAM_COLORS, type Leaderboard, type LocationStatus, type PaintManyResult, type PaintResult, type PixelDTO } from '../shared/protocol.js';
+import { ERASED, TEAM_COLORS, type Leaderboard, type LocationStatus, type PaintManyResult, type PaintResult, type PixelDTO, type PlayerStats } from '../shared/protocol.js';
 
 const LEVEL = 21;
 const dir = mkdtempSync(join(tmpdir(), 'colorland-'));
@@ -493,6 +493,162 @@ test('a draft is painted in one go: each pixel checked and charged like a single
     assert.ok(battle.ok && battle.changed === 1);
     assert.equal(battle.ok && battle.pixels[0].color, TEAM_COLORS[body.team as 'red' | 'blue']);
   } finally {
+    sockets.forEach((s) => s.close());
+    await app.close();
+    await start();
+  }
+});
+
+test('a player can hide their name from their pixels; they still see it themselves', async () => {
+  const { body } = await register('shy');
+  const s = await joinGame(body.token);
+  const other = await joinGame(bob);
+  const own2 = await joinGame(body.token); // the same player on a second device
+  const P = { lat: 48.87, lng: 2.37 };
+  const c = lngLatToCell(P.lng, P.lat, LEVEL);
+  const key = `${Math.floor(c.x / 256)}:${Math.floor(c.y / 256)}`;
+  for (const w of [other, own2]) w.emit('subscribe', { canvas: 'free', keys: [key] });
+  await new Promise((r) => setTimeout(r, 50));
+  await locate(s, P.lat, P.lng);
+  const chunkAs = async (token?: string) =>
+    (await (await fetch(`${url}/api/chunks/free/${Math.floor(c.x / 256)}/${Math.floor(c.y / 256)}`, {
+      headers: token ? { authorization: `Bearer ${token}` } : {},
+    })).json()).pixels.find((p: PixelDTO) => p.x === c.x && p.y === c.y) as PixelDTO | undefined;
+  const settings = (hideName: unknown, token = body.token) => post('/api/settings', { hideName }, token);
+
+  assert.ok((await paint(s, c.x, c.y, '#123456')).ok);
+  assert.equal((await chunkAs())?.owner, 'shy', 'shown by default');
+  const me = await (await fetch(`${url}/api/me`, { headers: { authorization: `Bearer ${body.token}` } })).json();
+  assert.equal(me.hideName, false);
+
+  assert.equal((await settings('yes')).status, 400);
+  assert.equal((await settings(true, 'nope')).status, 401);
+  const devices = new Promise<PlayerStats>((res) => own2.once('me', res));
+  const on = await settings(true);
+  assert.equal(on.status, 200);
+  assert.equal(on.body.hideName, true);
+  assert.equal((await devices).hideName, true, 'your other devices hear about it');
+  assert.equal((await chunkAs())?.owner, null, 'hidden from visitors');
+  assert.equal((await chunkAs(bob))?.owner, null, 'hidden from other players');
+  assert.equal((await chunkAs(body.token))?.owner, 'shy', 'but not from yourself');
+
+  // Live updates: others get the pixel without the name, your own devices with it.
+  const seenByOther = new Promise<PixelDTO>((res) => other.once('pixel', ({ pixel }: { pixel: PixelDTO }) => res(pixel)));
+  const seenByOwn = new Promise<PixelDTO>((res) => own2.once('pixel', ({ pixel }: { pixel: PixelDTO }) => res(pixel)));
+  const r = await paint(s, c.x + 1, c.y, '#123456');
+  assert.ok(r.ok && r.pixel.owner === 'shy', 'the painter is told their own name');
+  assert.equal((await seenByOther).owner, null);
+  assert.equal((await seenByOwn).owner, 'shy');
+  // Leaderboards still count (and name) them.
+  assert.ok((await board('canvas=free&scope=world&period=all')).entries.some((e) => e.username === 'shy'));
+
+  assert.equal((await settings(false)).body.hideName, false);
+  assert.equal((await chunkAs())?.owner, 'shy', 'shown again');
+});
+
+test('the eraser makes pixels unpainted again, in Free draw only, and costs paint like painting', async () => {
+  const { body } = await register('eraser');
+  const s = await joinGame(body.token);
+  const P = { lat: 48.875, lng: 2.375 };
+  const c = lngLatToCell(P.lng, P.lat, LEVEL);
+  await locate(s, P.lat, P.lng);
+  const many = (pixels: object[], canvas = 'free') => s.emitWithAck('paintMany', { canvas, pixels }) as Promise<PaintManyResult>;
+  const chunkHere = async () =>
+    (await (await fetch(`${url}/api/chunks/free/${Math.floor(c.x / 256)}/${Math.floor(c.y / 256)}`)).json()).pixels.filter(
+      (p: PixelDTO) => p.y === c.y && Math.abs(p.x - c.x) <= 3,
+    ) as PixelDTO[];
+  // Bob paints one, we paint one.
+  const b = await joinGame(bob);
+  await locate(b, P.lat, P.lng);
+  assert.ok((await paint(b, c.x, c.y, '#00ff00')).ok);
+  assert.ok((await paint(s, c.x + 1, c.y, '#0000ff')).ok);
+  const bobBefore = (await stats('bob')).free.owned;
+  const watcher = await joinGame(alice);
+  watcher.emit('subscribe', { canvas: 'free', keys: [`${Math.floor(c.x / 256)}:${Math.floor(c.y / 256)}`] });
+  await new Promise((r) => setTimeout(r, 50));
+  const live: PixelDTO[] = [];
+  watcher.on('pixel', ({ pixel }: { pixel: PixelDTO }) => live.push(pixel));
+
+  const r = await many([
+    { x: c.x, y: c.y, color: 'erase' }, // bob's
+    { x: c.x + 1, y: c.y, color: 'erase' }, // ours
+    { x: c.x + 2, y: c.y, color: 'erase' }, // never painted: nothing to do, free
+  ]);
+  assert.ok(r.ok);
+  if (!r.ok) return;
+  assert.equal(r.changed, 2);
+  assert.deepEqual(r.pixels.map((p) => [p.x - c.x, p.color, p.owner]), [[0, ERASED, null], [1, ERASED, null], [2, ERASED, null]]);
+  assert.deepEqual(await chunkHere(), [], 'both are unpainted again');
+  assert.equal((await stats('bob')).free.owned, bobBefore - 1, 'bob no longer owns it');
+  assert.equal(r.stats.free.owned, 0);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.deepEqual(live.map((p) => [p.x - c.x, p.color]).sort(), [[0, ERASED], [1, ERASED]], 'others see it go');
+  // The time-lapse records the erasures.
+  const q = `canvas=free&x0=${c.x}&y0=${c.y}&x1=${c.x + 2}&y1=${c.y}`;
+  const { edits } = await (await fetch(`${url}/api/edits?${q}`)).json();
+  assert.deepEqual(edits.map((e: number[]) => [e[0] - c.x, e[2]]), [[0, 0x00ff00], [1, 0x0000ff], [0, ERASED], [1, ERASED]]);
+  // Not on the competition canvas.
+  const battle = await many([{ x: c.x, y: c.y, color: 'erase' }], 'battle');
+  assert.ok(!battle.ok && /Free draw/.test(battle.error));
+  // Painting there again works as before.
+  assert.ok((await paint(s, c.x, c.y, '#ff0000')).ok);
+  assert.equal((await chunkHere()).length, 1);
+});
+
+test('neighbourhood borders are looked up ahead of time where players have been or painted, and around there', async () => {
+  sockets.forEach((s) => s.close());
+  await app.close();
+  const asked: { south: number; west: number; north: number; east: number }[] = [];
+  let release: () => void = () => {};
+  let hold = false;
+  const provider = async (b: (typeof asked)[number]): Promise<Hood[]> => {
+    asked.push(b);
+    if (hold) await new Promise<void>((r) => (release = r));
+    return [];
+  };
+  await start({ ...baseOpts, dbPath: join(dir, 'prepare.db'), hoodProvider: provider, prepareBorders: { everyMs: 3600_000, firstAfterMs: 3600_000, pauseMs: 1 } });
+  try {
+    // Someone painted in Lyon (straight into the store: arriving would look up the surroundings
+    // at once, and this test is about the background rounds); someone else was located in
+    // Marseille (a ~1 km place tile there).
+    const { body } = await register('lyonnais');
+    const s = await joinGame(body.token);
+    const LYON = { lat: 45.76, lng: 4.835 };
+    const c = lngLatToCell(LYON.lng, LYON.lat, LEVEL);
+    app.store.paint('free', c.x, c.y, 0xff0000, app.store.playerByName('lyonnais')!.id);
+    const m = lngLatToCell(5.37, 43.3, 15);
+    app.store.savePlaceTile(`15:${m.x}:${m.y}`, { city: 0, country: 0 }, { x0: 0, y0: 0, x1: -1, y1: -1 });
+    const holds = (b: (typeof asked)[number], lng: number, lat: number) => b.west <= lng && lng <= b.east && b.south <= lat && lat <= b.north;
+
+    const made = await app.prepareBorders();
+    assert.ok(made >= 2, `looked up ${made}`);
+    assert.ok(asked.some((b) => holds(b, LYON.lng, LYON.lat)), 'where someone painted');
+    assert.ok(asked.some((b) => holds(b, 5.37, 43.3)), 'where someone was');
+    assert.ok(asked.length <= 18, 'both places and the areas around them: at most 2 × 9');
+    const lyonFirst = asked.findIndex((b) => holds(b, LYON.lng, LYON.lat));
+    assert.ok(lyonFirst <= 1, 'the busiest places first, before their surroundings');
+    assert.equal(await app.prepareBorders(), 0, 'a second round finds nothing left to do');
+
+    // A round waits while players' own lookups are running.
+    asked.length = 0;
+    hold = true;
+    await locate(s, 47.2184, -1.5536); // Nantes: arriving starts lookups of its own
+    await new Promise((r) => setTimeout(r, 50));
+    assert.ok(asked.length > 0);
+    const before = asked.length;
+    const round = app.prepareBorders();
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(asked.length, before, 'nothing new while those run');
+    hold = false;
+    for (let i = 0; i < 40 && asked.length < 30; i++) {
+      release();
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    release();
+    await round;
+  } finally {
+    hold = false;
+    release();
     sockets.forEach((s) => s.close());
     await app.close();
     await start();

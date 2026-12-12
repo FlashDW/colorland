@@ -1,4 +1,4 @@
-import type { DraftPixel } from '../../shared/protocol';
+import { ERASE, type DraftPixel } from '../../shared/protocol';
 
 /** One pixel's change within an undo step: what the draft had there before, and after. */
 interface Change {
@@ -15,8 +15,8 @@ const MAX_STEPS = 300;
 export const draftKey = (x: number, y: number) => `${x}:${y}`;
 
 /**
- * Your Free-draw draft: pixels you have placed but not painted yet, saved on this device, with
- * undo. Each tap or drag is one undo step.
+ * Your Free-draw draft: pixels you have placed but not painted yet (a colour, or ERASE to make a
+ * painted pixel unpainted), saved on this device, with undo. Each tap or drag is one undo step.
  */
 export class Draft {
   private pixels = new Map<string, DraftPixel>();
@@ -28,7 +28,7 @@ export class Draft {
     try {
       const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? 'null') as { pixels?: DraftPixel[]; steps?: Change[][] } | null;
       const valid = (p: DraftPixel | null): p is DraftPixel =>
-        !!p && Number.isInteger(p.x) && Number.isInteger(p.y) && /^#[0-9a-f]{6}$/i.test(p.color);
+        !!p && Number.isInteger(p.x) && Number.isInteger(p.y) && (p.color === ERASE || /^#[0-9a-f]{6}$/i.test(p.color));
       for (const p of saved?.pixels ?? []) if (valid(p)) d.pixels.set(draftKey(p.x, p.y), p);
       d.steps = (saved?.steps ?? []).filter((s) => Array.isArray(s) && s.length);
     } catch {

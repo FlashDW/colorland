@@ -4,6 +4,8 @@ import { cellSizeMeters, colorToHex, gridToLngLat, lngLatToCell, type Cell } fro
 import {
   BOARD_SCOPES,
   CANVASES,
+  ERASE,
+  ERASED,
   PERIODS,
   type AreaMap,
   type AreaScope,
@@ -23,7 +25,7 @@ import {
   type ServerConfig,
 } from '../../shared/protocol';
 import { api, clearToken, getToken, setToken } from './api';
-import { CanvasMap, LIVE_MIN_ZOOM, PAINT_MIN_ZOOM, type AreaProps } from './canvasMap';
+import { CanvasMap, LIVE_MIN_ZOOM, PAINT_MIN_ZOOM, type AreaProps, type Tool } from './canvasMap';
 import countriesUrl from '../../shared/countries.json?url';
 import { chargesNow, formatWait, nextChargeIn } from '../../shared/charges';
 import { ChargeMeter, toLocalCharges, type LocalCharges } from './Charges';
@@ -32,7 +34,7 @@ import { Draft, draftKey } from './draft';
 import { DraftBar } from './DraftBar';
 import { IconBoard, IconClose, IconLocate, IconPause, IconPlay, IconRefresh, IconReplay, Logo } from './icons';
 import { Onboarding } from './Onboarding';
-import { Palette } from './Palette';
+import { Palette, PALETTE } from './Palette';
 import { CANVAS_NAMES, LeaderboardPanel, ProfilePanel, TeamScore, type BoardState } from './Panels';
 import { useLocation, type GeoState } from './useLocation';
 
@@ -130,6 +132,8 @@ export function App() {
   const [connected, setConnected] = useState(false);
   const [color, setColor] = useState(() => localStorage.getItem(COLOR_KEY) ?? '#e53935');
   const [custom, setCustom] = useState<string | null>(() => localStorage.getItem(CUSTOM_KEY));
+  /** Free draw's tool: paint, erase, or pick a colour off the map. */
+  const [tool, setTool] = useState<Tool>('paint');
   const [panel, setPanel] = useState<Panel>(null);
   const [toast, setToast] = useState<Toast | null>(null);
   const [zoom, setZoom] = useState(2);
@@ -156,8 +160,8 @@ export function App() {
   const flewHome = useRef(false);
 
   // Latest values for map callbacks.
-  const live = useRef({ reach, paintColor, me, geo, reachError, canvas, replay });
-  live.current = { reach, paintColor, me, geo, reachError, canvas, replay };
+  const live = useRef({ reach, paintColor, me, geo, reachError, canvas, replay, tool });
+  live.current = { reach, paintColor, me, geo, reachError, canvas, replay, tool };
 
   const say = useCallback((text: string, tone: Toast['tone'] = 'info') => setToast({ id: Date.now(), text, tone }), []);
 
@@ -273,6 +277,8 @@ export function App() {
 
   useEffect(() => localStorage.setItem(COLOR_KEY, color), [color]);
   useEffect(() => cm.current?.setColor(paintColor), [paintColor]);
+  // The eraser and eyedropper are Free draw's (Competition always paints in your team colour).
+  useEffect(() => cm.current?.setTool(canvas === 'free' ? tool : 'paint'), [tool, canvas, config]);
   useEffect(() => localStorage.setItem(SCOPE_KEY, scope), [scope]);
   useEffect(() => localStorage.setItem(PERIOD_KEY, period), [period]);
   useEffect(() => {
@@ -294,6 +300,7 @@ export function App() {
         },
         onCellClick: (cell, z) => handleCellClick(cell, z),
         onAreaClick: (id) => handleAreaClick(id),
+        onPickCell: (cell) => pickCell(cell),
         onMoveEnd: () => setMapMoves((n) => n + 1),
         onPaintCell: (cell, dragging, stroke) => paintCell(cell, dragging, stroke),
       },
@@ -443,10 +450,18 @@ export function App() {
   }, []);
   // Ctrl+Z (⌘Z) takes back the last change to the draft.
   useEffect(() => {
+    // And single keys pick a tool: B brush, E eraser, I eyedropper; Esc stops picking.
     const onKey = (e: KeyboardEvent) => {
-      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== 'z') return;
-      if (live.current.canvas !== 'free' || live.current.replay || sendingRef.current) return;
+      if (live.current.canvas !== 'free' || live.current.replay) return;
       if ((e.target as HTMLElement | null)?.closest?.('input, textarea, select, [contenteditable]')) return;
+      const k = e.key.toLowerCase();
+      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        const next = ({ b: 'paint', e: 'erase', i: 'pick' } as Record<string, Tool | undefined>)[k];
+        if (next) setTool(next);
+        else if (k === 'escape' && live.current.tool === 'pick') setTool('paint');
+        return;
+      }
+      if (e.shiftKey || e.altKey || k !== 'z' || sendingRef.current) return;
       e.preventDefault();
       if (draft.current.undo()) bumpDraft();
     };
@@ -678,7 +693,9 @@ export function App() {
     }
     if (!inReach) {
       const p = m.getPixel(cell.x, cell.y);
-      const who = p?.owner ? (canvas === 'battle' && p.team ? `Team ${TEAM_NAMES[p.team]} · ${p.owner}` : `Painted by ${p.owner}`) : '';
+      // A painted pixel without a name: its painter hides it.
+      const name = p ? p.owner ?? 'name hidden' : '';
+      const who = p ? (canvas === 'battle' && p.team ? `Team ${TEAM_NAMES[p.team]} · ${name}` : p.owner ? `Painted by ${name}` : 'Painter’s name hidden') : '';
       say(`${who ? who + '. ' : ''}Out of reach — you can paint the squares inside the outline.`);
       return;
     }
@@ -736,10 +753,11 @@ export function App() {
       d.begin();
       lastStroke.current = stroke;
     }
-    // Already yours in this colour: painting it would change nothing, so it leaves the draft.
+    // Nothing would change (already yours in this colour, or nothing there to erase): it leaves the draft.
     const real = m.getPixel(cell.x, cell.y);
-    const same = !!real && real.color === parseInt(paintColor.slice(1), 16) && real.owner === me?.username;
-    const r = d.set(cell.x, cell.y, same ? null : paintColor);
+    const erasing = live.current.tool === 'erase';
+    const same = erasing ? !real : !!real && real.color === parseInt(paintColor.slice(1), 16) && real.owner === me?.username;
+    const r = d.set(cell.x, cell.y, same ? null : erasing ? ERASE : paintColor);
     if (r === 'full') {
       if (newStroke || stroke < 0) say(`Your draft is full (${d.size.toLocaleString()} pixels). Paint it or delete some first.`, 'error');
       return;
@@ -751,6 +769,31 @@ export function App() {
       localStorage.setItem(DRAFT_HINT_KEY, '1');
       say('Drafted. Add as many pixels as you like, then press Paint to put them on the map.');
     }
+  }
+
+  /** The eyedropper: paint in the colour of this pixel (your draft's, else the painted one). */
+  function pickCell(cell: Cell) {
+    const m = cm.current;
+    if (!m) return;
+    const drafted = draft.current.list().find((p) => p.x === cell.x && p.y === cell.y && p.color !== ERASE);
+    const real = m.getPixel(cell.x, cell.y);
+    const hex = drafted?.color ?? (real ? colorToHex(real.color) : null);
+    if (!hex) {
+      return say(m.map.getZoom() < LIVE_MIN_ZOOM ? 'Zoom in to pick a colour from a pixel.' : 'That pixel isn’t painted. Tap a painted one.');
+    }
+    chooseColor(hex.toLowerCase());
+    m.flash(cell);
+    say(`Picked ${hex.toUpperCase()}.`, 'ok');
+  }
+
+  /** Paint in this colour (a colour not in the palette becomes your custom colour). */
+  function chooseColor(c: string) {
+    if (!PALETTE.includes(c) && c !== custom) {
+      setCustom(c);
+      localStorage.setItem(CUSTOM_KEY, c);
+    }
+    setColor(c);
+    setTool('paint');
   }
 
   const undoDraft = () => {
@@ -795,7 +838,8 @@ export function App() {
     const before = new Map<string, PixelDTO | undefined>();
     for (const p of here) {
       before.set(draftKey(p.x, p.y), m.getPixel(p.x, p.y));
-      m.applyPixel({ x: p.x, y: p.y, color: parseInt(p.color.slice(1), 16), owner: me?.username ?? null, t: 0 }, true);
+      const color = p.color === ERASE ? ERASED : parseInt(p.color.slice(1), 16);
+      m.applyPixel({ x: p.x, y: p.y, color, owner: color === ERASED ? null : me?.username ?? null, t: 0 }, true);
     }
     const undoShown = (keys: Iterable<string>) => {
       if (live.current.canvas !== 'free') return; // the map shows the other canvas now
@@ -827,7 +871,17 @@ export function App() {
       d.remove(res.pixels.map((p) => draftKey(p.x, p.y)));
       bumpDraft();
       const n = res.changed;
-      const head = n ? `Painted ${n.toLocaleString()} pixel${n === 1 ? '' : 's'}.` : 'Nothing new to paint.';
+      // Erased: pixels that were painted before and are gone now.
+      const erased = res.pixels.filter((p) => p.color === ERASED && before.get(draftKey(p.x, p.y))).length;
+      const painted = n - erased;
+      const plural = (k: number) => `${k.toLocaleString()} pixel${k === 1 ? '' : 's'}`;
+      const head = !n
+        ? 'Nothing new to paint.'
+        : painted && erased
+          ? `Painted ${plural(painted)} and erased ${erased.toLocaleString()}.`
+          : painted
+            ? `Painted ${plural(painted)}.`
+            : `Erased ${plural(erased)}.`;
       if (!d.size) return say(head, 'ok');
       const wait = res.failed.map((f) => /Out of paint\. One more in (\d+:\d\d)/.exec(f.error)?.[1]).find(Boolean);
       const outside = away > 0 || res.failed.some((f) => !/Out of paint/.test(f.error));
@@ -1035,11 +1089,14 @@ export function App() {
             <Palette
               color={color}
               custom={custom}
-              onPick={setColor}
+              tool={tool}
+              onTool={setTool}
+              onPick={chooseColor}
               onCustom={(c) => {
                 setCustom(c);
                 localStorage.setItem(CUSTOM_KEY, c);
                 setColor(c);
+                setTool('paint');
               }}
             />
           </>
@@ -1086,6 +1143,10 @@ export function App() {
           onClose={() => setPanel(null)}
           onSignOut={signOut}
           onPasswordSet={() => setMe((m) => m && { ...m, hasPassword: true })}
+          onSettings={(m) => {
+            setMe((prev) => ({ ...m, hasPassword: m.hasPassword ?? prev?.hasPassword }));
+            say(m.hideName ? 'Your name is now hidden on your pixels.' : 'Your name shows on your pixels again.', 'ok');
+          }}
         />
       )}
 

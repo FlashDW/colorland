@@ -43,3 +43,9 @@ export const IconTrash = () => (
 export const IconRefresh = () => (
   <svg {...base}><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8" /><path d="M4 3v5h5" /><path d="M4 13a8 8 0 0 0 14.3 4.9L20 16" /><path d="M20 21v-5h-5" /></svg>
 );
+export const IconEraser = () => (
+  <svg {...base} width={18} height={18}><path d="M8.5 19.5h11" /><path d="M4.6 14.6l9.2-9.2a2 2 0 0 1 2.8 0l2.8 2.8a2 2 0 0 1 0 2.8l-7.9 7.9a2 2 0 0 1-1.4.6H8.5a2 2 0 0 1-1.4-.6l-2.5-2.5a1.3 1.3 0 0 1 0-1.8z" /><path d="M9.5 9.7l5.6 5.6" /></svg>
+);
+export const IconPicker = () => (
+  <svg {...base} width={18} height={18}><path d="M14.5 6.5l3 3" /><path d="M16.8 3.4a2.1 2.1 0 0 1 3 3l-2.3 2.3-3-3z" /><path d="M14.5 6.5L5.6 15.4a2 2 0 0 0-.5.9L4.3 19.7l3.4-.8a2 2 0 0 0 .9-.5l8.9-8.9" /></svg>
+);

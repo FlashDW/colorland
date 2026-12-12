@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { hashToken, newToken } from './auth.js';
+import { ERASED } from '../shared/protocol.js';
 import type {
   CanvasId,
   CanvasStats,
@@ -47,7 +48,9 @@ const SCHEMA = `
     username      TEXT NOT NULL UNIQUE COLLATE NOCASE,
     password_hash TEXT,
     team          TEXT NOT NULL CHECK (team IN ('red', 'blue')),
-    created_at    INTEGER NOT NULL
+    created_at    INTEGER NOT NULL,
+    -- 1: other players see this player's pixels without their name.
+    hide_name     INTEGER NOT NULL DEFAULT 0
   );
   -- One row per signed-in device. 'token' holds the SHA-256 of the device's token, never the token.
   CREATE TABLE IF NOT EXISTS sessions (
@@ -69,7 +72,7 @@ const SCHEMA = `
     country    INTEGER,
     PRIMARY KEY (canvas, x, y)
   ) WITHOUT ROWID;
-  -- Append-only history of every successful edit (used for time-lapse replay).
+  -- Append-only history of every successful edit (used for time-lapse replay). color -1: erased.
   CREATE TABLE IF NOT EXISTS edits (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     canvas     TEXT NOT NULL,
@@ -189,6 +192,14 @@ export class Store {
       region: p(`SELECT p.x, p.y, p.color, pl.username AS owner, pl.team AS team, p.updated_at AS t
                  FROM pixels p JOIN players pl ON pl.id = p.owner_id
                  WHERE p.canvas = ? AND p.x BETWEEN ? AND ? AND p.y BETWEEN ? AND ?`),
+      // The same, as one player sees them: without the names of players who hide them (but their own).
+      regionSeen: p(`SELECT p.x, p.y, p.color, CASE WHEN pl.hide_name = 0 OR pl.id = ? THEN pl.username END AS owner,
+                       pl.team AS team, p.updated_at AS t
+                     FROM pixels p JOIN players pl ON pl.id = p.owner_id
+                     WHERE p.canvas = ? AND p.x BETWEEN ? AND ? AND p.y BETWEEN ? AND ?`),
+      hidesName: p('SELECT hide_name FROM players WHERE id = ?'),
+      setHideName: p('UPDATE players SET hide_name = ? WHERE id = ?'),
+      deletePixel: p('DELETE FROM pixels WHERE canvas = ? AND x = ? AND y = ?'),
       regionColors: p(`SELECT x, y, color FROM pixels WHERE canvas = ? AND x BETWEEN ? AND ? AND y BETWEEN ? AND ?
                        ORDER BY updated_at ASC`),
       density: p(`SELECT (x >> ?) AS bx, (y >> ?) AS by, COUNT(*) AS n,
@@ -228,6 +239,8 @@ export class Store {
       setPlaceTile: p('INSERT OR REPLACE INTO place_tiles (tile, city, country, fetched_at) VALUES (?, ?, ?, ?)'),
       stampPlaces: p(`UPDATE pixels SET city = ?, country = ?
                       WHERE canvas = ? AND x BETWEEN ? AND ? AND y BETWEEN ? AND ? AND country IS NULL`),
+      paintedTiles: p('SELECT (x >> ?) AS tx, (y >> ?) AS ty, COUNT(*) AS n FROM pixels GROUP BY tx, ty'),
+      placeTileKeys: p('SELECT tile FROM place_tiles'),
       unplacedTiles: p('SELECT DISTINCT (x >> ?) AS tx, (y >> ?) AS ty FROM pixels WHERE country IS NULL LIMIT ?'),
       areaById: p('SELECT id, kind, key, name FROM areas WHERE id = ?'),
       areaByKey: p('SELECT id, kind, key, name FROM areas WHERE key = ?'),
@@ -303,6 +316,10 @@ export class Store {
         this.db.exec(INDEXES);
         this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       }
+      // Columns added since, which older versions of the game simply ignore (so a database can still
+      // be opened by them, e.g. after a rollback): players.hide_name.
+      const playerColumns = (this.db.prepare('PRAGMA table_info(players)').all() as { name: string }[]).map((c) => c.name);
+      if (!playerColumns.includes('hide_name')) this.db.exec('ALTER TABLE players ADD COLUMN hide_name INTEGER NOT NULL DEFAULT 0');
       this.db.exec('COMMIT');
     } catch (e) {
       this.db.exec('ROLLBACK');
@@ -360,6 +377,15 @@ export class Store {
 
   playerByTokenHash(tokenHash: string): Player | undefined {
     return this.q.playerByToken.get(tokenHash) as Player | undefined;
+  }
+
+  /** Whether this player keeps their name off their pixels (for everyone but themselves). */
+  hidesName(playerId: number): boolean {
+    return !!(this.q.hidesName.get(playerId) as { hide_name: number } | undefined)?.hide_name;
+  }
+
+  setHideName(playerId: number, hide: boolean) {
+    this.q.setHideName.run(hide ? 1 : 0, playerId);
   }
 
   playerByName(username: string): Player | undefined {
@@ -429,9 +455,61 @@ export class Store {
     return { pixel: this.pixel(canvas, x, y)!, prevOwnerId: prev?.owner_id ?? null, changed: true };
   }
 
+  /**
+   * Makes a pixel unpainted again (Free draw's eraser): it leaves its owner's count, and the history
+   * records it as colour ERASED. An unpainted pixel stays as it is (`changed: false`).
+   */
+  erase(canvas: CanvasId, x: number, y: number, playerId: number) {
+    const now = Date.now();
+    const gone: PixelDTO = { x, y, color: ERASED, owner: null, t: now };
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const prev = this.q.prevPixel.get(canvas, x, y) as { owner_id: number } | undefined;
+      if (!prev) {
+        this.db.exec('ROLLBACK');
+        return { pixel: gone, prevOwnerId: null, changed: false };
+      }
+      this.q.deletePixel.run(canvas, x, y);
+      this.q.insertEdit.run(canvas, x, y, ERASED, playerId, now);
+      this.q.addOwned.run(prev.owner_id, canvas, -1);
+      this.db.exec('COMMIT');
+      return { pixel: gone, prevOwnerId: prev.owner_id, changed: true };
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
   /** Painted pixels inside an inclusive cell rectangle. */
   region(canvas: CanvasId, x0: number, y0: number, x1: number, y1: number): PixelDTO[] {
     return this.q.region.all(canvas, x0, x1, y0, y1) as unknown as PixelDTO[];
+  }
+
+  /**
+   * Map tiles at `level` (0–grid level) where something has happened, busiest first: pixels painted
+   * there (either canvas), and ~1 km place tiles looked up there (where players have been located).
+   */
+  activeTiles(level: number, gridLevel: number, placeTileLevel: number): { x: number; y: number; n: number }[] {
+    const tally = new Map<string, { x: number; y: number; n: number }>();
+    const add = (x: number, y: number, n: number) => {
+      const k = `${x}:${y}`;
+      const t = tally.get(k) ?? { x, y, n: 0 };
+      t.n += n;
+      tally.set(k, t);
+    };
+    const shift = gridLevel - level;
+    for (const r of this.q.paintedTiles.all(shift, shift) as { tx: number; ty: number; n: number }[]) add(r.tx, r.ty, r.n);
+    const placeShift = placeTileLevel - level;
+    for (const { tile } of this.q.placeTileKeys.all() as { tile: string }[]) {
+      const [lv, tx, ty] = tile.split(':').map(Number);
+      if (lv === placeTileLevel && placeShift >= 0) add(tx >> placeShift, ty >> placeShift, 1);
+    }
+    return [...tally.values()].sort((a, b) => b.n - a.n);
+  }
+
+  /** The same, as player `viewerId` (0: nobody signed in) may see them: see hidesName. */
+  regionSeenBy(canvas: CanvasId, x0: number, y0: number, x1: number, y1: number, viewerId: number): PixelDTO[] {
+    return this.q.regionSeen.all(viewerId, canvas, x0, x1, y0, y1) as unknown as PixelDTO[];
   }
 
   regionColors(canvas: CanvasId, x0: number, y0: number, x1: number, y1: number) {

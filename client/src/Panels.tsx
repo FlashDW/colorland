@@ -293,6 +293,43 @@ function PasswordForm({
   );
 }
 
+/** Your privacy setting: hide your name from your pixels. */
+function PrivacySetting({ token, me, onSettings }: { token: string; me: PlayerStats; onSettings: (me: PlayerStats) => void }) {
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState('');
+  const hidden = !!me.hideName;
+  const change = (hideName: boolean) => {
+    setSaving(true);
+    setErr('');
+    api.settings(token, { hideName }).then(
+      (m) => {
+        setSaving(false);
+        onSettings(m);
+      },
+      (e: Error) => {
+        setSaving(false);
+        setErr(e.message);
+      },
+    );
+  };
+  return (
+    <div className="privacy">
+      <label className="switch-row">
+        <span className="switch-text">
+          <b>Hide my name on my pixels</b>
+          <span className="small muted">
+            {hidden
+              ? 'Other players see your pixels, but not who painted them. You still see your name on yours. Leaderboards still list you.'
+              : 'Your pixels show your name to everyone who taps them. Turn this on so they can’t tell which pixels are yours (for example, around your home).'}
+          </span>
+        </span>
+        <input type="checkbox" role="switch" className="switch" checked={hidden} disabled={saving} onChange={(e) => change(e.target.checked)} />
+      </label>
+      {err && <p className="small error-note" role="alert">{err}</p>}
+    </div>
+  );
+}
+
 export function ProfilePanel({
   username,
   me,
@@ -301,6 +338,7 @@ export function ProfilePanel({
   onClose,
   onSignOut,
   onPasswordSet,
+  onSettings,
 }: {
   username: string;
   me: PlayerStats | null;
@@ -309,6 +347,8 @@ export function ProfilePanel({
   onClose: () => void;
   onSignOut: () => void;
   onPasswordSet: () => void;
+  /** Your settings changed (the server's answer). */
+  onSettings: (me: PlayerStats) => void;
 }) {
   const isMe = me?.username === username;
   const [other, setOther] = useState<PlayerStats | null>(null);
@@ -342,6 +382,7 @@ export function ProfilePanel({
               </div>
             ))}
           </div>
+          {isMe && token && me && <PrivacySetting token={token} me={me} onSettings={onSettings} />}
           {isMe && token && (
             <div className="account">
               {pwNote && <p className="small ok-note" role="status">{pwNote}</p>}

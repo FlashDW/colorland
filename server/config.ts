@@ -39,6 +39,8 @@ export const config = {
   nearbyRadius: Number(env.NEARBY_RADIUS ?? 1024),
   /** Set NEIGHBOURHOODS=off to skip OpenStreetMap lookups and always use the radius. */
   neighbourhoods: env.NEIGHBOURHOODS !== 'off',
+  /** Look up neighbourhood borders ahead of time where players are: every 6 hours (PREPARE_BORDERS=off to stop). */
+  prepareBorders: env.PREPARE_BORDERS === 'off' ? undefined : { everyMs: 6 * 3600_000 },
   /** Set PLACES=off to skip OpenStreetMap city/country lookups (city and country boards stay empty). */
   places: env.PLACES !== 'off',
   /** Development mode: every player gets the testing tools (simulated location, relaxed accuracy). */

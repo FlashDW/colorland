@@ -32,7 +32,7 @@ export type BBox = { south: number; west: number; north: number; east: number };
 export type HoodProvider = (bbox: BBox) => Promise<Hood[]>;
 
 /** Lookup areas: one query each, split into quarters (down to the smallest level) when too big. */
-const TILE_LEVEL = 10;
+export const TILE_LEVEL = 10;
 const SMALLEST_TILE_LEVEL = 12;
 /** Lookups a map view keeps going at once (about as many as the servers run in parallel). */
 const VIEW_LOOKUPS = 4;
@@ -579,6 +579,34 @@ export class Neighbourhoods {
     const dLng = 360 / 2 ** TILE_LEVEL;
     const dLat = dLng * Math.cos((lat * Math.PI) / 180);
     this.prefetch(lng - dLng, lat - dLat, lng + dLng, lat + dLat, WARM_LOOKUPS);
+  }
+
+  /**
+   * Looks up these lookup areas (TILE_LEVEL tiles) ahead of time: one at a time, only while nothing
+   * else is being looked up (players' own views and surroundings come first), with a pause between
+   * them to go easy on the free servers. Areas already looked up are skipped, and any that fail
+   * are left for the next round. Returns how many lookups were made.
+   */
+  async prepare(tiles: { x: number; y: number }[], opts: { pauseMs?: number; stopped?: () => boolean } = {}): Promise<number> {
+    if (!this.provider) return 0;
+    const stopped = opts.stopped ?? (() => false);
+    const pause = (ms: number) => new Promise((r) => setTimeout(r, ms).unref());
+    const all = () => true;
+    let made = 0;
+    for (const t of tiles) {
+      // An area too big for one query is looked up in quarters: a few lookups for one tile.
+      for (let i = 0; i < 25 && !stopped(); i++) {
+        const next = this.missing(TILE_LEVEL, t.x, t.y, all).find(([l, x, y]) => !this.waitingAfterFailure(this.key(l, x, y)));
+        if (!next) break;
+        while (this.inFlight.size > 0 && !stopped()) await pause(1000);
+        if (stopped()) break;
+        await this.fetchTile(...next);
+        made++;
+        await pause(opts.pauseMs ?? 2000);
+      }
+      if (stopped()) break;
+    }
+    return made;
   }
 
   /** The closest area shown on the map within `maxMetres` of a point. */
