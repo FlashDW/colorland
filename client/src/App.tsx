@@ -168,7 +168,7 @@ export function App() {
     });
     s.on('me', (m: PlayerStats) => setMe((prev) => ({ ...m, hasPassword: m.hasPassword ?? prev?.hasPassword })));
     s.on('leaderboard', (l: Leaderboard) => setWorld((w) => ({ ...w, [l.canvas]: l })));
-    s.on('overview', ({ canvas, version }: { canvas: CanvasId; version: number }) => cm.current?.refreshOverview(canvas, version));
+    s.on('overview', ({ canvas }: { canvas: CanvasId }) => cm.current?.refreshOverview(canvas));
     return () => {
       s.close();
       socket.current = null;
@@ -233,7 +233,8 @@ export function App() {
           setNearbyState('ready');
           cm.current?.setBorders(l.borders ?? null);
         },
-        (e: Error) => e.name !== 'AbortError' && setNearbyState('error'),
+        // A failed refresh keeps the board that is already showing.
+        (e: Error) => e.name !== 'AbortError' && setNearbyState((st) => (st === 'ready' ? st : 'error')),
       );
     };
     setNearbyState('loading');

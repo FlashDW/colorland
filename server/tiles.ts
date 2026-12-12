@@ -8,28 +8,41 @@ import type { Store } from './db.js';
 import type { CanvasId } from '../shared/protocol.js';
 
 export class TileRenderer {
-  private cache = new Map<string, { version: number; png: Buffer }>();
+  /** Rendered tiles, least recently used first. A tile is dropped when a pixel inside it changes. */
+  private cache = new Map<string, Buffer>();
+  /** Bumped on every change, so clients know to refetch what they show. */
   version = 0;
 
-  constructor(private store: Store, private level: number, private canvas: CanvasId) {}
+  constructor(private store: Store, private level: number, private canvas: CanvasId, private maxTiles = 4000) {}
 
   get maxZoom() {
     return this.level - 8;
   }
 
-  /** Called on every edit: tiles are re-rendered lazily when next requested. */
-  invalidate() {
+  /** Called on every edit: only the tiles containing that cell are re-rendered, when next requested. */
+  invalidate(x: number, y: number) {
     this.version++;
-    if (this.cache.size > 5000) this.cache.clear();
+    for (let z = 0; z <= this.maxZoom; z++) {
+      const shift = this.level - z;
+      this.cache.delete(`${z}/${Math.floor(x / 2 ** shift)}/${Math.floor(y / 2 ** shift)}`);
+    }
+  }
+
+  get cachedTiles() {
+    return this.cache.size;
   }
 
   render(z: number, tx: number, ty: number): Buffer | null {
-    if (z < 0 || z > this.maxZoom) return null;
+    if (![z, tx, ty].every(Number.isInteger) || z < 0 || z > this.maxZoom) return null;
     const n = 2 ** z;
     if (tx < 0 || ty < 0 || tx >= n || ty >= n) return null;
     const key = `${z}/${tx}/${ty}`;
     const hit = this.cache.get(key);
-    if (hit && hit.version === this.version) return hit.png;
+    if (hit) {
+      this.cache.delete(key); // move to the most-recently-used end
+      this.cache.set(key, hit);
+      return hit;
+    }
 
     const span = 2 ** (this.level - z); // cells per tile side
     const per = span / 256; // cells per tile pixel (>= 1)
@@ -47,7 +60,8 @@ export class TileRenderer {
       png.data[i + 3] = 255;
     }
     const buf = PNG.sync.write(png);
-    this.cache.set(key, { version: this.version, png: buf });
+    this.cache.set(key, buf);
+    if (this.cache.size > this.maxTiles) this.cache.delete(this.cache.keys().next().value!);
     return buf;
   }
 }

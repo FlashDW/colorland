@@ -454,7 +454,7 @@ export function createApp(opts: AppOptions) {
       const { pixel, prevOwnerId, changed } = store.paint(canvas, x, y, color, player.id);
       const stats = store.statsById(player.id);
       if (!changed) return reply({ ok: true, changed, pixel, stats });
-      tiles[canvas].invalidate();
+      tiles[canvas].invalidate(x, y);
       const { cx, cy } = chunkOf(pixel);
       io.to(`c:${canvas}:${chunkKey(cx, cy)}`).emit('pixel', { canvas, pixel });
       reply({ ok: true, changed, pixel, stats });

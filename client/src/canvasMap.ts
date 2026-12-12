@@ -66,7 +66,7 @@ export class CanvasMap {
   private renderQueued = false;
   private reach: Cell | null = null;
   private color = '#111111';
-  private overviewVersion = 0;
+  private overviewVersion = Date.now();
   private pendingOverview = false;
   private ready = false;
   private destroyed = false;
@@ -90,7 +90,7 @@ export class CanvasMap {
     this.chunks.clear();
     this.visible = [];
     if (!this.ready) return;
-    this.overviewVersion++;
+    this.bumpOverview();
     (this.map.getSource('overview') as RasterTileSource).setTiles([this.tileUrl()]);
     this.queueRender();
     this.updateViewport();
@@ -105,6 +105,7 @@ export class CanvasMap {
     this.chunks.clear();
     this.visible = [];
     if (!this.ready) return;
+    this.bumpOverview();
     (this.map.getSource('overview') as RasterTileSource).setTiles([this.tileUrl()]);
     this.queueRender();
     this.updateViewport();
@@ -277,10 +278,14 @@ export class CanvasMap {
     return `${location.origin}/tiles/${this.canvas}/{z}/{x}/{y}.png?v=${this.overviewVersion}`;
   }
 
+  /** A fresh cache-busting value: never reused, even across server restarts or page loads. */
+  private bumpOverview() {
+    this.overviewVersion = Math.max(this.overviewVersion + 1, Date.now());
+  }
+
   /** The server tells us when overview tiles changed; reload only while they're on screen. */
-  refreshOverview(canvas: CanvasId, version: number) {
+  refreshOverview(canvas: CanvasId) {
     if (canvas !== this.canvas) return;
-    this.overviewVersion = version;
     this.pendingOverview = true;
     this.maybeReloadOverview();
   }
@@ -288,6 +293,7 @@ export class CanvasMap {
   private maybeReloadOverview() {
     if (!this.ready || !this.pendingOverview || this.map.getZoom() >= LIVE_MIN_ZOOM) return;
     this.pendingOverview = false;
+    this.bumpOverview();
     (this.map.getSource('overview') as RasterTileSource).setTiles([this.tileUrl()]);
   }
 
@@ -541,9 +547,12 @@ export class CanvasMap {
   }
 
   // ---------- time-lapse replay ----------
-  private replayState = new Map<number, [number, number, number]>();
+  private replayState = new Map<number, GeoJSON.Feature>();
   private replayShown = 0;
   private replayEdits: EditTuple[] = [];
+  private replayTarget = 0;
+  private replayTimer = 0;
+  private replayDrawnAt = 0;
 
   startReplay(edits: EditTuple[]) {
     if (!this.ready) return;
@@ -552,34 +561,47 @@ export class CanvasMap {
     this.replayShown = 0;
     for (const id of ['pixels', 'overview']) this.map.setLayoutProperty(id, 'visibility', 'none');
     this.map.setLayoutProperty('replay', 'visibility', 'visible');
-    this.showReplay(0);
+    this.drawReplay(0);
   }
 
-  /** Show the canvas as it was after the first `count` edits. */
+  /**
+   * Show the canvas as it was after the first `count` edits. Redraws are spaced out (about 20 a
+   * second, fewer for very busy areas) so long replays stay smooth on phones.
+   */
   showReplay(count: number) {
     if (!this.ready) return;
+    this.replayTarget = count;
+    if (this.replayTimer) return;
+    const interval = Math.min(400, Math.max(50, this.replayState.size / 40));
+    const wait = Math.max(0, this.replayDrawnAt + interval - performance.now());
+    this.replayTimer = window.setTimeout(() => {
+      this.replayTimer = 0;
+      this.drawReplay(this.replayTarget);
+    }, wait);
+  }
+
+  private drawReplay(count: number) {
     if (count < this.replayShown) {
       this.replayState.clear();
       this.replayShown = 0;
     }
     for (let i = this.replayShown; i < count; i++) {
       const [x, y, color] = this.replayEdits[i];
-      this.replayState.set(y * 2 ** this.level + x, [x, y, color]);
-    }
-    this.replayShown = count;
-    const features: GeoJSON.Feature[] = [];
-    for (const [x, y, color] of this.replayState.values()) {
-      features.push({
+      this.replayState.set(y * 2 ** this.level + x, {
         type: 'Feature',
         properties: { c: colorToHex(color) },
         geometry: { type: 'Polygon', coordinates: [cellRing(x, y, this.level)] },
       });
     }
-    (this.map.getSource('replay') as GeoJSONSource).setData(fc(features));
+    this.replayShown = count;
+    this.replayDrawnAt = performance.now();
+    (this.map.getSource('replay') as GeoJSONSource).setData(fc([...this.replayState.values()]));
   }
 
   endReplay() {
     if (!this.ready) return;
+    clearTimeout(this.replayTimer);
+    this.replayTimer = 0;
     for (const id of ['pixels', 'overview']) this.map.setLayoutProperty(id, 'visibility', 'visible');
     this.map.setLayoutProperty('replay', 'visibility', 'none');
     (this.map.getSource('replay') as GeoJSONSource).setData(fc());

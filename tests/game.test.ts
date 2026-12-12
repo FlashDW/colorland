@@ -8,7 +8,9 @@ import { io as connect, type Socket } from 'socket.io-client';
 import { createApp, type AppOptions } from '../server/app.js';
 import { Store } from '../server/db.js';
 import { copyDatabaseOnce, defaultDbPath } from '../server/storage.js';
-import { assembleRings, makeHood, parseOverpass, pointInRings, type Hood } from '../server/neighbourhoods.js';
+import { TileRenderer } from '../server/tiles.js';
+import { assembleRings, makeHood, overpassProvider, parseOverpass, pointInRings, type Hood } from '../server/neighbourhoods.js';
+import { createServer } from 'node:http';
 import { lngLatToCell, gridToLngLat, isWithinReach } from '../shared/grid.js';
 import type { Leaderboard, LocationStatus, PaintResult, PixelDTO } from '../shared/protocol.js';
 
@@ -416,6 +418,31 @@ test('an old single-canvas database is upgraded without losing anything', () => 
   new Store(path).close(); // opening again is a no-op
 });
 
+test('overview tiles: only tiles containing an edit are re-rendered, and the cache is bounded', () => {
+  const store = new Store(':memory:');
+  const { id } = store.createPlayer('tiler', 'scrypt$x$y');
+  const tiles = new TileRenderer(store, LEVEL, 'free', 50);
+  const z = LEVEL - 8; // one tile pixel per cell
+  const tx = Math.floor(home.x / 256), ty = Math.floor(home.y / 256);
+  const before = tiles.render(z, tx, ty)!;
+  const neighbour = tiles.render(z, tx + 1, ty)!;
+  assert.equal(tiles.render(z, tx, ty), before, 'served from cache');
+
+  store.paint('free', home.x, home.y, 0xff0000, id);
+  tiles.invalidate(home.x, home.y);
+  const after = tiles.render(z, tx, ty)!;
+  assert.notEqual(after, before, 'the edited tile is re-rendered');
+  assert.notDeepEqual(after, before);
+  assert.equal(tiles.render(z, tx + 1, ty), neighbour, 'its neighbour is untouched');
+  assert.notEqual(tiles.render(0, 0, 0), null);
+
+  assert.equal(tiles.render(1.5, 0, 0), null);
+  assert.equal(tiles.render(Number.NaN, 0, 0), null);
+  for (let i = 0; i < 80; i++) tiles.render(z, tx + i, ty);
+  assert.ok(tiles.cachedTiles <= 50);
+  store.close();
+});
+
 test('on Windows the database moves out of the project folder (OneDrive) once, keeping the old copy', () => {
   assert.equal(defaultDbPath({ DB_PATH: 'x.db' }, 'win32'), 'x.db');
   assert.equal(defaultDbPath({ LOCALAPPDATA: 'C:\\Users\\a\\AppData\\Local' }, 'win32').endsWith('colorland.db'), true);
@@ -462,4 +489,37 @@ test('OpenStreetMap relations are stitched into rings and tested correctly', () 
   assert.equal(hoods.length, 1);
   assert.equal(hoods[0].name, 'Squirrel Hill North');
   assert.ok(pointInRings(-79.925, 40.445, hoods[0].rings));
+});
+
+test('neighbourhood lookups move on to another Overpass server when one is busy', async () => {
+  const hits: string[] = [];
+  const answers: Record<string, () => [number, object]> = {
+    busy: () => [429, {}],
+    partial: () => [200, { remark: 'runtime error: Query timed out in "query" at line 3', elements: [] }],
+    good: () => [200, {
+      elements: [{
+        type: 'way', id: 1, tags: { place: 'neighbourhood', name: 'Shadyside' },
+        geometry: [{ lat: 0, lon: 0 }, { lat: 0, lon: 0.01 }, { lat: 0.01, lon: 0.01 }, { lat: 0, lon: 0 }],
+      }],
+    }],
+  };
+  const server = createServer((req, res) => {
+    const name = req.url!.slice(1);
+    hits.push(name);
+    const [status, body] = answers[name]();
+    res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
+  });
+  await new Promise<void>((r) => server.listen(0, r));
+  const base = `http://localhost:${(server.address() as { port: number }).port}`;
+  try {
+    const lookup = overpassProvider([`${base}/busy`, `${base}/partial`, `${base}/good`]);
+    const bbox = { south: 0, west: 0, north: 1, east: 1 };
+    const [a, b] = await Promise.all([lookup(bbox), lookup(bbox)]);
+    assert.equal(a[0].name, 'Shadyside');
+    assert.equal(b[0].name, 'Shadyside');
+    assert.deepEqual(hits, ['busy', 'partial', 'good', 'good'], 'one at a time; then the working server first');
+    await assert.rejects(overpassProvider([`${base}/busy`, `${base}/partial`])(bbox), /HTTP 429.*timed out/);
+  } finally {
+    server.close();
+  }
 });

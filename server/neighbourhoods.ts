@@ -23,7 +23,8 @@ export interface Hood {
   rings: Ring[];
 }
 
-export type HoodProvider = (bbox: { south: number; west: number; north: number; east: number }) => Promise<Hood[]>;
+export type BBox = { south: number; west: number; north: number; east: number };
+export type HoodProvider = (bbox: BBox) => Promise<Hood[]>;
 
 const TILE_LEVEL = 12;
 const RETRY_AFTER_FAILURE_MS = 2 * 60_000;
@@ -141,10 +142,16 @@ export function parseOverpass(json: { elements?: OsmElement[] }): Hood[] {
   return out;
 }
 
-export function overpassProvider(url = process.env.OVERPASS_URL ?? 'https://overpass-api.de/api/interpreter'): HoodProvider {
-  return async ({ south, west, north, east }) => {
-    const b = `${south},${west},${north},${east}`;
-    const query = `[out:json][timeout:40];
+/** Public Overpass servers, tried in order when one is busy or down. */
+export const OVERPASS_SERVERS = [
+  'https://overpass-api.de/api/interpreter',
+  'https://overpass.kumi.systems/api/interpreter',
+  'https://overpass.private.coffee/api/interpreter',
+];
+
+async function queryOverpass(url: string, { south, west, north, east }: BBox): Promise<Hood[]> {
+  const b = `${south},${west},${north},${east}`;
+  const query = `[out:json][timeout:30];
 (
   relation["boundary"="administrative"]["admin_level"~"^(9|10)$"](${b});
   relation["place"~"^(neighbourhood|suburb|quarter|borough)$"](${b});
@@ -152,17 +159,52 @@ export function overpassProvider(url = process.env.OVERPASS_URL ?? 'https://over
   relation["boundary"~"^(neighbourhood|neighborhood|place)$"](${b});
 );
 out geom;`;
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/x-www-form-urlencoded',
-        'user-agent': 'Colorland/0.1 (prototype game; neighbourhood leaderboards)',
-      },
-      body: 'data=' + encodeURIComponent(query),
-      signal: AbortSignal.timeout(60_000),
-    });
-    if (!res.ok) throw new Error(`Overpass HTTP ${res.status}`);
-    return parseOverpass(await res.json());
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      'user-agent': 'Colorland/0.1 (prototype game; neighbourhood leaderboards)',
+    },
+    body: 'data=' + encodeURIComponent(query),
+    signal: AbortSignal.timeout(40_000),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const json = (await res.json()) as { remark?: unknown };
+  // A query that ran out of time or memory still answers 200, with partial data and a remark.
+  if (typeof json.remark === 'string' && /error|timed out|out of memory/i.test(json.remark)) {
+    throw new Error(json.remark.slice(0, 120));
+  }
+  return parseOverpass(json as Parameters<typeof parseOverpass>[0]);
+}
+
+/**
+ * Looks neighbourhoods up on OpenStreetMap's Overpass API, one query at a time (the public
+ * servers allow only a couple per visitor), moving on to the next server when one is busy.
+ * OVERPASS_URL may name one server or a comma-separated list.
+ */
+export function overpassProvider(
+  urls = process.env.OVERPASS_URL?.split(',').map((u) => u.trim()).filter(Boolean) ?? OVERPASS_SERVERS,
+): HoodProvider {
+  let preferred = 0;
+  let queue: Promise<unknown> = Promise.resolve();
+  return (bbox) => {
+    const run = async () => {
+      const errors: string[] = [];
+      for (let i = 0; i < urls.length; i++) {
+        const k = (preferred + i) % urls.length;
+        try {
+          const hoods = await queryOverpass(urls[k], bbox);
+          preferred = k;
+          return hoods;
+        } catch (e) {
+          errors.push(`${new URL(urls[k]).host}: ${(e as Error).message}`);
+        }
+      }
+      throw new Error(errors.join('; '));
+    };
+    const job = queue.then(run, run);
+    queue = job.catch(() => {});
+    return job;
   };
 }
 
@@ -204,9 +246,16 @@ export class Neighbourhoods {
     await job;
   }
 
-  /** The smallest known neighbourhood containing the point, or null. */
-  async at(lng: number, lat: number): Promise<Hood | null> {
-    await this.ensure(lng, lat);
+  /**
+   * The smallest known neighbourhood containing the point, or null. Waits at most `waitMs` for a
+   * first download of the area; after that the lookup carries on in the background.
+   */
+  async at(lng: number, lat: number, waitMs = 12_000): Promise<Hood | null> {
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      this.ensure(lng, lat),
+      new Promise((r) => (timer = setTimeout(r, waitMs))),
+    ]).finally(() => clearTimeout(timer));
     const matches = this.store
       .hoodsAt(lng, lat)
       .map(fromStored)
