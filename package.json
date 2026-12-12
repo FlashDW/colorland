@@ -9,7 +9,8 @@
     "dev:client": "vite",
     "build": "tsc --noEmit -p tsconfig.json && vite build",
     "start": "tsx server/index.ts --production",
-    "phone": "node scripts/phone.mjs",
+    "play": "node scripts/launch.mjs computer",
+    "phone": "node scripts/launch.mjs phone",
     "test": "tsx --test tests/*.test.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },

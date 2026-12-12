@@ -9,6 +9,8 @@ export default defineConfig({
   server: {
     host: true,
     port: 5173,
+    // Lets "Play on phone" share a running development server through its Cloudflare link.
+    allowedHosts: ['.trycloudflare.com'],
     proxy: {
       '/api': target,
       '/tiles': target,

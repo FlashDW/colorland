@@ -26,7 +26,6 @@ type Panel = null | { kind: 'leaderboard' } | { kind: 'profile'; username: strin
 type Toast = { id: number; text: string; tone: 'ok' | 'info' | 'error' };
 type Replay = { edits: EditTuple[]; truncated: boolean; pos: number; playing: boolean };
 
-const DEV_TOOLS = import.meta.env.DEV;
 const SIM_KEY = 'colorland.sim';
 const COLOR_KEY = 'colorland.color';
 const CUSTOM_KEY = 'colorland.custom';
@@ -55,12 +54,15 @@ export function App() {
   const [reachError, setReachError] = useState('');
   const [replay, setReplay] = useState<Replay | null>(null);
   const [sim, setSim] = useState<{ lat: number; lng: number } | null>(() => {
-    if (!DEV_TOOLS) return null;
-    const raw = sessionStorage.getItem(SIM_KEY);
-    return raw ? JSON.parse(raw) : null;
+    try {
+      return JSON.parse(sessionStorage.getItem(SIM_KEY) ?? 'null');
+    } catch {
+      return null;
+    }
   });
 
-  const devEnabled = DEV_TOOLS && !!config?.devLocationAllowed;
+  // Testing tools: the server offers them in development, or to the browser on the host computer.
+  const devEnabled = !!config?.devLocationAllowed;
   const geo = useLocation(!!token, devEnabled ? sim : null);
   const paintColor = canvas === 'battle' && me ? colorToHex(TEAM_COLORS[me.team]) : color;
 
@@ -128,7 +130,7 @@ export function App() {
       live.current.canvas,
     );
     cm.current = m;
-    if (DEV_TOOLS) (window as unknown as { __colorland: CanvasMap }).__colorland = m; // for e2e tests
+    (window as unknown as { __colorland: CanvasMap }).__colorland = m; // for browser tests
     m.setColor(live.current.paintColor);
     m.init().then(() => {
       if (live.current.reach) m.setReach(live.current.reach);

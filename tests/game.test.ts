@@ -33,9 +33,11 @@ const baseOpts: AppOptions = {
   dbPath: join(dir, 'test.db'),
   gridLevel: LEVEL,
   maxAccuracyMeters: 150,
+  relaxedAccuracyMeters: 5000,
   locationTtlMs: 120_000,
   maxSpeedMps: 120,
-  devLocationAllowed: true,
+  devLocationAllowed: false,
+  localTools: false,
   reachRadius: 3,
   nearbyRadius: 1024,
   hoodProvider: fakeProvider,
@@ -58,8 +60,8 @@ async function post(path: string, body: object, token?: string) {
   return { status: r.status, body: (await r.json()) as any };
 }
 const register = (username: string, password = 'secret123') => post('/api/register', { username, password });
-async function joinGame(token: string) {
-  const s = connect(url, { auth: { token }, transports: ['websocket'], forceNew: true });
+async function joinGame(token: string, extraHeaders?: Record<string, string>) {
+  const s = connect(url, { auth: { token }, transports: ['websocket'], forceNew: true, extraHeaders });
   sockets.push(s);
   await new Promise<void>((res, rej) => {
     s.on('connect', () => res());
@@ -357,6 +359,31 @@ test('simulated locations are refused in production', async () => {
   const s = await joinGame(alice);
   assert.equal((await locate(s, LAT, LNG, { accuracy: 0, simulated: true })).ok, false);
   assert.equal((await paint(s, home.x, home.y, '#000000')).ok, false);
+});
+
+test('testing tools (simulated location, loose accuracy) are for the host computer only', async () => {
+  sockets.forEach((s) => s.close());
+  await app.close();
+  await start({ ...baseOpts, localTools: true });
+  const tunnel = { 'cf-connecting-ip': '203.0.113.9', 'cf-ray': 'test' };
+  const config = async (headers = {}) => (await fetch(`${url}/api/config`, { headers })).json();
+  assert.deepEqual(
+    [(await config()).devLocationAllowed, (await config()).maxAccuracyMeters],
+    [true, baseOpts.relaxedAccuracyMeters],
+  );
+  assert.deepEqual(
+    [(await config(tunnel)).devLocationAllowed, (await config(tunnel)).maxAccuracyMeters],
+    [false, baseOpts.maxAccuracyMeters],
+  );
+
+  const host = await joinGame(alice);
+  assert.equal((await locate(host, LAT, LNG, { accuracy: 0, simulated: true })).ok, true);
+  assert.equal((await locate(host, LAT, LNG, { accuracy: 900 })).ok, true, 'Wi-Fi-grade fix is fine on the host');
+
+  const phone = await joinGame(bob, tunnel);
+  assert.equal((await locate(phone, LAT, LNG, { accuracy: 0, simulated: true })).ok, false);
+  assert.equal((await locate(phone, LAT, LNG, { accuracy: 900 })).ok, false);
+  assert.equal((await locate(phone, LAT, LNG, { accuracy: 20 })).ok, true);
 });
 
 test('an old single-canvas database is upgraded without losing anything', () => {

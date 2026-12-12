@@ -38,10 +38,16 @@ export interface AppOptions {
   port: number;
   dbPath: string;
   gridLevel: number;
+  /** Strictest accepted location precision (metres), for ordinary players. */
   maxAccuracyMeters: number;
+  /** Looser precision for players who have the testing tools. */
+  relaxedAccuracyMeters: number;
   locationTtlMs: number;
   maxSpeedMps: number;
+  /** Everyone gets testing tools (simulated location, relaxed accuracy): development only. */
   devLocationAllowed: boolean;
+  /** Only browsers on the host computer itself (not via tunnel/proxy) get the testing tools. */
+  localTools: boolean;
   reachRadius: number;
   nearbyRadius: number;
   /** Where neighbourhood boundaries come from; null disables lookups (radius fallback only). */
@@ -96,7 +102,7 @@ export function createApp(opts: AppOptions) {
     gridLevel: L,
     chunkSize: CHUNK_SIZE,
     overviewMaxZoom: L - 8,
-    devLocationAllowed: opts.devLocationAllowed,
+    devLocationAllowed: false,
     maxAccuracyMeters: opts.maxAccuracyMeters,
     reachRadius: opts.reachRadius,
     nearbyRadius: opts.nearbyRadius,
@@ -128,7 +134,16 @@ export function createApp(opts: AppOptions) {
   };
 
   // ---------- HTTP API ----------
-  app.get('/api/config', (_req, res) => res.json(publicConfig));
+  /** What a given connection may do: testing tools are for development or the host computer only. */
+  const perksFor = (addr: string | undefined, headers: Parameters<typeof isDirectLocal>[1]) => {
+    const tools = opts.devLocationAllowed || (opts.localTools && isDirectLocal(addr, headers));
+    return { simulate: tools, maxAccuracy: tools ? opts.relaxedAccuracyMeters : opts.maxAccuracyMeters };
+  };
+
+  app.get('/api/config', (req, res) => {
+    const perks = perksFor(req.socket.remoteAddress, req.headers);
+    res.json({ ...publicConfig, devLocationAllowed: perks.simulate, maxAccuracyMeters: perks.maxAccuracy } satisfies ServerConfig);
+  });
 
   app.post('/api/register', async (req, res) => {
     const username = String(req.body?.username ?? '').trim();
@@ -359,6 +374,7 @@ export function createApp(opts: AppOptions) {
     if (!player) return next(new Error('unauthorized'));
     socket.data.player = player;
     socket.data.tokenHash = hashToken(token);
+    socket.data.perks = perksFor(socket.handshake.address, socket.handshake.headers);
     next();
   });
 
@@ -377,12 +393,13 @@ export function createApp(opts: AppOptions) {
         return reply({ ok: false, reason: 'Invalid location.' });
       }
       const simulated = loc?.simulated === true;
-      if (simulated && !opts.devLocationAllowed) {
+      const perks = socket.data.perks as ReturnType<typeof perksFor>;
+      if (simulated && !perks.simulate) {
         locations.delete(socket.id);
         return reply({ ok: false, reason: 'Simulated locations are disabled.' });
       }
       if (!simulated) {
-        if (!Number.isFinite(accuracy) || accuracy > opts.maxAccuracyMeters) {
+        if (!Number.isFinite(accuracy) || accuracy > perks.maxAccuracy) {
           locations.delete(socket.id);
           return reply({ ok: false, reason: `Location too imprecise (±${Math.round(accuracy)} m).` });
         }

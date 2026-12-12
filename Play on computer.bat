@@ -6,8 +6,13 @@ rem The whole script is one block so Windows reads it fully before "git pull" ca
   echo Getting the latest version...
   git pull
   call npm install --no-audit --no-fund
-  start "" cmd /c "timeout /t 8 >nul & start http://localhost:5173"
-  call npm run dev
+  call npm run play
+  if errorlevel 1 (
+    echo.
+    echo Something went wrong. The details are opening in Notepad.
+    start "" notepad colorland-computer-log.txt
+  )
+  echo.
   pause
   exit /b
 )

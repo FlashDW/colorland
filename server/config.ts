@@ -12,11 +12,15 @@ export const config = {
    */
   gridLevel: Number(env.GRID_LEVEL ?? 21),
   /**
-   * Location fixes less precise than this are not accepted for painting. Phones with GPS
-   * are usually within 5–30 m; laptops/desktops locate by Wi-Fi and are often off by
-   * hundreds of metres, so development is lenient by default.
+   * Location fixes less precise than this are not accepted for painting. Phones with GPS are
+   * usually within 5–30 m.
    */
-  maxAccuracyMeters: Number(env.MAX_ACCURACY_M ?? (isProd ? 150 : 5000)),
+  maxAccuracyMeters: Number(env.MAX_ACCURACY_M ?? 150),
+  /**
+   * The looser limit used with testing tools (development, or the host computer with --local-tools):
+   * laptops and desktops locate by Wi-Fi and are often off by hundreds of metres.
+   */
+  relaxedAccuracyMeters: Number(env.RELAXED_ACCURACY_M ?? 5000),
   /** A location older than this no longer grants painting rights. */
   locationTtlMs: Number(env.LOCATION_TTL_MS ?? 2 * 60_000),
   /** Faster apparent movement than this (m/s) is treated as spoofing and ignored. */
@@ -27,6 +31,11 @@ export const config = {
   nearbyRadius: Number(env.NEARBY_RADIUS ?? 1024),
   /** Set NEIGHBOURHOODS=off to skip OpenStreetMap lookups and always use the radius. */
   neighbourhoods: env.NEIGHBOURHOODS !== 'off',
-  /** Simulated locations are a development tool and are always refused in production. */
+  /** Development mode: every player gets the testing tools (simulated location, relaxed accuracy). */
   devLocationAllowed: !isProd && env.ALLOW_DEV_LOCATION !== 'false',
+  /**
+   * Production, but the person on the computer running the server (a browser on localhost, not
+   * through a tunnel or proxy) still gets the testing tools. Used by the Play launchers.
+   */
+  localTools: env.LOCAL_TOOLS === '1' || process.argv.includes('--local-tools'),
 };

@@ -6,4 +6,4 @@ data
 *.db-shm
 .env
 *.zip
-colorland-log.txt
+colorland*log.txt
