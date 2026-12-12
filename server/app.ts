@@ -336,7 +336,8 @@ export function createApp(opts: AppOptions) {
 
   /**
    * Heat map data: painted pixels counted per block of cells at `level` (blocks are 2^(L-level)
-   * cells wide) inside a rectangle of cells. Cached until the canvas changes.
+   * cells wide) inside a rectangle of cells, each placed at the average position of its pixels.
+   * Cached until the canvas changes.
    */
   const heatCache = new Map<string, { version: number; body: string }>();
   app.get('/api/heat', (req, res) => {

@@ -26,6 +26,8 @@ export const LIVE_MIN_ZOOM = 13.5;
 export const PAINT_MIN_ZOOM = 16; // MapLibre world = 512·2^z px, so a level-21 cell is 2^(z-12) px (16 px here)
 const GRID_MIN_ZOOM = 16.5;
 const MAX_LIVE_CHUNKS = 64;
+/** While flying in from far away, the live pixels (loaded up front) are drawn from this zoom on. */
+const FLY_PIXELS_MIN_ZOOM = 12; // a cell is one screen pixel here
 
 const DEFAULT_STYLE = 'https://tiles.openfreemap.org/styles/positron';
 const BLANK_STYLE: StyleSpecification = {
@@ -142,6 +144,15 @@ export class CanvasMap {
     this.addLayers();
     this.ready = true;
     this.map.on('moveend', () => this.updateViewport());
+    // Keep the heat map's detail in step while zooming or flying (it only refetches when the block
+    // size changes or the view leaves the area it already has).
+    let heatTimer: ReturnType<typeof setTimeout> | null = null;
+    this.map.on('move', () => {
+      heatTimer ??= setTimeout(() => {
+        heatTimer = null;
+        if (!this.destroyed) this.updateHeat();
+      }, 400);
+    });
     this.map.on('zoom', () => this.ev.onZoom(this.map.getZoom()));
     this.bindGestures();
     this.updateViewport();
@@ -339,7 +350,6 @@ export class CanvasMap {
     if (z >= HEAT_MAX_ZOOM) return; // invisible up here; refreshed when zooming back out
     // Blocks of roughly 10 screen pixels: a level-k block is 512·2^(z-k) px wide.
     const level = Math.max(4, Math.min(this.level - 3, Math.round(z + 5.5)));
-    const shift = this.level - level;
     const max = 2 ** this.level - 1;
     const clamp = (v: number) => Math.max(0, Math.min(max, v));
     const b = this.map.getBounds();
@@ -362,13 +372,13 @@ export class CanvasMap {
     api.heat(area.canvas, level, area, ctrl.signal).then(
       ({ cells }) => {
         if (ctrl.signal.aborted || area.canvas !== this.canvas || !this.ready) return;
-        const size = 2 ** shift;
         const features: GeoJSON.Feature[] = [];
         for (let i = 0; i < cells.length; i += 3) {
           features.push({
             type: 'Feature',
             properties: { n: cells[i + 2] },
-            geometry: { type: 'Point', coordinates: gridToLngLat((cells[i] + 0.5) * size, (cells[i + 1] + 0.5) * size, this.level) },
+            // (x, y) is the middle of the block's pixels, so the spot is right at any zoom.
+            geometry: { type: 'Point', coordinates: gridToLngLat(cells[i] + 0.5, cells[i + 1] + 0.5, this.level) },
           });
         }
         (this.map.getSource('heat') as GeoJSONSource).setData(fc(features));
@@ -387,7 +397,7 @@ export class CanvasMap {
     this.updateHeat();
     this.updateGrid(z);
     if (z < LIVE_MIN_ZOOM) {
-      this.setVisible([]);
+      this.setVisible(this.flyChunks ?? []);
       return;
     }
     const b = this.map.getBounds();
@@ -751,7 +761,7 @@ export class CanvasMap {
       return;
     }
     const target = Math.max(zoom, Math.min(this.map.getZoom(), this.level - 1.5));
-    if (target - this.map.getZoom() > 1.5) this.hideOverviewWhileFlying();
+    if (target - this.map.getZoom() > 1.5) this.prepareFlyIn(cell);
     this.map.flyTo({
       center: gridToLngLat(cell.x + 0.5, cell.y + 0.5, this.level),
       zoom: target,
@@ -760,21 +770,41 @@ export class CanvasMap {
     });
   }
 
+  /** Chunks around the destination of a fly-in, shown while flying (null otherwise). */
+  private flyChunks: string[] | null = null;
+
   /**
    * While flying in, the map stretches zoomed-out overview tiles until sharper ones load, so one
-   * painted pixel can briefly look kilometres wide. Hide them until the map has settled.
+   * painted pixel can briefly look kilometres wide. So the overview is hidden during the flight,
+   * and instead the real pixels around the destination are loaded up front and drawn at their true
+   * size as soon as they are big enough to see.
    */
-  private hideOverviewWhileFlying() {
+  private prepareFlyIn(cell: Cell) {
     const m = this.map;
+    const last = 2 ** this.level / CHUNK_SIZE - 1;
+    const cx = Math.floor(cell.x / CHUNK_SIZE), cy = Math.floor(cell.y / CHUNK_SIZE);
+    const keys: string[] = [];
+    for (let dy = -1; dy <= 1; dy++)
+      for (let dx = -1; dx <= 1; dx++) {
+        const x = cx + dx, y = cy + dy;
+        if (x >= 0 && y >= 0 && x <= last && y <= last) keys.push(chunkKey(x, y));
+      }
+    this.flyChunks = keys;
+    this.setVisible(keys);
+    m.setLayerZoomRange('pixels', FLY_PIXELS_MIN_ZOOM, 24);
     m.setPaintProperty('overview', 'raster-opacity', 0);
-    let done = false;
+    let shown = false;
     const show = () => {
-      if (done || this.destroyed) return;
-      done = true;
+      if (shown || this.destroyed) return;
+      shown = true;
       m.setPaintProperty('overview', 'raster-opacity', 1);
     };
     m.once('moveend', () => {
-      m.once('idle', show); // the sharp tiles have loaded
+      if (this.destroyed) return;
+      this.flyChunks = null;
+      m.setLayerZoomRange('pixels', LIVE_MIN_ZOOM, 24);
+      this.updateViewport(); // drops the fly-in chunks if the flight stopped while zoomed out
+      m.once('idle', show); // the sharp overview tiles have loaded
       setTimeout(show, 2500);
     });
   }

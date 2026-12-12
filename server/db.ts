@@ -145,7 +145,8 @@ export class Store {
                  WHERE p.canvas = ? AND p.x BETWEEN ? AND ? AND p.y BETWEEN ? AND ?`),
       regionColors: p(`SELECT x, y, color FROM pixels WHERE canvas = ? AND x BETWEEN ? AND ? AND y BETWEEN ? AND ?
                        ORDER BY updated_at ASC`),
-      density: p(`SELECT (x >> ?) AS bx, (y >> ?) AS by, COUNT(*) AS n FROM pixels
+      density: p(`SELECT (x >> ?) AS bx, (y >> ?) AS by, COUNT(*) AS n,
+                    CAST(ROUND(AVG(x)) AS INTEGER) AS ax, CAST(ROUND(AVG(y)) AS INTEGER) AS ay FROM pixels
                   WHERE canvas = ? AND x BETWEEN ? AND ? AND y BETWEEN ? AND ?
                   GROUP BY bx, by ORDER BY n DESC LIMIT ?`),
       pixel: p(`SELECT p.x, p.y, p.color, pl.username AS owner, pl.team AS team, p.updated_at AS t
@@ -353,10 +354,15 @@ export class Store {
    * Painted pixels counted per block of 2^shift × 2^shift cells inside a rectangle, busiest first,
    * as a flat [blockX, blockY, count, ...] list (for the zoomed-out heat map).
    */
+  /**
+   * Painted pixels per block of 2^shift × 2^shift cells, busiest first, as flat [x, y, n, …] where
+   * (x, y) is the cell at the average position of the block's pixels: a heat spot drawn there stays
+   * on top of the actual pixels at any zoom.
+   */
   density(canvas: CanvasId, shift: number, x0: number, y0: number, x1: number, y1: number, limit: number): number[] {
-    const rows = this.q.density.all(shift, shift, canvas, x0, x1, y0, y1, limit) as { bx: number; by: number; n: number }[];
+    const rows = this.q.density.all(shift, shift, canvas, x0, x1, y0, y1, limit) as { ax: number; ay: number; n: number }[];
     const out: number[] = [];
-    for (const r of rows) out.push(r.bx, r.by, r.n);
+    for (const r of rows) out.push(r.ax, r.ay, r.n);
     return out;
   }
 

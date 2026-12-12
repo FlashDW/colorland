@@ -404,8 +404,14 @@ test('heat map counts painted pixels per block, per canvas, and refreshes after 
   const sameBlock: [number, number][] = [];
   for (let dx = -3; dx <= 3; dx++)
     for (let dy = -3; dy <= 3; dy++) if ((c.x + dx) >> 4 === bx && (c.y + dy) >> 4 === by) sameBlock.push([c.x + dx, c.y + dy]);
-  for (const [x, y] of sameBlock.slice(0, 3)) assert.equal((await paint(s, x, y, '#123456')).ok, true);
-  assert.deepEqual(await heat(), [bx, by, 3]); // the earlier (empty) answer was not served from cache
+  const painted = sameBlock.slice(0, 3);
+  for (const [x, y] of painted) assert.equal((await paint(s, x, y, '#123456')).ok, true);
+  // One block, placed at the average position of its three pixels (the earlier empty answer was
+  // not served from the cache).
+  const avg = (i: 0 | 1) => Math.round(painted.reduce((t, p) => t + p[i], 0) / 3);
+  assert.deepEqual(await heat(), [avg(0), avg(1), 3]);
+  // Zoomed further out (bigger blocks), the spot stays on the pixels.
+  assert.deepEqual(await heat('free', `level=${LEVEL - 10}&x0=${c.x - 40}&y0=${c.y - 40}&x1=${c.x + 40}&y1=${c.y + 40}`), [avg(0), avg(1), 3]);
   assert.deepEqual(await heat('battle'), []);
 
   // Bad requests.
