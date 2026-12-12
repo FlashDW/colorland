@@ -1,6 +1,9 @@
 import type { Cell } from '../../shared/grid';
 
-/** Development-only: simulate the player's location. Not bundled into production builds. */
+/**
+ * Testing tool: simulate the player's location. The server offers it only in development, or to the
+ * browser on the computer running the game (never to players coming in through the phone link).
+ */
 export function DevPanel({
   active,
   onToggle,
@@ -19,7 +22,7 @@ export function DevPanel({
       <label className="dev-toggle">
         <input type="checkbox" checked={active} onChange={(e) => onToggle(e.target.checked)} />
         <span>Simulate location</span>
-        <span className="dev-tag">DEV</span>
+        <span className="dev-tag" title="Testing tool: only on the computer running the game">TEST</span>
       </label>
       {active && (
         <>

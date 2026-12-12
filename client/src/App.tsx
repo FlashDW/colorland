@@ -372,9 +372,9 @@ export function App() {
     else if (geo.status !== 'ok') status = { text: 'Finding your location…' };
     else if (reachError) status = { text: devEnabled ? `${reachError} Try “Simulate location”.` : reachError };
     else if (reach && zoom < PAINT_MIN_ZOOM) status = { text: 'Zoom in to paint', action: goHome };
-    else if (reach && !geo.simulated && geo.accuracy > 60)
-      status = { text: `Approximate location (±${Math.round(geo.accuracy)} m) — phones with GPS are more precise` };
   }
+  // A rough fix (Wi-Fi on a laptop) is worth knowing about, but not worth a banner.
+  const roughFix = geo.status === 'ok' && !geo.simulated && geo.accuracy > 60 ? Math.round(geo.accuracy) : null;
 
   const pixelMeters = config && geo.status === 'ok' ? Math.round(cellSizeMeters(geo.lat, config.gridLevel)) : null;
   const replayEdit = replay && replayCount > 0 ? replay.edits[replayCount - 1] : replay?.edits[0];
@@ -423,6 +423,7 @@ export function App() {
               aria-label="Your profile"
             >
               <span className={`me-avatar ${me.team}`}>{me.username[0].toUpperCase()}</span>
+              {me.hasPassword === false && <span className="nudge-dot" title="Set a password to play on your other devices" />}
               <span className="me-name hide-md">{me.username}</span>
               <span className="me-count" title={`Pixels owned · ${CANVAS_NAMES[canvas]}`}>{me[canvas].owned.toLocaleString()}</span>
             </button>
@@ -445,7 +446,11 @@ export function App() {
       <div className="bottom">
         {!replay && (
           <div className="bottom-row">
-            {pixelMeters !== null && reach && zoom >= PAINT_MIN_ZOOM && <span className="scale-note">1 pixel ≈ {pixelMeters} m</span>}
+            {pixelMeters !== null && reach && zoom >= PAINT_MIN_ZOOM && (
+              <span className="scale-note" title={roughFix ? 'Your location is approximate. Phones with GPS are more precise.' : undefined}>
+                1 pixel ≈ {pixelMeters} m{roughFix && <> · location ±{roughFix} m</>}
+              </span>
+            )}
             <button className="icon-btn" onClick={startReplay} aria-label="Time-lapse" title="Time-lapse of this area">
               <IconReplay />
             </button>

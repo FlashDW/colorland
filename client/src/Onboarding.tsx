@@ -8,6 +8,7 @@ export function Onboarding({ onDone }: { onDone: (r: AuthResult) => void }) {
   const [name, setName] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
+  const [taken, setTaken] = useState(false);
   const [busy, setBusy] = useState(false);
   const [joined, setJoined] = useState<AuthResult | null>(null);
 
@@ -15,11 +16,13 @@ export function Onboarding({ onDone }: { onDone: (r: AuthResult) => void }) {
     e.preventDefault();
     setBusy(true);
     setError('');
+    setTaken(false);
     try {
       if (mode === 'create') setJoined(await api.register(name.trim(), password));
       else onDone(await api.login(name.trim(), password));
     } catch (err) {
       setError((err as Error).message);
+      setTaken(mode === 'create' && (err as { status?: number }).status === 409);
     } finally {
       setBusy(false);
     }
@@ -41,6 +44,12 @@ export function Onboarding({ onDone }: { onDone: (r: AuthResult) => void }) {
     );
   }
 
+  const switchTo = (m: 'create' | 'login') => {
+    setMode(m);
+    setError('');
+    setTaken(false);
+  };
+
   return (
     <div className="modal-backdrop">
       <form className="modal" onSubmit={submit}>
@@ -53,10 +62,10 @@ export function Onboarding({ onDone }: { onDone: (r: AuthResult) => void }) {
           go somewhere new to paint somewhere new.
         </p>
         <div className="tabs" role="tablist">
-          <button type="button" role="tab" aria-selected={mode === 'create'} className={mode === 'create' ? 'active' : ''} onClick={() => { setMode('create'); setError(''); }}>
+          <button type="button" role="tab" aria-selected={mode === 'create'} className={mode === 'create' ? 'active' : ''} onClick={() => switchTo('create')}>
             Create account
           </button>
-          <button type="button" role="tab" aria-selected={mode === 'login'} className={mode === 'login' ? 'active' : ''} onClick={() => { setMode('login'); setError(''); }}>
+          <button type="button" role="tab" aria-selected={mode === 'login'} className={mode === 'login' ? 'active' : ''} onClick={() => switchTo('login')}>
             Log in
           </button>
         </div>
@@ -83,7 +92,19 @@ export function Onboarding({ onDone }: { onDone: (r: AuthResult) => void }) {
             autoComplete={mode === 'create' ? 'new-password' : 'current-password'}
           />
         </label>
-        {error && <p className="error">{error}</p>}
+        {error && (
+          <p className="error">
+            {error}
+            {taken && (
+              <>
+                {' '}
+                <button type="button" className="link inline" onClick={() => switchTo('login')}>
+                  Is it yours? Log in
+                </button>
+              </>
+            )}
+          </p>
+        )}
         <button className="primary" disabled={busy || name.trim().length < 3 || password.length < (mode === 'create' ? 6 : 1)}>
           {busy ? 'Please wait…' : mode === 'create' ? 'Create account' : 'Log in'}
         </button>

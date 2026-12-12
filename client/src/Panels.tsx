@@ -136,28 +136,36 @@ export function LeaderboardPanel({
   );
 }
 
-function PasswordForm({ token, hasPassword, onDone }: { token: string; hasPassword: boolean; onDone: () => void }) {
+function PasswordForm({
+  token,
+  hasPassword,
+  onDone,
+  onCancel,
+}: {
+  token: string;
+  hasPassword: boolean;
+  onDone: (message: string) => void;
+  onCancel?: () => void;
+}) {
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
-  const [msg, setMsg] = useState<{ text: string; ok: boolean } | null>(null);
+  const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
-    setMsg(null);
+    setError('');
     try {
       const r = await api.setPassword(token, next, hasPassword ? current : undefined);
-      setMsg({
-        text: r.signedOutOthers
+      onDone(
+        r.signedOutOthers
           ? 'Password changed. Your other devices were logged out.'
-          : 'Password saved. You can now log in on your other devices.',
-        ok: true,
-      });
-      setCurrent('');
-      setNext('');
-      onDone();
+          : hasPassword
+            ? 'Password changed.'
+            : 'Password saved. You can now log in on your other devices.',
+      );
     } catch (err) {
-      setMsg({ text: (err as Error).message, ok: false });
+      setError((err as Error).message);
     } finally {
       setBusy(false);
     }
@@ -175,10 +183,17 @@ function PasswordForm({ token, hasPassword, onDone }: { token: string; hasPasswo
         onChange={(e) => setNext(e.target.value)}
         autoComplete="new-password"
       />
-      {msg && <p className={`small ${msg.ok ? 'muted' : 'error'}`}>{msg.text}</p>}
-      <button className="secondary" disabled={busy || next.length < 6 || (hasPassword && !current)}>
-        {hasPassword ? 'Change password' : 'Set password'}
-      </button>
+      {error && <p className="small error">{error}</p>}
+      <div className="pw-actions">
+        <button className="secondary" disabled={busy || next.length < 6 || (hasPassword && !current)}>
+          {busy ? 'Saving…' : hasPassword ? 'Change password' : 'Set password'}
+        </button>
+        {onCancel && (
+          <button type="button" className="link" onClick={onCancel}>
+            Cancel
+          </button>
+        )}
+      </div>
     </form>
   );
 }
@@ -204,6 +219,7 @@ export function ProfilePanel({
   const [other, setOther] = useState<PlayerStats | null>(null);
   const [err, setErr] = useState('');
   const [showPw, setShowPw] = useState(false);
+  const [pwNote, setPwNote] = useState('');
   useEffect(() => {
     if (isMe) return;
     setOther(null);
@@ -225,16 +241,28 @@ export function ProfilePanel({
               <div className="stat" key={c}>
                 <span className="stat-value">{fmt(s[c].owned)}</span>
                 <span className="stat-label">Owned · {CANVAS_NAMES[c]}</span>
-                <span className="stat-rank">#{fmt(s[c].rank)}{players ? ` of ${fmt(players)}` : ''}</span>
+                <span className="stat-rank">
+                  {s[c].owned > 0 ? `#${fmt(s[c].rank)}${players ? ` of ${fmt(players)}` : ''}` : 'Not ranked yet'}
+                </span>
               </div>
             ))}
           </div>
           {isMe && token && (
             <div className="account">
+              {pwNote && <p className="small ok-note" role="status">{pwNote}</p>}
               {!me?.hasPassword || showPw ? (
-                <PasswordForm token={token} hasPassword={!!me?.hasPassword} onDone={() => { setShowPw(false); onPasswordSet(); }} />
+                <PasswordForm
+                  token={token}
+                  hasPassword={!!me?.hasPassword}
+                  onCancel={me?.hasPassword ? () => setShowPw(false) : undefined}
+                  onDone={(note) => {
+                    setShowPw(false);
+                    setPwNote(note);
+                    onPasswordSet();
+                  }}
+                />
               ) : (
-                <button className="link" onClick={() => setShowPw(true)}>Change password</button>
+                <button className="link" onClick={() => { setShowPw(true); setPwNote(''); }}>Change password</button>
               )}
               <button className="link danger" onClick={onSignOut}>Log out on this device</button>
             </div>

@@ -8,7 +8,10 @@ export const clearToken = () => localStorage.removeItem(TOKEN_KEY);
 
 async function json<T>(r: Response): Promise<T> {
   const body = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error((body as { error?: string }).error ?? `Request failed (${r.status})`);
+  if (!r.ok) {
+    const err = new Error((body as { error?: string }).error ?? `Request failed (${r.status})`);
+    throw Object.assign(err, { status: r.status });
+  }
   return body as T;
 }
 

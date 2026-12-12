@@ -60,9 +60,9 @@ button:disabled { cursor: default; }
 /* ---------- status + toast ---------- */
 .status {
   position: absolute; top: calc(64px + var(--safe-t)); left: 50%; transform: translateX(-50%); z-index: 4;
-  background: var(--ink); color: #fff; font-size: 13px; font-weight: 550; padding: 8px 14px;
-  border-radius: 999px; box-shadow: var(--shadow); white-space: nowrap; max-width: calc(100vw - 24px);
-  overflow: hidden; text-overflow: ellipsis;
+  background: var(--ink); color: #fff; font-size: 13px; font-weight: 550; padding: 8px 14px; line-height: 1.35;
+  border-radius: 18px; box-shadow: var(--shadow); width: max-content; max-width: min(480px, calc(100vw - 24px));
+  text-align: center; text-wrap: balance;
 }
 .status.actionable { cursor: pointer; }
 .toast {
@@ -242,6 +242,15 @@ button:disabled { cursor: default; }
 .secondary:disabled { opacity: 0.45; }
 .link { font-size: 14px; font-weight: 600; color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
 .link.danger { color: var(--danger); }
+.link.inline { font-size: inherit; color: inherit; }
+.pw-actions { display: flex; align-items: center; gap: 14px; }
+.ok-note { margin: 0; width: 100%; background: #e8f5e9; color: #1b5e20; border-radius: 10px; padding: 10px 12px; }
+.me-chip { position: relative; }
+.nudge-dot {
+  position: absolute; top: 4px; left: 28px; width: 10px; height: 10px; border-radius: 50%;
+  background: #ffb300; border: 2px solid var(--surface);
+}
+.fatal .small { max-width: 420px; text-align: center; }
 
 .team-reveal { align-items: center; text-align: center; }
 .team-reveal h2 { margin: 0; font-size: 22px; letter-spacing: -0.01em; }
