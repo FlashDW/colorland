@@ -9,6 +9,11 @@ you paint uses a paint charge: you hold up to 50 on each canvas, and one comes b
 seconds (the counter at the bottom shows how many you have and when the next one arrives).
 Anyone can overwrite anyone, and the latest edit wins.
 
+You don't need an account to look around: close the sign-up window (the × or Esc) and the whole map,
+time-lapse and leaderboards are open, with pixels appearing live as people paint and a tap showing
+who painted a pixel. The **Sign up** button at the top, or **Sign up** / **Log in** at the bottom,
+brings the window back when you want to paint. It stays closed for the rest of that visit.
+
 There are two canvases, switched with the toggle at the top:
 
 - **Free draw** — paint anything, in any colour. You make a draft first, then paint it in one go.

@@ -53,6 +53,8 @@ const CANVAS_KEY = 'colorland.canvas';
 const SCOPE_KEY = 'colorland.scope';
 const PERIOD_KEY = 'colorland.period';
 const DRAFT_HINT_KEY = 'colorland.draftHint';
+/** Set (for this visit) once a visitor closes the sign-up pop-up to look around first. */
+const BROWSING_KEY = 'colorland.browsing';
 /** The leaderboard area last picked ("nearby" was the name of the neighbourhood board). */
 const savedScope = (): BoardScope => {
   const s = localStorage.getItem(SCOPE_KEY);
@@ -116,6 +118,12 @@ export function App() {
   const [config, setConfig] = useState<ServerConfig | null>(null);
   const [configError, setConfigError] = useState(false);
   const [token, setTok] = useState<string | null>(getToken());
+  /** Visitors (no account on this device): which sign-up screen is open, if any. */
+  const [join, setJoin] = useState<null | 'create' | 'login'>(() => (sessionStorage.getItem(BROWSING_KEY) ? null : 'create'));
+  const closeJoin = useCallback(() => {
+    setJoin(null);
+    sessionStorage.setItem(BROWSING_KEY, '1');
+  }, []);
   const [me, setMe] = useState<PlayerStats | null>(null);
   /** Your paint charges per canvas (kept on this device's clock; the server has the final say). */
   const [charges, setCharges] = useState<Partial<Record<CanvasId, LocalCharges>>>({});
@@ -292,6 +300,8 @@ export function App() {
     setPanel(null);
     setReach(null);
     flewHome.current = false;
+    setJoin('create');
+    sessionStorage.removeItem(BROWSING_KEY);
   }, [token]);
 
   useEffect(() => {
@@ -347,8 +357,9 @@ export function App() {
 
   // ---- realtime ----
   useEffect(() => {
-    if (!token || !config) return;
-    const s = io({ auth: { token }, transports: ['websocket', 'polling'] });
+    if (!config) return;
+    // Visitors connect without a token: they see live pixels and boards, but cannot paint.
+    const s = io({ auth: token ? { token } : {}, transports: ['websocket', 'polling'] });
     socket.current = s;
     let connectedBefore = false;
     s.on('connect', () => {
@@ -366,7 +377,7 @@ export function App() {
       if (reason === 'io server disconnect') s.connect();
     });
     s.on('connect_error', (e) => {
-      if (e.message === 'unauthorized') signOut();
+      if (token && e.message === 'unauthorized') signOut();
     });
     s.on('pixel', ({ canvas, pixel }: { canvas: CanvasId; pixel: PixelDTO }) => {
       if (canvas === live.current.canvas) cm.current?.applyPixel(pixel);
@@ -702,8 +713,15 @@ export function App() {
     const { reach, paintColor, me, geo, reachError, canvas, replay } = live.current;
     const m = cm.current;
     if (!m || replay || !config) return;
+    if (!getToken()) {
+      // A visitor: who painted it, and how to paint yourself.
+      if (z < LIVE_MIN_ZOOM) return;
+      const p = m.getPixel(cell.x, cell.y);
+      const name = p?.owner ?? 'name hidden';
+      if (!p) return say('Not painted yet. Sign up to paint the pixels where you are.');
+      return say(canvas === 'battle' && p.team ? `Team ${TEAM_NAMES[p.team]} · ${name}` : p.owner ? `Painted by ${p.owner}` : 'Painter’s name hidden');
+    }
     if (!reach) {
-      if (!getToken()) return;
       if (geo.status === 'denied') say('Allow location access to paint the pixels around you.', 'error');
       else if (reachError) say(reachError, 'error');
       else say('Still finding your location…');
@@ -1003,6 +1021,11 @@ export function App() {
             <IconBoard />
             <span className="hide-md">Leaderboard</span>
           </button>
+          {!token && (
+            <button className="pill-btn join-btn" onClick={() => setJoin('create')}>
+              Sign up
+            </button>
+          )}
           {me && (
             <button
               className="pill-btn me-chip"
@@ -1071,9 +1094,11 @@ export function App() {
                 <IconRefresh />
               </button>
             )}
-            <button className="icon-btn locate" onClick={goHome} aria-label="Go to your pixels" title="Go to your pixels">
-              <IconLocate />
-            </button>
+            {token && (
+              <button className="icon-btn locate" onClick={goHome} aria-label="Go to your pixels" title="Go to your pixels">
+                <IconLocate />
+              </button>
+            )}
           </div>
         )}
         {replay ? (
@@ -1106,6 +1131,22 @@ export function App() {
             <button className="icon-btn ghost" aria-label="Close time-lapse" onClick={stopReplay}>
               <IconClose />
             </button>
+          </div>
+        ) : !token ? (
+          <div className="guest-bar">
+            <div className="guest-text">
+              <b>You're looking around</b>
+              <span className="muted">Make a free account to paint the pixels where you are.</span>
+              {canvas === 'battle' && world.battle && <TeamScore teams={world.battle.teams} />}
+            </div>
+            <div className="guest-actions">
+              <button className="primary" onClick={() => setJoin('create')}>
+                Sign up
+              </button>
+              <button className="secondary" onClick={() => setJoin('login')}>
+                Log in
+              </button>
+            </div>
           </div>
         ) : canvas === 'battle' && me ? (
           <div className="team-bar">
@@ -1195,11 +1236,15 @@ export function App() {
         />
       )}
 
-      {!token && config && (
+      {!token && config && join && (
         <Onboarding
+          key={join}
+          initialMode={join}
+          onClose={closeJoin}
           onDone={(r) => {
             setToken(r.token);
             setTok(r.token);
+            setJoin(null);
           }}
         />
       )}

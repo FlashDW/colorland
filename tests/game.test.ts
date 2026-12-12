@@ -229,7 +229,7 @@ test('changing a password signs out the other devices', async () => {
   assert.equal((await fetch(`${url}/api/me`, { headers: { authorization: `Bearer ${t1}` } })).status, 200);
 });
 
-test('unauthenticated sockets are rejected', async () => {
+test('sockets with an unknown sign-in are rejected', async () => {
   const s = connect(url, { auth: { token: 'nope' }, transports: ['websocket'], forceNew: true });
   sockets.push(s);
   const err = await new Promise<Error>((res) => s.on('connect_error', res));
@@ -735,6 +735,37 @@ test('painting from before achievements existed is counted once, from the histor
   assert.equal(store.countPastProgress(6), false);
   assert.deepEqual(store.progress(a.id), { painted: 6, days: 2, places: 2, colors: 3, battle: 2, captured: 1, owned: 1 });
   store.close();
+});
+
+test('visitors without an account watch the map live, but cannot paint', async () => {
+  const v = connect(url, { transports: ['websocket'], forceNew: true });
+  sockets.push(v);
+  const boards = new Promise<Leaderboard>((res) => v.on('leaderboard', res));
+  const me = new Promise<'me'>((res) => v.on('me', () => res('me')));
+  await new Promise<void>((res, rej) => {
+    v.on('connect', () => res());
+    v.on('connect_error', rej);
+  });
+  assert.ok((await boards).entries, 'the world boards come straight away');
+  const P = { lat: 48.86, lng: 2.39 };
+  const c = lngLatToCell(P.lng, P.lat, LEVEL);
+  v.emit('subscribe', { canvas: 'free', keys: [`${Math.floor(c.x / 256)}:${Math.floor(c.y / 256)}`] });
+  await new Promise((r) => setTimeout(r, 50));
+  const seen = new Promise<PixelDTO>((res) => v.on('pixel', ({ pixel }: { pixel: PixelDTO }) => res(pixel)));
+  const b = await joinGame(bob);
+  await locate(b, P.lat, P.lng);
+  assert.ok((await paint(b, c.x, c.y, '#abcdef')).ok);
+  assert.deepEqual([(await seen).color, (await seen).owner], [0xabcdef, 'bob'], 'live pixels arrive');
+  // Painting and locating need an account (and are answered, not left hanging).
+  assert.deepEqual(await locate(v, P.lat, P.lng), { ok: false, reason: 'Sign up or log in to paint.' });
+  assert.deepEqual(await paint(v, c.x, c.y, '#000000'), { ok: false, error: 'Sign up or log in to paint.' });
+  assert.deepEqual(await v.emitWithAck('paintMany', { canvas: 'free', pixels: [{ x: c.x, y: c.y, color: '#000000' }] }), {
+    ok: false,
+    error: 'Sign up or log in to paint.',
+  });
+  const still = (await (await fetch(`${url}/api/chunks/free/${Math.floor(c.x / 256)}/${Math.floor(c.y / 256)}`)).json()).pixels as PixelDTO[];
+  assert.equal(still.find((p) => p.x === c.x && p.y === c.y)?.color, 0xabcdef, 'nothing changed');
+  assert.equal(await Promise.race([me, new Promise((r) => setTimeout(() => r('none'), 100))]), 'none', 'no player stats for visitors');
 });
 
 test('neighbourhood borders are looked up ahead of time where players have been or painted, and around there', async () => {

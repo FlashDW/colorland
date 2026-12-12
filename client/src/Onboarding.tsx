@@ -1,16 +1,34 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { TEAM_NAMES, type AuthResult } from '../../shared/protocol';
 import { api } from './api';
-import { Logo } from './icons';
+import { IconClose, Logo } from './icons';
 
-export function Onboarding({ onDone }: { onDone: (r: AuthResult) => void }) {
-  const [mode, setMode] = useState<'create' | 'login'>('create');
+/**
+ * Sign up or log in. `onClose` (the × or Escape) puts it away so the map can be looked around
+ * without an account; the game offers it again whenever they want to paint.
+ */
+export function Onboarding({
+  onDone,
+  onClose,
+  initialMode = 'create',
+}: {
+  onDone: (r: AuthResult) => void;
+  onClose: () => void;
+  initialMode?: 'create' | 'login';
+}) {
+  const [mode, setMode] = useState<'create' | 'login'>(initialMode);
   const [name, setName] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [taken, setTaken] = useState(false);
   const [busy, setBusy] = useState(false);
   const [joined, setJoined] = useState<AuthResult | null>(null);
+  useEffect(() => {
+    if (joined) return; // the account exists: "Start painting" is the way on
+    const k = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    window.addEventListener('keydown', k);
+    return () => window.removeEventListener('keydown', k);
+  }, [joined, onClose]);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -54,7 +72,10 @@ export function Onboarding({ onDone }: { onDone: (r: AuthResult) => void }) {
 
   return (
     <div className="modal-backdrop">
-      <form className="modal" onSubmit={submit}>
+      <form className="modal" onSubmit={submit} aria-label={mode === 'create' ? 'Create account' : 'Log in'}>
+        <button type="button" className="icon-btn ghost modal-close" onClick={onClose} aria-label="Close and look around the map" title="Look around first">
+          <IconClose />
+        </button>
         <div className="brand big">
           <Logo size={28} />
           <span>Colorland</span>
@@ -62,6 +83,13 @@ export function Onboarding({ onDone }: { onDone: (r: AuthResult) => void }) {
         <p className="lead">
           One canvas covering the whole planet. You can paint the pixels around where you're standing —
           go somewhere new to paint somewhere new.
+        </p>
+        <p className="small muted modal-browse">
+          Just looking?{' '}
+          <button type="button" className="link inline" onClick={onClose}>
+            Look around the map first
+          </button>
+          , no account needed.
         </p>
         <div className="tabs" role="tablist">
           <button type="button" role="tab" aria-selected={mode === 'create'} className={mode === 'create' ? 'active' : ''} onClick={() => switchTo('create')}>

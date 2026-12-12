@@ -778,6 +778,11 @@ export function createApp(opts: AppOptions) {
 
   io.use((socket, next) => {
     const token = socket.handshake.auth?.token;
+    // No token: a visitor without an account, who may watch the map but not paint.
+    if (token === undefined || token === null || token === '') {
+      socket.data.player = null;
+      return next();
+    }
     const player = typeof token === 'string' ? store.playerByToken(token) : undefined;
     if (!player) return next(new Error('unauthorized'));
     socket.data.player = player;
@@ -787,10 +792,36 @@ export function createApp(opts: AppOptions) {
   });
 
   io.on('connection', (socket: Socket) => {
-    const player = socket.data.player as Player;
+    for (const c of CANVASES) socket.emit('leaderboard', worldBoard(c));
+
+    socket.on('subscribe', (msg: { canvas?: unknown; keys?: unknown }) => {
+      const canvas = msg?.canvas;
+      const keys = msg?.keys;
+      if (!isCanvasId(canvas) || !Array.isArray(keys)) return;
+      const wanted = new Set(
+        keys
+          .slice(0, 400)
+          .filter((k): k is string => typeof k === 'string' && /^\d+:\d+$/.test(k))
+          .map((k) => `c:${canvas}:${k}`),
+      );
+      for (const room of socket.rooms) {
+        if (room.startsWith('c:') && !wanted.has(room)) socket.leave(room);
+      }
+      socket.join([...wanted]);
+    });
+
+    const player = socket.data.player as Player | null;
+    if (!player) {
+      // Visitors get live pixels and boards (above); painting needs an account.
+      const signUp = 'Sign up or log in to paint.';
+      const refuse = (_msg: unknown, ack?: (r: { ok: false; error: string }) => void) => typeof ack === 'function' && ack({ ok: false, error: signUp });
+      socket.on('paint', refuse);
+      socket.on('paintMany', refuse);
+      socket.on('location', (_loc: unknown, ack?: (s: LocationStatus) => void) => typeof ack === 'function' && ack({ ok: false, reason: signUp }));
+      return;
+    }
     socket.join(`p:${player.id}`);
     socket.emit('me', { ...ownStats(player.id), hasPassword: store.hasPassword(player.id) });
-    for (const c of CANVASES) socket.emit('leaderboard', worldBoard(c));
 
     socket.on('location', (loc: LocationPayload, ack?: (s: LocationStatus) => void) => {
       const reply = (s: LocationStatus) => typeof ack === 'function' && ack(s);
@@ -830,21 +861,7 @@ export function createApp(opts: AppOptions) {
       reply({ ok: true, x: cell.x, y: cell.y });
     });
 
-    socket.on('subscribe', (msg: { canvas?: unknown; keys?: unknown }) => {
-      const canvas = msg?.canvas;
-      const keys = msg?.keys;
-      if (!isCanvasId(canvas) || !Array.isArray(keys)) return;
-      const wanted = new Set(
-        keys
-          .slice(0, 400)
-          .filter((k): k is string => typeof k === 'string' && /^\d+:\d+$/.test(k))
-          .map((k) => `c:${canvas}:${k}`),
-      );
-      for (const room of socket.rooms) {
-        if (room.startsWith('c:') && !wanted.has(room)) socket.leave(room);
-      }
-      socket.join([...wanted]);
-    });
+
 
     /** Why this player may not paint here right now (null: they may). `reach` comes with their level. */
     const reachError = (x: number, y: number, reach: number) => {
