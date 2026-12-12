@@ -39,6 +39,7 @@ import {
   type LeaderboardEntry,
   type LocationPayload,
   type LocationStatus,
+  type PaintManyResult,
   type PaintResult,
   type Period,
   type PixelDTO,
@@ -753,6 +754,29 @@ export function createApp(opts: AppOptions) {
       socket.join([...wanted]);
     });
 
+    /** Why this player may not paint here right now (null: they may). */
+    const reachError = (x: number, y: number) => {
+      const loc = locations.get(socket.id);
+      if (!loc || Date.now() - loc.at > opts.locationTtlMs) return 'Waiting for your location.';
+      if (!isWithinReach(loc.cell, { x, y }, opts.reachRadius)) return 'That pixel is out of reach.';
+      return null;
+    };
+    /** After pixels changed: live updates, tiles, boards, and the counters of everyone involved. */
+    const announce = (canvas: CanvasId, pixels: PixelDTO[], prevOwners: Iterable<number | null>, stats: PlayerStats) => {
+      for (const pixel of pixels) {
+        tiles[canvas].invalidate(pixel.x, pixel.y);
+        const { cx, cy } = chunkOf(pixel);
+        io.to(`c:${canvas}:${chunkKey(cx, cy)}`).emit('pixel', { canvas, pixel });
+      }
+      scheduleLeaderboard(canvas);
+      scheduleOverview(canvas);
+      // Keep the painter's other devices and the previous owners' counters current.
+      socket.to(`p:${player.id}`).emit('me', stats);
+      for (const id of new Set(prevOwners)) {
+        if (id !== null && id !== player.id) io.to(`p:${id}`).emit('me', ownStats(id));
+      }
+    };
+
     socket.on('paint', (msg: { canvas?: unknown; x?: unknown; y?: unknown; color?: unknown }, ack?: (r: PaintResult) => void) => {
       const reply = (r: PaintResult) => typeof ack === 'function' && ack(r);
       const canvas = msg?.canvas ?? 'free';
@@ -763,13 +787,8 @@ export function createApp(opts: AppOptions) {
       // On the competition canvas you always paint in your team's colour.
       const color = canvas === 'battle' ? TEAM_COLORS[player.team] : parseColor(msg?.color);
       if (color === null) return reply({ ok: false, error: 'Invalid color.' });
-      const loc = locations.get(socket.id);
-      if (!loc || Date.now() - loc.at > opts.locationTtlMs) {
-        return reply({ ok: false, error: 'Waiting for your location.' });
-      }
-      if (!isWithinReach(loc.cell, { x, y }, opts.reachRadius)) {
-        return reply({ ok: false, error: 'That pixel is out of reach.' });
-      }
+      const notHere = reachError(x, y);
+      if (notHere) return reply({ ok: false, error: notHere });
       // Each pixel that changes uses a paint charge; they come back over time.
       const now = Date.now();
       const charges = chargesOf(player.id, canvas, now);
@@ -780,18 +799,61 @@ export function createApp(opts: AppOptions) {
       const { pixel, prevOwnerId, changed } = store.paint(canvas, x, y, color, player.id, places.cached(x, y));
       if (changed) store.setCharges(player.id, canvas, { count: charges.count - 1, at: charges.at });
       const stats = ownStats(player.id);
-      if (!changed) return reply({ ok: true, changed, pixel, stats });
-      tiles[canvas].invalidate(x, y);
-      const { cx, cy } = chunkOf(pixel);
-      io.to(`c:${canvas}:${chunkKey(cx, cy)}`).emit('pixel', { canvas, pixel });
       reply({ ok: true, changed, pixel, stats });
-      scheduleLeaderboard(canvas);
-      scheduleOverview(canvas);
-      // Keep the painter's other devices and the previous owner's counters current.
-      socket.to(`p:${player.id}`).emit('me', stats);
-      if (prevOwnerId !== null && prevOwnerId !== player.id) {
-        io.to(`p:${prevOwnerId}`).emit('me', ownStats(prevOwnerId));
+      if (changed) announce(canvas, [pixel], [prevOwnerId], stats);
+    });
+
+    // A whole draft at once (Free draw): each pixel is checked and charged like a single paint, in
+    // the order given, and whatever cannot be painted yet is reported back.
+    const maxBatch = (2 * opts.reachRadius + 1) ** 2; // more than this cannot all be in reach
+    socket.on('paintMany', (msg: { canvas?: unknown; pixels?: unknown }, ack?: (r: PaintManyResult) => void) => {
+      const reply = (r: PaintManyResult) => typeof ack === 'function' && ack(r);
+      const canvas = msg?.canvas ?? 'free';
+      if (!isCanvasId(canvas)) return reply({ ok: false, error: 'Invalid canvas.' });
+      const list = msg?.pixels;
+      if (!Array.isArray(list) || list.length === 0) return reply({ ok: false, error: 'Nothing to paint.' });
+      if (list.length > maxBatch) return reply({ ok: false, error: `At most ${maxBatch} pixels at once.` });
+      const wanted = new Map<string, { x: number; y: number; color: number }>(); // later entries win
+      for (const item of list as { x?: unknown; y?: unknown; color?: unknown }[]) {
+        const x = Number(item?.x);
+        const y = Number(item?.y);
+        if (!isCellInt(x) || !isCellInt(y)) return reply({ ok: false, error: 'Invalid pixel.' });
+        const color = canvas === 'battle' ? TEAM_COLORS[player.team] : parseColor(item?.color);
+        if (color === null) return reply({ ok: false, error: 'Invalid color.' });
+        const key = `${x}:${y}`;
+        wanted.delete(key);
+        wanted.set(key, { x, y, color });
       }
+      const now = Date.now();
+      const charges = chargesOf(player.id, canvas, now);
+      let count = charges.count;
+      const pixels: PixelDTO[] = [];
+      const painted: PixelDTO[] = [];
+      const prevOwners: (number | null)[] = [];
+      const failed: { x: number; y: number; error: string }[] = [];
+      let outOfPaint = '';
+      for (const { x, y, color } of wanted.values()) {
+        const notHere = reachError(x, y);
+        if (notHere) {
+          failed.push({ x, y, error: notHere });
+          continue;
+        }
+        if (count < 1) {
+          outOfPaint ||= `Out of paint. One more in ${formatWait(nextChargeIn({ count, at: charges.at }, chargeRule, now) ?? 0)}.`;
+          failed.push({ x, y, error: outOfPaint });
+          continue;
+        }
+        const { pixel, prevOwnerId, changed } = store.paint(canvas, x, y, color, player.id, places.cached(x, y));
+        pixels.push(pixel);
+        if (!changed) continue;
+        count--;
+        painted.push(pixel);
+        prevOwners.push(prevOwnerId);
+      }
+      if (painted.length) store.setCharges(player.id, canvas, { count, at: charges.at });
+      const stats = ownStats(player.id);
+      reply({ ok: true, pixels, changed: painted.length, failed, stats });
+      if (painted.length) announce(canvas, painted, prevOwners, stats);
     });
 
     socket.on('disconnect', () => locations.delete(socket.id));

@@ -10,14 +10,21 @@ Anyone can overwrite anyone, and the latest edit wins.
 
 There are two canvases, switched with the toggle at the top:
 
-- **Free draw** — paint anything, in any colour.
+- **Free draw** — paint anything, in any colour. You make a draft first, then paint it in one go.
 - **Competition** — every player is randomly put on **Team Red** or **Team Blue** when they join and
   paints only in their team's colour. Teams fight over territory; painting a pixel that is already
   your team's colour does nothing.
 
-Tap or click a pixel inside your square to paint it, or drag across the square to paint a line of
-pixels. To move the map, drag from outside the square (or use two fingers). Zoomed out, a heat map
-shows where people have been painting.
+In **Free draw**, tapping or clicking a pixel inside your square, or dragging across it, puts pixels
+into your **draft**: drawn with a dashed outline, seen only by you, costing no paint, and kept on your
+device until you paint or delete it. The bar above the palette has **Undo** (the last tap or drag;
+Ctrl+Z on a computer), **Delete** (tap twice) and **Paint**, which puts the draft on the map using one
+charge per pixel that changes. Pixels it has no paint for yet, or that are outside your square now,
+stay in the draft for later. In **Competition**, a tap or drag paints straight away.
+
+To move the map, drag from outside the square (or use two fingers). The refresh button at the bottom
+right asks your device for a fresh location, for when your square hasn't caught up with where you
+are. Zoomed out, a heat map shows where people have been painting.
 
 Leaderboards rank pixels currently owned, for your **neighbourhood**, **city**, **country** and
 the **world**, over the past **day**, **week**, **month** or **year** (pixels you still own that you
@@ -120,7 +127,9 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
   zoom and screen, and render as perfect squares. Change the size with `GRID_LEVEL`; the client reads
   it from `/api/config`.
 - **Server** (`server/`): Express + Socket.IO + SQLite. The client reports its location; the server
-  turns it into a cell and is the only authority on which 49 pixels a player may paint. It rejects stale
+  turns it into a cell and is the only authority on which 121 pixels a player may paint. A Free-draw
+  draft is sent as one `paintMany` message, and each of its pixels is checked and charged exactly like
+  a single paint, in order. It rejects stale
   (> 2 min), imprecise (`MAX_ACCURACY_M`, 150 m) and implausibly fast-moving fixes. Simulated
   locations and Wi-Fi-grade precision (`RELAXED_ACCURACY_M`, 5 km) are allowed only in development or,
   with `--local-tools`, for a browser on the host computer that is not coming through a tunnel or

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { haversine } from '../../shared/grid';
 
 export type GeoState =
@@ -7,10 +7,14 @@ export type GeoState =
 
 /**
  * Wraps the Geolocation API. When `simulated` is given (testing tools), it replaces the device
- * position entirely.
+ * position entirely. The second value asks the device for a fresh fix right now (see refresh).
  */
-export function useLocation(enabled: boolean, simulated: { lat: number; lng: number } | null): GeoState {
+export function useLocation(
+  enabled: boolean,
+  simulated: { lat: number; lng: number } | null,
+): [GeoState, () => Promise<GeoState>] {
   const [real, setReal] = useState<GeoState>({ status: 'idle' });
+  const [watchRun, setWatchRun] = useState(0);
   const watchId = useRef<number | null>(null);
 
   useEffect(() => {
@@ -38,10 +42,43 @@ export function useLocation(enabled: boolean, simulated: { lat: number; lng: num
       if (watchId.current !== null) navigator.geolocation.clearWatch(watchId.current);
       watchId.current = null;
     };
-  }, [enabled, simulated === null]);
+  }, [enabled, simulated === null, watchRun]);
 
-  if (simulated) return { status: 'ok', lat: simulated.lat, lng: simulated.lng, accuracy: 0, simulated: true };
-  return real;
+  /**
+   * A fresh, precise fix (no cached one), taken as it is: small moves the watch would ignore as
+   * wander go through. The watch is paused meanwhile (Chrome holds a fresh fix back while a watch
+   * runs) and started again afterwards, which also revives one that had stalled (phones sometimes
+   * stop sending updates) or had been refused before location access was allowed.
+   */
+  const refresh = useCallback((): Promise<GeoState> => {
+    if (simulated) return Promise.resolve({ status: 'ok', lat: simulated.lat, lng: simulated.lng, accuracy: 0, simulated: true });
+    if (!('geolocation' in navigator)) return Promise.resolve({ status: 'unavailable' });
+    if (watchId.current !== null) navigator.geolocation.clearWatch(watchId.current);
+    watchId.current = null;
+    return new Promise((resolve) => {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          const next: GeoState = { status: 'ok', lat: pos.coords.latitude, lng: pos.coords.longitude, accuracy: pos.coords.accuracy, simulated: false };
+          setReal(next);
+          setWatchRun((n) => n + 1);
+          resolve(next);
+        },
+        (err) => {
+          setWatchRun((n) => n + 1);
+          if (err.code === err.PERMISSION_DENIED) {
+            setReal({ status: 'denied' });
+            return resolve({ status: 'denied' });
+          }
+          // Keep whatever fix there was; the caller says this one did not come.
+          resolve({ status: err.code === err.TIMEOUT ? 'locating' : 'unavailable' });
+        },
+        { enableHighAccuracy: true, maximumAge: 0, timeout: 20_000 },
+      );
+    });
+  }, [simulated?.lat, simulated?.lng]);
+
+  if (simulated) return [{ status: 'ok', lat: simulated.lat, lng: simulated.lng, accuracy: 0, simulated: true }, refresh];
+  return [real, refresh];
 }
 
 /**

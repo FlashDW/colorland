@@ -157,5 +157,27 @@ export type PaintResult =
   | { ok: true; changed: boolean; pixel: PixelDTO; stats: PlayerStats }
   | { ok: false; error: string; /** Set when you are out of paint. */ charges?: Charges };
 
+/** One pixel of a draft being painted (colour as '#rrggbb'). */
+export interface DraftPixel {
+  x: number;
+  y: number;
+  color: string;
+}
+
+/**
+ * Answer to 'paintMany' (painting a whole draft). Every pixel goes through the same checks as a
+ * single paint, in order: `pixels` are the ones now painted (or already yours in that colour),
+ * `changed` how many of them used paint, and `failed` the ones left over and why.
+ */
+export type PaintManyResult =
+  | {
+      ok: true;
+      pixels: PixelDTO[];
+      changed: number;
+      failed: { x: number; y: number; error: string }[];
+      stats: PlayerStats;
+    }
+  | { ok: false; error: string };
+
 /** One historical edit for time-lapse replay: [x, y, color, time]. */
 export type EditTuple = [number, number, number, number];

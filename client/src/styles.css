@@ -106,6 +106,36 @@ button:disabled { cursor: default; }
 .icon-btn:hover { background: var(--surface-2); }
 .icon-btn.ghost { box-shadow: none; width: 36px; height: 36px; border-radius: 10px; }
 
+/* Free draw: your draft, above the palette. */
+.draft-bar {
+  width: min(560px, 100%); display: flex; align-items: center; gap: 4px; background: var(--surface);
+  border-radius: 16px; box-shadow: var(--shadow); padding: 6px;
+}
+.draft-bar .icon-btn { flex: none; }
+.draft-bar .icon-btn:disabled { opacity: 0.35; background: none; }
+.draft-delete.armed {
+  width: auto; display: flex; align-items: center; gap: 5px; padding: 0 10px 0 8px;
+  color: var(--danger); background: #fdecea; font-size: 13px; font-weight: 600;
+}
+.draft-delete.armed:hover { background: #fbdcd8; }
+.draft-info {
+  flex: 1; min-width: 0; display: flex; flex-direction: column; padding: 0 6px;
+  font-size: 14px; line-height: 1.25; font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.draft-info b { font-weight: 650; }
+.draft-note { font-size: 12px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; }
+.draft-paint {
+  flex: none; height: 40px; min-width: 92px; padding: 0 18px; border-radius: 12px; background: var(--ink); color: #fff;
+  font-size: 14px; font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+.draft-paint:hover:not(:disabled) { background: #333; }
+.draft-paint:disabled { background: var(--surface-2); color: var(--ink-3); }
+.icon-btn.spinning svg { animation: spin 900ms linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+/* The draft bar makes the bottom taller: keep messages and map credits above it. */
+.app.has-draft .toast { bottom: calc(212px + var(--safe-b)); }
+.app.has-draft .maplibregl-ctrl-bottom-right { bottom: calc(180px + var(--safe-b)); }
+
 .palette {
   display: flex; align-items: center; gap: 12px; background: var(--surface); border-radius: 18px;
   box-shadow: var(--shadow); padding: 10px 12px; max-width: 100%;
@@ -325,4 +355,7 @@ button:disabled { cursor: default; }
   .maplibregl-ctrl-bottom-right { bottom: calc(140px + var(--safe-b)); }
   .dev { padding: 8px; font-size: 12px; }
   .toast { bottom: calc(170px + var(--safe-b)); }
+  .app.has-draft .toast { bottom: calc(232px + var(--safe-b)); }
+  .app.has-draft .maplibregl-ctrl-bottom-right { bottom: calc(200px + var(--safe-b)); }
+  .draft-bar { width: 100%; }
 }

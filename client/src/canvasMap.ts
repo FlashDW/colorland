@@ -39,12 +39,20 @@ const BLANK_STYLE: StyleSpecification = {
 
 type FC = GeoJSON.FeatureCollection;
 const fc = (features: GeoJSON.Feature[] = []): FC => ({ type: 'FeatureCollection', features });
+/** Dark colours get a light dashed outline in a draft, light ones a dark one. */
+const isDark = (hex: string) => {
+  const n = parseInt(hex.slice(1), 16);
+  return 0.299 * (n >> 16) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255) < 110;
+};
 
 export interface CanvasMapEvents {
   /** A click or tap on a cell you cannot paint right now (out of reach, zoomed out, no location). */
   onCellClick: (cell: Cell, zoom: number) => void;
-  /** Paint this cell: a press inside your reach, or a cell crossed while dragging (`dragging`). */
-  onPaintCell: (cell: Cell, dragging: boolean) => void;
+  /**
+   * Paint this cell: a press inside your reach, or a cell crossed while dragging (`dragging`).
+   * `stroke` numbers the press or drag it belongs to (one tap or drag is one undo step in a draft).
+   */
+  onPaintCell: (cell: Cell, dragging: boolean, stroke: number) => void;
   onZoom: (zoom: number) => void;
   onVisibleChunks: (keys: string[]) => void;
   /** A click or tap on an area drawn for the open leaderboard (not on a pixel you can paint). */
@@ -97,6 +105,7 @@ export class CanvasMap {
   private destroyed = false;
   private flashTimer = 0;
   private radius: number;
+  private draft: { x: number; y: number; color: string }[] = [];
 
   constructor(
     private container: HTMLElement,
@@ -179,6 +188,7 @@ export class CanvasMap {
     this.updateViewport();
     this.ev.onZoom(this.map.getZoom());
     this.setReach(this.reach);
+    this.setDraft(this.draft);
     if (this.pendingFly) this.flyToCell(...this.pendingFly);
     this.pendingFly = null;
   }
@@ -288,6 +298,26 @@ export class CanvasMap {
       source: 'replay',
       layout: { visibility: 'none' },
       paint: { 'fill-color': ['get', 'c'], 'fill-antialias': false },
+    });
+    // Your draft (Free draw): pixels not painted yet, each with a dashed outline.
+    m.addSource('draft', { type: 'geojson', data: fc(), buffer: 0, tolerance: 0 });
+    m.addLayer({
+      id: 'draft-fill',
+      type: 'fill',
+      source: 'draft',
+      paint: { 'fill-color': ['get', 'c'], 'fill-antialias': false },
+    });
+    m.addLayer({
+      id: 'draft-line',
+      type: 'line',
+      source: 'draft',
+      minzoom: PAINT_MIN_ZOOM,
+      paint: {
+        'line-color': ['case', ['get', 'dark'], '#ffffff', '#111111'],
+        'line-opacity': 0.85,
+        'line-width': 1.5,
+        'line-dasharray': [1.5, 1.5],
+      },
     });
     m.addSource('reach', { type: 'geojson', data: fc() });
     m.addLayer({
@@ -592,6 +622,18 @@ export class CanvasMap {
     (this.map.getSource('reach') as GeoJSONSource).setData(fc(features));
   }
 
+  /** Shows a draft over the canvas (an empty list hides it). */
+  setDraft(pixels: { x: number; y: number; color: string }[]) {
+    this.draft = pixels;
+    if (!this.ready) return;
+    const features: GeoJSON.Feature[] = pixels.map((p) => ({
+      type: 'Feature',
+      properties: { c: p.color, dark: isDark(p.color) },
+      geometry: { type: 'Polygon', coordinates: [cellRing(p.x, p.y, this.level)] },
+    }));
+    (this.map.getSource('draft') as GeoJSONSource).setData(fc(features));
+  }
+
   setColor(hex: string) {
     this.color = hex;
   }
@@ -637,6 +679,7 @@ export class CanvasMap {
   // Double-click / double-tap zooms in only until your square fills most of the screen, and never
   // when the taps land on pixels you can paint (tapping fast to paint used to zoom in).
   private gesture: { last: Cell; pending: Cell | null } | null = null;
+  private stroke = 0;
   private touchStart: { t: number; x: number; y: number; moved: boolean } | null = null;
   private lastTap: { t: number; x: number; y: number } | null = null;
   private lastTouchAt = 0;
@@ -677,7 +720,7 @@ export class CanvasMap {
       if (!this.paintable(cell)) return;
       e.preventDefault(); // this drag paints instead of moving the map
       this.gesture = { last: cell, pending: null };
-      this.ev.onPaintCell(cell, false);
+      this.ev.onPaintCell(cell, false, ++this.stroke);
     });
     m.on('mousemove', (e) => {
       const cell = this.cellAt(e.lngLat);
@@ -709,6 +752,7 @@ export class CanvasMap {
       if (!this.paintable(cell)) return;
       e.preventDefault(); // no panning, no double-tap zoom: this touch paints
       this.gesture = { last: cell, pending: cell };
+      this.stroke++;
     });
     m.on('touchmove', (e) => {
       if (e.points.length !== 1) return;
@@ -723,7 +767,7 @@ export class CanvasMap {
       // No emulated mouse events or click afterwards: the touch already painted. (After a drag the
       // browser sends none anyway, and marks the event uncancelable.)
       if (g && e.originalEvent.cancelable) e.originalEvent.preventDefault();
-      if (g?.pending) this.ev.onPaintCell(g.pending, false); // a tap on a pixel
+      if (g?.pending) this.ev.onPaintCell(g.pending, false, this.stroke); // a tap on a pixel
       const s = this.touchStart;
       this.touchStart = null;
       if (g || !s || s.moved || Date.now() - s.t > 300 || e.originalEvent.touches.length > 0) {
@@ -755,7 +799,7 @@ export class CanvasMap {
     const g = this.gesture!;
     if (cell.x === g.last.x && cell.y === g.last.y) return;
     if (g.pending) {
-      this.ev.onPaintCell(g.pending, true);
+      this.ev.onPaintCell(g.pending, true, this.stroke);
       g.pending = null;
     }
     const dx = cell.x - g.last.x;
@@ -763,7 +807,7 @@ export class CanvasMap {
     const steps = Math.max(Math.abs(dx), Math.abs(dy));
     for (let i = 1; i <= steps; i++) {
       const c = { x: g.last.x + Math.round((dx * i) / steps), y: g.last.y + Math.round((dy * i) / steps) };
-      if (this.paintable(c)) this.ev.onPaintCell(c, true);
+      if (this.paintable(c)) this.ev.onPaintCell(c, true, this.stroke);
     }
     g.last = cell;
   }

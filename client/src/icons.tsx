@@ -34,3 +34,12 @@ export const IconPlay = () => (
 export const IconPause = () => (
   <svg {...base}><path d="M8 5v14M16 5v14" strokeWidth={3} /></svg>
 );
+export const IconUndo = () => (
+  <svg {...base}><path d="M9 14L4 9l5-5" /><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" /></svg>
+);
+export const IconTrash = () => (
+  <svg {...base}><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3" /></svg>
+);
+export const IconRefresh = () => (
+  <svg {...base}><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8" /><path d="M4 3v5h5" /><path d="M4 13a8 8 0 0 0 14.3 4.9L20 16" /><path d="M20 21v-5h-5" /></svg>
+);

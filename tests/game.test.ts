@@ -12,7 +12,7 @@ import { TileRenderer } from '../server/tiles.js';
 import { assembleRings, hoodOutline, makeHood, Neighbourhoods, overpassProvider, parseOverpass, pointInRings, TooBigError, type Hood } from '../server/neighbourhoods.js';
 import { createServer, get } from 'node:http';
 import { lngLatToCell, gridToLngLat, isWithinReach } from '../shared/grid.js';
-import type { Leaderboard, LocationStatus, PaintResult, PixelDTO } from '../shared/protocol.js';
+import { TEAM_COLORS, type Leaderboard, type LocationStatus, type PaintManyResult, type PaintResult, type PixelDTO } from '../shared/protocol.js';
 
 const LEVEL = 21;
 const dir = mkdtempSync(join(tmpdir(), 'colorland-'));
@@ -424,6 +424,74 @@ test('painting uses paint charges, one per pixel that changes, each canvas its o
     const again = await paint(s, c.x + 3, c.y, '#ff0000');
     assert.ok(again.ok && again.changed);
     assert.equal(again.ok && again.stats.charges!.free.count, 0);
+  } finally {
+    sockets.forEach((s) => s.close());
+    await app.close();
+    await start();
+  }
+});
+
+test('a draft is painted in one go: each pixel checked and charged like a single paint, in order', async () => {
+  sockets.forEach((s) => s.close());
+  await app.close();
+  await start({ ...baseOpts, paintCharges: 4, chargeEveryMs: 60_000 });
+  try {
+    const { body } = await register('drafter');
+    const s = await joinGame(body.token);
+    const many = (pixels: object[], canvas = 'free', socket = s) =>
+      socket.emitWithAck('paintMany', { canvas, pixels }) as Promise<PaintManyResult>;
+    const P = { lat: 48.86, lng: 2.36 };
+    const c = lngLatToCell(P.lng, P.lat, LEVEL);
+    const px = (dx: number, color: string) => ({ x: c.x + dx, y: c.y, color });
+
+    // Without a location nothing is painted, and each pixel says why.
+    const early = await many([px(0, '#ff0000')]);
+    assert.ok(early.ok);
+    assert.deepEqual(early.ok && early.failed, [{ x: c.x, y: c.y, error: 'Waiting for your location.' }]);
+    await locate(s, P.lat, P.lng);
+
+    // Malformed drafts are refused whole.
+    assert.equal((await many([])).ok, false);
+    const bad = await many([px(0, '#ff0000'), px(1, 'nope')]);
+    assert.ok(!bad.ok && /Invalid color/.test(bad.error));
+    const tooMany = await many(Array.from({ length: 50 }, (_, i) => ({ x: c.x + (i % 7) - 3, y: c.y + Math.floor(i / 7) - 3, color: '#ff0000' })));
+    assert.ok(!tooMany.ok && /At most 49/.test(tooMany.error));
+
+    const watcher = await joinGame(alice);
+    watcher.emit('subscribe', { canvas: 'free', keys: [`${Math.floor(c.x / 256)}:${Math.floor(c.y / 256)}`] });
+    await new Promise((r) => setTimeout(r, 50));
+    const live: PixelDTO[] = [];
+    watcher.on('pixel', ({ pixel }: { pixel: PixelDTO }) => live.push(pixel));
+
+    assert.ok((await paint(s, c.x, c.y, '#ff0000')).ok); // 3 charges left
+    const r = await many([
+      px(0, '#ff0000'), // already yours in this colour: free
+      px(1, '#0000ff'), // replaced by a later entry for the same pixel
+      px(9, '#0000ff'), // outside the 7×7 block
+      px(2, '#0000ff'),
+      px(1, '#00ff00'),
+      px(3, '#0000ff'), // the last charge
+      px(-1, '#0000ff'), // no paint left
+    ]);
+    assert.ok(r.ok);
+    if (!r.ok) return;
+    assert.equal(r.changed, 3);
+    assert.deepEqual(r.pixels.map((p) => [p.x - c.x, p.color]), [[0, 0xff0000], [2, 0x0000ff], [1, 0x00ff00], [3, 0x0000ff]]);
+    assert.deepEqual(r.failed.map((f) => f.x - c.x), [9, -1]);
+    assert.match(r.failed[0].error, /out of reach/);
+    assert.match(r.failed[1].error, /Out of paint\. One more in \d:\d\d\./);
+    assert.equal(r.stats.charges!.free.count, 0);
+    assert.equal(r.stats.free.owned, 4);
+    const pixels = (await (await fetch(`${url}/api/chunks/free/${Math.floor(c.x / 256)}/${Math.floor(c.y / 256)}`)).json()).pixels as PixelDTO[];
+    assert.equal(pixels.find((p) => p.x === c.x + 1 && p.y === c.y)?.color, 0x00ff00);
+    assert.equal(pixels.some((p) => p.x === c.x - 1 && p.y === c.y), false, 'not painted');
+    await new Promise((r) => setTimeout(r, 100));
+    assert.deepEqual(live.map((p) => p.x - c.x).sort(), [0, 1, 2, 3], 'everyone watching sees each change');
+
+    // On the competition canvas, a draft (if one were sent) still paints in your team colour.
+    const battle = await many([px(0, '#123456')], 'battle');
+    assert.ok(battle.ok && battle.changed === 1);
+    assert.equal(battle.ok && battle.pixels[0].color, TEAM_COLORS[body.team as 'red' | 'blue']);
   } finally {
     sockets.forEach((s) => s.close());
     await app.close();

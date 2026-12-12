@@ -15,6 +15,7 @@ import {
   type EditTuple,
   type Leaderboard,
   type LocationStatus,
+  type PaintManyResult,
   type PaintResult,
   type Period,
   type PixelDTO,
@@ -27,11 +28,13 @@ import countriesUrl from '../../shared/countries.json?url';
 import { chargesNow, formatWait, nextChargeIn } from '../../shared/charges';
 import { ChargeMeter, toLocalCharges, type LocalCharges } from './Charges';
 import { DevPanel } from './DevPanel';
-import { IconBoard, IconClose, IconLocate, IconPause, IconPlay, IconReplay, Logo } from './icons';
+import { Draft, draftKey } from './draft';
+import { DraftBar } from './DraftBar';
+import { IconBoard, IconClose, IconLocate, IconPause, IconPlay, IconRefresh, IconReplay, Logo } from './icons';
 import { Onboarding } from './Onboarding';
 import { Palette } from './Palette';
 import { CANVAS_NAMES, LeaderboardPanel, ProfilePanel, TeamScore, type BoardState } from './Panels';
-import { useLocation } from './useLocation';
+import { useLocation, type GeoState } from './useLocation';
 
 type Panel = null | { kind: 'leaderboard' } | { kind: 'profile'; username: string };
 type Toast = { id: number; text: string; tone: 'ok' | 'info' | 'error' };
@@ -43,6 +46,7 @@ const CUSTOM_KEY = 'colorland.custom';
 const CANVAS_KEY = 'colorland.canvas';
 const SCOPE_KEY = 'colorland.scope';
 const PERIOD_KEY = 'colorland.period';
+const DRAFT_HINT_KEY = 'colorland.draftHint';
 /** The leaderboard area last picked ("nearby" was the name of the neighbourhood board). */
 const savedScope = (): BoardScope => {
   const s = localStorage.getItem(SCOPE_KEY);
@@ -142,7 +146,7 @@ export function App() {
 
   // Testing tools: the server offers them in development, or to the browser on the host computer.
   const devEnabled = !!config?.devLocationAllowed;
-  const geo = useLocation(!!token, devEnabled ? sim : null);
+  const [geo, refreshGeo] = useLocation(!!token, devEnabled ? sim : null);
   const paintColor = canvas === 'battle' && me ? colorToHex(TEAM_COLORS[me.team]) : color;
 
   const mapEl = useRef<HTMLDivElement>(null);
@@ -156,6 +160,17 @@ export function App() {
   live.current = { reach, paintColor, me, geo, reachError, canvas, replay };
 
   const say = useCallback((text: string, tone: Toast['tone'] = 'info') => setToast({ id: Date.now(), text, tone }), []);
+
+  // ---- Free-draw draft ----
+  // In Free draw, taps and drags go into a draft saved on this device; Paint puts it on the map.
+  const draft = useRef<Draft>(null as unknown as Draft);
+  draft.current ??= Draft.load();
+  const [draftVersion, setDraftVersion] = useState(0);
+  const bumpDraft = useCallback(() => setDraftVersion((v) => v + 1), []);
+  const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
+  sendingRef.current = sending;
+  const lastStroke = useRef(-1);
 
   // ---- paint charges ----
   // Paints are counted here as they are sent, so a quick drag stops when the paint runs out;
@@ -241,6 +256,9 @@ export function App() {
     setMe(null);
     chargesRef.current = {};
     setCharges({});
+    draft.current.clear(); // it belongs to this player
+    draft.current.save();
+    bumpDraft();
     setPanel(null);
     setReach(null);
     flewHome.current = false;
@@ -277,7 +295,7 @@ export function App() {
         onCellClick: (cell, z) => handleCellClick(cell, z),
         onAreaClick: (id) => handleAreaClick(id),
         onMoveEnd: () => setMapMoves((n) => n + 1),
-        onPaintCell: (cell, dragging) => paintCell(cell, dragging),
+        onPaintCell: (cell, dragging, stroke) => paintCell(cell, dragging, stroke),
       },
       live.current.canvas,
     );
@@ -338,30 +356,63 @@ export function App() {
   }, [canvas]);
 
   // Report our position to the server, which decides which pixels we may paint.
+  const sendLocation = useCallback(
+    (g: GeoState) =>
+      new Promise<LocationStatus | null>((resolve) => {
+        const s = socket.current;
+        if (!s?.connected || g.status !== 'ok') return resolve(null);
+        s.timeout(15_000).emit(
+          'location',
+          { lat: g.lat, lng: g.lng, accuracy: g.accuracy, simulated: g.simulated || undefined },
+          (err: Error | null, r: LocationStatus) => {
+            if (err) return resolve(null);
+            if (r.ok) {
+              setReach((prev) => (prev && prev.x === r.x && prev.y === r.y ? prev : { x: r.x, y: r.y }));
+              setReachError('');
+            } else {
+              setReach(null);
+              setReachError(r.reason);
+            }
+            resolve(r);
+          },
+        );
+      }),
+    [],
+  );
   const geoKey = geo.status === 'ok' ? `${geo.lat},${geo.lng},${geo.accuracy},${geo.simulated}` : geo.status;
   useEffect(() => {
     if (!connected || geo.status !== 'ok') {
       if (geo.status !== 'ok') setReach(null);
       return;
     }
-    const send = () =>
-      socket.current?.emit(
-        'location',
-        { lat: geo.lat, lng: geo.lng, accuracy: geo.accuracy, simulated: geo.simulated || undefined },
-        (r: LocationStatus) => {
-          if (r.ok) {
-            setReach((prev) => (prev && prev.x === r.x && prev.y === r.y ? prev : { x: r.x, y: r.y }));
-            setReachError('');
-          } else {
-            setReach(null);
-            setReachError(r.reason);
-          }
-        },
-      );
+    const send = () => void sendLocation(geo);
     send();
     const t = setInterval(send, 45_000); // keep the server-side location fresh
     return () => clearInterval(t);
   }, [connected, geoKey]);
+
+  /** The refresh button: a fresh fix from the device, sent to the server, and the map follows. */
+  const [refreshing, setRefreshing] = useState(false);
+  const refreshLocation = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    const before = live.current.reach;
+    const g = await refreshGeo();
+    if (g.status !== 'ok') {
+      setRefreshing(false);
+      if (g.status === 'denied') say('Allow location access to paint the pixels around you.', 'error');
+      else if (g.status === 'locating') say("Couldn't get a fresh location yet. Try again in a moment (it is quicker outdoors).", 'error');
+      else say('Location is unavailable on this device.', 'error');
+      return;
+    }
+    const r = await sendLocation(g);
+    setRefreshing(false);
+    if (!r) return say('Reconnecting… try again in a moment.', 'error');
+    if (!r.ok) return say(r.reason, 'error');
+    const moved = !before || before.x !== r.x || before.y !== r.y;
+    if (cm.current) cm.current.flyToCell({ x: r.x, y: r.y }, cm.current.homeZoom());
+    say(moved ? 'Location updated: your square has moved here.' : 'Location updated: you are in the same spot.', 'ok');
+  };
 
   useEffect(() => {
     cm.current?.setReach(reach);
@@ -370,6 +421,38 @@ export function App() {
       setTimeout(() => cm.current && cm.current.flyToCell(reach, cm.current.homeZoom()), 300);
     }
   }, [reach]);
+
+  // The draft is drawn in Free draw only (and not during a time-lapse), and saved as it changes.
+  const draftShown = canvas === 'free' && !replay && !!token;
+  useEffect(() => {
+    cm.current?.setDraft(draftShown ? draft.current.list() : []);
+  }, [draftVersion, draftShown, config]);
+  useEffect(() => {
+    const t = setTimeout(() => draft.current.save(), 300);
+    return () => clearTimeout(t);
+  }, [draftVersion]);
+  useEffect(() => {
+    // Also when the page is closed or put away before that.
+    const save = () => draft.current.save();
+    window.addEventListener('pagehide', save);
+    document.addEventListener('visibilitychange', save);
+    return () => {
+      window.removeEventListener('pagehide', save);
+      document.removeEventListener('visibilitychange', save);
+    };
+  }, []);
+  // Ctrl+Z (⌘Z) takes back the last change to the draft.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== 'z') return;
+      if (live.current.canvas !== 'free' || live.current.replay || sendingRef.current) return;
+      if ((e.target as HTMLElement | null)?.closest?.('input, textarea, select, [contenteditable]')) return;
+      e.preventDefault();
+      if (draft.current.undo()) bumpDraft();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   // ---- leaderboards, and the areas they rank drawn on the map ----
   const boardOpen = panel?.kind === 'leaderboard';
@@ -602,11 +685,15 @@ export function App() {
     paintCell(cell, false);
   }
 
-  /** Paints one cell inside your reach (the map only calls this for cells you can paint). */
-  function paintCell(cell: Cell, dragging: boolean) {
+  /**
+   * A cell inside your reach was tapped or dragged over (the map only calls this for cells you can
+   * paint). Free draw: it goes into your draft. Competition: it is painted straight away.
+   */
+  function paintCell(cell: Cell, dragging: boolean, stroke = -1) {
     const { paintColor, me, canvas, replay } = live.current;
     const m = cm.current;
     if (!m || replay) return;
+    if (canvas === 'free') return draftCell(cell, stroke);
     const s = socket.current;
     if (!s?.connected) return say('Reconnecting…', 'error');
     const value = parseInt(paintColor.slice(1), 16);
@@ -625,15 +712,127 @@ export function App() {
     s.emit('paint', { canvas, x: cell.x, y: cell.y, color: paintColor }, (res: PaintResult) => {
       inFlight.current[canvas] = Math.max(0, inFlight.current[canvas] - 1);
       takeCharges(res.ok ? res.stats.charges : res.charges && { [canvas]: res.charges });
+      const shown = live.current.canvas === canvas; // not if the map has switched canvas since
       if (res.ok) {
         // Not forced: if someone else's newer edit already arrived, theirs stays.
-        m.applyPixel(res.pixel);
+        if (shown) m.applyPixel(res.pixel);
         setMe((prev) => ({ ...res.stats, hasPassword: prev?.hasPassword }));
         if (!res.changed && !dragging && canvas === 'battle' && me) say(`Already Team ${TEAM_NAMES[me.team]}`);
       } else {
-        m.restorePixel(cell.x, cell.y, prev);
+        if (shown) m.restorePixel(cell.x, cell.y, prev);
         say(res.error, 'error');
       }
+    });
+  }
+
+  /** Puts a cell into the Free-draw draft, in the current colour. */
+  function draftCell(cell: Cell, stroke: number) {
+    const { paintColor, me } = live.current;
+    const m = cm.current;
+    const d = draft.current;
+    if (!m || sendingRef.current) return;
+    const newStroke = stroke < 0 || stroke !== lastStroke.current;
+    if (newStroke) {
+      d.begin();
+      lastStroke.current = stroke;
+    }
+    // Already yours in this colour: painting it would change nothing, so it leaves the draft.
+    const real = m.getPixel(cell.x, cell.y);
+    const same = !!real && real.color === parseInt(paintColor.slice(1), 16) && real.owner === me?.username;
+    const r = d.set(cell.x, cell.y, same ? null : paintColor);
+    if (r === 'full') {
+      if (newStroke || stroke < 0) say(`Your draft is full (${d.size.toLocaleString()} pixels). Paint it or delete some first.`, 'error');
+      return;
+    }
+    if (r !== 'changed') return;
+    if (!same) m.flash(cell);
+    bumpDraft();
+    if (!localStorage.getItem(DRAFT_HINT_KEY)) {
+      localStorage.setItem(DRAFT_HINT_KEY, '1');
+      say('Drafted. Add as many pixels as you like, then press Paint to put them on the map.');
+    }
+  }
+
+  const undoDraft = () => {
+    if (!sending && draft.current.undo()) bumpDraft();
+  };
+  const deleteDraft = () => {
+    if (sending) return;
+    draft.current.clear();
+    bumpDraft();
+    say('Draft deleted.');
+  };
+
+  /** Paints the draft: the pixels inside your square, as far as your paint goes. */
+  function paintDraft() {
+    const d = draft.current;
+    const m = cm.current;
+    const s = socket.current;
+    const { reach, reachError, geo, me } = live.current;
+    if (!m || !config || sendingRef.current || !d.size) return;
+    if (!s?.connected) return say('Reconnecting…', 'error');
+    if (!reach) {
+      if (geo.status === 'denied') return say('Allow location access to paint the pixels around you.', 'error');
+      return say(reachError || 'Still finding your location…', 'error');
+    }
+    const r = config.reachRadius;
+    const here = d.list().filter((p) => Math.abs(p.x - reach.x) <= r && Math.abs(p.y - reach.y) <= r);
+    if (!here.length) return say('Your draft is outside your square. Go back there to paint it.', 'error');
+    const t = Date.now();
+    const local = chargesRef.current.free;
+    const cur = local ? chargesNow(local, local, t) : null;
+    if (local && cur && cur.count < 1) {
+      return say(`Out of paint. One more in ${formatWait(nextChargeIn(cur, local, t) ?? 0)}.`, 'error');
+    }
+    // Count the paint as used now (the server has the final say), and show the pixels right away
+    // so nothing flickers when the draft lifts off them.
+    const spend = cur ? Math.min(cur.count, here.length) : here.length;
+    if (local && cur) {
+      chargesRef.current = { ...chargesRef.current, free: { ...local, count: cur.count - spend, at: cur.at } };
+      setCharges(chargesRef.current);
+    }
+    inFlight.current.free += spend;
+    const before = new Map<string, PixelDTO | undefined>();
+    for (const p of here) {
+      before.set(draftKey(p.x, p.y), m.getPixel(p.x, p.y));
+      m.applyPixel({ x: p.x, y: p.y, color: parseInt(p.color.slice(1), 16), owner: me?.username ?? null, t: 0 }, true);
+    }
+    const undoShown = (keys: Iterable<string>) => {
+      if (live.current.canvas !== 'free') return; // the map shows the other canvas now
+      for (const k of keys) {
+        const [x, y] = k.split(':').map(Number);
+        m.restorePixel(x, y, before.get(k));
+      }
+    };
+    const away = d.size - here.length;
+    setSending(true);
+    sendingRef.current = true;
+    s.timeout(20_000).emit('paintMany', { canvas: 'free', pixels: here }, (err: Error | null, res: PaintManyResult) => {
+      setSending(false);
+      sendingRef.current = false;
+      inFlight.current.free = Math.max(0, inFlight.current.free - spend);
+      if (err || !res.ok) {
+        undoShown(before.keys());
+        if (local && chargesRef.current.free) {
+          const c = chargesRef.current.free;
+          chargesRef.current = { ...chargesRef.current, free: { ...c, count: Math.min(c.max, c.count + spend) } };
+          setCharges(chargesRef.current);
+        }
+        return say(!err && !res.ok ? res.error : 'No answer from the server. Your draft is kept: try again.', 'error');
+      }
+      takeCharges(res.stats.charges);
+      setMe((prev) => ({ ...res.stats, hasPassword: prev?.hasPassword }));
+      if (live.current.canvas === 'free') for (const p of res.pixels) m.applyPixel(p);
+      undoShown(res.failed.map((f) => draftKey(f.x, f.y)));
+      d.remove(res.pixels.map((p) => draftKey(p.x, p.y)));
+      bumpDraft();
+      const n = res.changed;
+      const head = n ? `Painted ${n.toLocaleString()} pixel${n === 1 ? '' : 's'}.` : 'Nothing new to paint.';
+      if (!d.size) return say(head, 'ok');
+      const wait = res.failed.map((f) => /Out of paint\. One more in (\d+:\d\d)/.exec(f.error)?.[1]).find(Boolean);
+      const outside = away > 0 || res.failed.some((f) => !/Out of paint/.test(f.error));
+      const why = [wait && `more paint in ${wait}`, outside && 'some are outside your square'].filter(Boolean).join('; ');
+      say(`${head} ${d.size.toLocaleString()} still in your draft${why ? ` (${why})` : ''}.`, n ? 'ok' : 'info');
     });
   }
 
@@ -674,6 +873,15 @@ export function App() {
   // A rough fix (Wi-Fi on a laptop) is worth knowing about, but not worth a banner.
   const roughFix = geo.status === 'ok' && !geo.simulated && geo.accuracy > 60 ? Math.round(geo.accuracy) : null;
 
+  // The draft bar: how much of the draft is inside your square, and how much paint there is for it.
+  const showDraftBar = draftShown && (draft.current.size > 0 || draft.current.canUndo);
+  let draftHere = 0;
+  if (showDraftBar && reach && config) {
+    const r = config.reachRadius;
+    for (const p of draft.current.list()) if (Math.abs(p.x - reach.x) <= r && Math.abs(p.y - reach.y) <= r) draftHere++;
+  }
+  const freePaint = charges.free ? chargesNow(charges.free, charges.free, now).count : null;
+
   const pixelMeters = config && geo.status === 'ok' ? Math.round(cellSizeMeters(geo.lat, config.gridLevel)) : null;
   const replayEdit = replay && replayCount > 0 ? replay.edits[replayCount - 1] : replay?.edits[0];
 
@@ -688,7 +896,7 @@ export function App() {
   }
 
   return (
-    <div className={`app canvas-${canvas}`}>
+    <div className={`app canvas-${canvas}${showDraftBar ? ' has-draft' : ''}`}>
       <div ref={mapEl} className="map" />
 
       <header className="topbar">
@@ -753,6 +961,17 @@ export function App() {
             <button className="icon-btn" onClick={startReplay} aria-label="Time-lapse" title="Time-lapse of this area">
               <IconReplay />
             </button>
+            {token && (
+              <button
+                className={`icon-btn${refreshing ? ' spinning' : ''}`}
+                onClick={refreshLocation}
+                aria-label="Refresh your location"
+                title="Refresh your location"
+                aria-busy={refreshing}
+              >
+                <IconRefresh />
+              </button>
+            )}
             <button className="icon-btn locate" onClick={goHome} aria-label="Go to your pixels" title="Go to your pixels">
               <IconLocate />
             </button>
@@ -800,16 +1019,30 @@ export function App() {
             {world.battle && <TeamScore teams={world.battle.teams} />}
           </div>
         ) : (
-          <Palette
-            color={color}
-            custom={custom}
-            onPick={setColor}
-            onCustom={(c) => {
-              setCustom(c);
-              localStorage.setItem(CUSTOM_KEY, c);
-              setColor(c);
-            }}
-          />
+          <>
+            {showDraftBar && (
+              <DraftBar
+                count={draft.current.size}
+                here={draftHere}
+                paint={freePaint}
+                sending={sending}
+                canUndo={draft.current.canUndo}
+                onUndo={undoDraft}
+                onDelete={deleteDraft}
+                onPaint={paintDraft}
+              />
+            )}
+            <Palette
+              color={color}
+              custom={custom}
+              onPick={setColor}
+              onCustom={(c) => {
+                setCustom(c);
+                localStorage.setItem(CUSTOM_KEY, c);
+                setColor(c);
+              }}
+            />
+          </>
         )}
       </div>
 
