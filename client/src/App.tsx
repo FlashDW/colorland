@@ -85,7 +85,27 @@ export function App() {
 
   // ---- bootstrap ----
   useEffect(() => {
-    api.config().then(setConfig, () => setConfigError(true));
+    // The server may still be starting (or restarting): keep trying instead of giving up.
+    let stopped = false;
+    let timer = 0;
+    const load = () =>
+      api.config().then(
+        (c) => {
+          if (stopped) return;
+          setConfig(c);
+          setConfigError(false);
+        },
+        () => {
+          if (stopped) return;
+          setConfigError(true);
+          timer = window.setTimeout(load, 2000);
+        },
+      );
+    load();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
   }, []);
 
   const signOut = useCallback(() => {
@@ -383,8 +403,8 @@ export function App() {
     return (
       <div className="fatal">
         <Logo size={28} />
-        <p>Can't reach the Colorland server.</p>
-        <button className="primary" onClick={() => location.reload()}>Retry</button>
+        <p>Connecting to the Colorland server…</p>
+        <p className="small muted">It may still be starting. Keep the Colorland window open on the computer running the game.</p>
       </div>
     );
   }
