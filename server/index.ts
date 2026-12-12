@@ -14,6 +14,7 @@ process.on('warning', (w) => {
 const { config, onRailway } = await import('./config.js');
 const { createApp } = await import('./app.js');
 const { overpassProvider } = await import('./neighbourhoods.js');
+const { nominatimProvider } = await import('./places.js');
 const { LEGACY_DB_PATH, backupDatabase, copyDatabaseOnce } = await import('./storage.js');
 
 if (copyDatabaseOnce(LEGACY_DB_PATH, config.dbPath)) {
@@ -23,6 +24,7 @@ if (copyDatabaseOnce(LEGACY_DB_PATH, config.dbPath)) {
 const app = createApp({
   ...config,
   hoodProvider: config.neighbourhoods ? overpassProvider() : null,
+  placeProvider: config.places ? nominatimProvider() : null,
   staticDir: 'dist',
 });
 const port = await app.listen();

@@ -17,10 +17,12 @@ Tap or click a pixel inside your square to paint it, or drag across the square t
 pixels. To move the map, drag from outside the square (or use two fingers). Zoomed out, a heat map
 shows where people have been painting.
 
-Leaderboards rank pixels currently owned, for the **world** and for your **neighbourhood**
-(real neighbourhood boundaries from OpenStreetMap, shown as faint borders while the local
-leaderboard is open; where a place has no neighbourhoods, its town, borough or township is used,
-and where OpenStreetMap has neither, the area within about 13 km). The
+Leaderboards rank pixels currently owned, for your **neighbourhood**, **city**, **country** and
+the **world**, over the past **day**, **week**, **month** or **year** (pixels you still own that you
+painted in that time) or **all time**. Neighbourhoods are real boundaries from OpenStreetMap, shown
+as faint borders while the local leaderboard is open; where a place has no neighbourhoods, its town,
+borough or township is used, and where OpenStreetMap has neither, the area within about 13 km.
+Cities and countries come from OpenStreetMap too. The
 **time-lapse** button replays how the area on screen was painted. Accounts have a username and
 password, so you can log in on several devices.
 
@@ -131,6 +133,12 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
   disable lookups. Queries go to the public Overpass servers one at a time, moving on to a mirror
   when one is busy; `OVERPASS_URL` (one URL or a comma-separated list) overrides them. All SQL lives
   in one class to ease a move to PostgreSQL/PostGIS.
+- **Cities and countries** (`server/places.ts`): the map is cut into tiles of about 1 km; the first
+  time a player stands in one (or it holds pixels), its centre is looked up once with OpenStreetMap's
+  Nominatim (at most one request a second) and cached in the database. Each pixel records its city
+  and country, so those leaderboards are plain counts; pixels painted before their tile was known are
+  filled in every couple of minutes. `PLACES=off` turns lookups off; `NOMINATIM_URL` picks another
+  server.
 - **Map** (`client/src/canvasMap.ts`): MapLibre GL with the free OpenFreeMap Positron style (no API key).
   Zoomed out, the canvas comes from server-rendered PNG tiles (one tile pixel = one cell at z13,
   nearest-neighbour overzoom; an edit re-renders only the tiles that contain it). Zoomed in, the client loads 256×256-cell chunks for the viewport only,

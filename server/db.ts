@@ -34,8 +34,11 @@ export interface StoredHood {
   rings: string; // JSON: [lng, lat][][]
 }
 
-/** 1: two canvases, teams, passwords. 2: session tokens stored hashed. */
-const SCHEMA_VERSION = 2;
+/**
+ * 1: two canvases, teams, passwords. 2: session tokens stored hashed. 3: each pixel records the city
+ * and country it is in (for city and country leaderboards).
+ */
+const SCHEMA_VERSION = 3;
 
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS players (
@@ -52,6 +55,8 @@ const SCHEMA = `
     created_at INTEGER NOT NULL
   );
   -- Only pixels that have ever been edited are stored; every other pixel is white.
+  -- city/country: ids in "areas" for where the pixel is, from a lookup of its ~1 km map tile
+  -- (NULL: not looked up yet; 0: looked up, none, e.g. at sea).
   CREATE TABLE IF NOT EXISTS pixels (
     canvas     TEXT NOT NULL,
     x          INTEGER NOT NULL,
@@ -59,6 +64,8 @@ const SCHEMA = `
     color      INTEGER NOT NULL,
     owner_id   INTEGER NOT NULL REFERENCES players(id),
     updated_at INTEGER NOT NULL,
+    city       INTEGER,
+    country    INTEGER,
     PRIMARY KEY (canvas, x, y)
   ) WITHOUT ROWID;
   -- Append-only history of every successful edit (used for time-lapse replay).
@@ -93,6 +100,20 @@ const SCHEMA = `
     tile       TEXT PRIMARY KEY,
     fetched_at INTEGER NOT NULL
   );
+  -- Cities and countries, for city and country leaderboards.
+  CREATE TABLE IF NOT EXISTS areas (
+    id   INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL CHECK (kind IN ('city', 'country')),
+    key  TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL
+  );
+  -- The city and country of each looked-up ~1 km map tile (ids in "areas"; 0 = none).
+  CREATE TABLE IF NOT EXISTS place_tiles (
+    tile       TEXT PRIMARY KEY,
+    city       INTEGER NOT NULL,
+    country    INTEGER NOT NULL,
+    fetched_at INTEGER NOT NULL
+  ) WITHOUT ROWID;
 `;
 
 const INDEXES = `
@@ -101,6 +122,10 @@ const INDEXES = `
   CREATE INDEX IF NOT EXISTS edits_area ON edits (canvas, x, y);
   CREATE INDEX IF NOT EXISTS ownership_rank ON ownership (canvas, owned DESC);
   CREATE INDEX IF NOT EXISTS hoods_bbox ON neighbourhoods (west, east, south, north);
+  CREATE INDEX IF NOT EXISTS pixels_recent ON pixels (canvas, updated_at);
+  CREATE INDEX IF NOT EXISTS pixels_city ON pixels (canvas, city, updated_at);
+  CREATE INDEX IF NOT EXISTS pixels_country ON pixels (canvas, country, updated_at);
+  CREATE INDEX IF NOT EXISTS pixels_unplaced ON pixels (x, y) WHERE country IS NULL;
 `;
 
 const randomTeam = (): Team => (Math.random() < 0.5 ? 'red' : 'blue');
@@ -135,8 +160,10 @@ export class Store {
                      WHERE o.canvas = ? GROUP BY pl.team`),
       playerCount: p('SELECT COUNT(*) AS n FROM players'),
       prevPixel: p('SELECT owner_id, color FROM pixels WHERE canvas = ? AND x = ? AND y = ?'),
-      upsertPixel: p(`INSERT INTO pixels (canvas, x, y, color, owner_id, updated_at) VALUES (?, ?, ?, ?, ?, ?)
-                      ON CONFLICT (canvas, x, y) DO UPDATE SET color = excluded.color, owner_id = excluded.owner_id, updated_at = excluded.updated_at`),
+      upsertPixel: p(`INSERT INTO pixels (canvas, x, y, color, owner_id, updated_at, city, country) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                      ON CONFLICT (canvas, x, y) DO UPDATE SET color = excluded.color, owner_id = excluded.owner_id,
+                        updated_at = excluded.updated_at, city = COALESCE(excluded.city, pixels.city),
+                        country = COALESCE(excluded.country, pixels.country)`),
       insertEdit: p('INSERT INTO edits (canvas, x, y, color, player_id, created_at) VALUES (?, ?, ?, ?, ?, ?)'),
       addOwned: p(`INSERT INTO ownership (player_id, canvas, owned) VALUES (?, ?, ?)
                    ON CONFLICT (player_id, canvas) DO UPDATE SET owned = owned + excluded.owned`),
@@ -162,6 +189,25 @@ export class Store {
                        rings = excluded.rings, fetched_at = excluded.fetched_at`),
       coverage: p('SELECT fetched_at FROM hood_coverage WHERE tile = ?'),
       setCoverage: p('INSERT OR REPLACE INTO hood_coverage (tile, fetched_at) VALUES (?, ?)'),
+      // Leaderboards for a time frame and/or a city or country: pixels owned right now, counting
+      // only those painted since a moment (0 = all time).
+      boardWorld: p(`SELECT pl.username, pl.team, c.value FROM (
+                       SELECT owner_id, COUNT(*) AS value FROM pixels WHERE canvas = ? AND updated_at >= ? GROUP BY owner_id
+                     ) c JOIN players pl ON pl.id = c.owner_id ORDER BY c.value DESC, pl.username`),
+      boardCity: p(`SELECT pl.username, pl.team, c.value FROM (
+                      SELECT owner_id, COUNT(*) AS value FROM pixels WHERE canvas = ? AND city = ? AND updated_at >= ? GROUP BY owner_id
+                    ) c JOIN players pl ON pl.id = c.owner_id ORDER BY c.value DESC, pl.username`),
+      boardCountry: p(`SELECT pl.username, pl.team, c.value FROM (
+                         SELECT owner_id, COUNT(*) AS value FROM pixels WHERE canvas = ? AND country = ? AND updated_at >= ? GROUP BY owner_id
+                       ) c JOIN players pl ON pl.id = c.owner_id ORDER BY c.value DESC, pl.username`),
+      areaId: p(`INSERT INTO areas (kind, key, name) VALUES (?, ?, ?)
+                 ON CONFLICT (key) DO UPDATE SET name = excluded.name RETURNING id`),
+      areaName: p('SELECT name FROM areas WHERE id = ?'),
+      placeTile: p('SELECT city, country, fetched_at FROM place_tiles WHERE tile = ?'),
+      setPlaceTile: p('INSERT OR REPLACE INTO place_tiles (tile, city, country, fetched_at) VALUES (?, ?, ?, ?)'),
+      stampPlaces: p(`UPDATE pixels SET city = ?, country = ?
+                      WHERE canvas = ? AND x BETWEEN ? AND ? AND y BETWEEN ? AND ? AND country IS NULL`),
+      unplacedTiles: p('SELECT DISTINCT (x >> ?) AS tx, (y >> ?) AS ty FROM pixels WHERE country IS NULL LIMIT ?'),
     };
   }
 
@@ -212,6 +258,10 @@ export class Store {
           const update = this.db.prepare('UPDATE sessions SET token = ? WHERE token = ?');
           for (const { token } of rows) update.run(hashToken(token), token);
         }
+        // v3: where each pixel is (city, country). Existing pixels are filled in by background lookups.
+        const pixelColumns = (this.db.prepare('PRAGMA table_info(pixels)').all() as { name: string }[]).map((c) => c.name);
+        if (!pixelColumns.includes('city')) this.db.exec('ALTER TABLE pixels ADD COLUMN city INTEGER');
+        if (!pixelColumns.includes('country')) this.db.exec('ALTER TABLE pixels ADD COLUMN country INTEGER');
         this.db.exec(INDEXES);
         this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       }
@@ -315,7 +365,7 @@ export class Store {
    * No-ops (`changed: false`): on the free canvas, repainting your own pixel the colour it already is;
    * on the battle canvas, painting a pixel that is already your team's colour.
    */
-  paint(canvas: CanvasId, x: number, y: number, color: number, playerId: number) {
+  paint(canvas: CanvasId, x: number, y: number, color: number, playerId: number, place?: PlaceIds | null) {
     const now = Date.now();
     let prev: { owner_id: number; color: number } | undefined;
     this.db.exec('BEGIN IMMEDIATE');
@@ -327,7 +377,7 @@ export class Store {
         this.db.exec('ROLLBACK');
         return { pixel: this.pixel(canvas, x, y)!, prevOwnerId: prev!.owner_id, changed: false };
       }
-      this.q.upsertPixel.run(canvas, x, y, color, playerId, now);
+      this.q.upsertPixel.run(canvas, x, y, color, playerId, now, place?.city ?? null, place?.country ?? null);
       this.q.insertEdit.run(canvas, x, y, color, playerId, now);
       if (!prev || prev.owner_id !== playerId) {
         this.q.addOwned.run(playerId, canvas, 1);
@@ -350,10 +400,6 @@ export class Store {
     return this.q.regionColors.all(canvas, x0, x1, y0, y1) as unknown as { x: number; y: number; color: number }[];
   }
 
-  /**
-   * Painted pixels counted per block of 2^shift × 2^shift cells inside a rectangle, busiest first,
-   * as a flat [blockX, blockY, count, ...] list (for the zoomed-out heat map).
-   */
   /**
    * Painted pixels per block of 2^shift × 2^shift cells, busiest first, as flat [x, y, n, …] where
    * (x, y) is the cell at the average position of the block's pixels: a heat spot drawn there stays
@@ -404,7 +450,63 @@ export class Store {
     return (this.q.coverage.get(tile) as { fetched_at: number } | undefined)?.fetched_at;
   }
 
+  // ---------- city / country ----------
+  /**
+   * Leaderboard rows (pixels owned right now that were painted at or after `since`; 0 = all time),
+   * worldwide or in one city or country, most first.
+   */
+  boardRows(canvas: CanvasId, since: number, area?: { kind: 'city' | 'country'; id: number }): LeaderboardEntry[] {
+    const rows = !area
+      ? this.q.boardWorld.all(canvas, since)
+      : area.kind === 'city'
+        ? this.q.boardCity.all(canvas, area.id, since)
+        : this.q.boardCountry.all(canvas, area.id, since);
+    return rows as unknown as LeaderboardEntry[];
+  }
+
+  /** The id of a city or country, added the first time it is seen. */
+  areaId(kind: 'city' | 'country', key: string, name: string): number {
+    return (this.q.areaId.get(kind, key, name) as { id: number }).id;
+  }
+
+  areaName(id: number): string | undefined {
+    return (this.q.areaName.get(id) as { name: string } | undefined)?.name;
+  }
+
+  placeTile(tile: string): (PlaceIds & { fetched_at: number }) | undefined {
+    return this.q.placeTile.get(tile) as (PlaceIds & { fetched_at: number }) | undefined;
+  }
+
+  /** Records where a map tile is, and fills that in on its pixels that do not know yet. */
+  savePlaceTile(tile: string, place: PlaceIds, cells: { x0: number; y0: number; x1: number; y1: number }) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.q.setPlaceTile.run(tile, place.city, place.country, Date.now());
+      this.stampPlaces(place, cells);
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
+  /** Fills in the city and country of pixels in a cell rectangle that do not have them yet. */
+  stampPlaces(place: PlaceIds, { x0, y0, x1, y1 }: { x0: number; y0: number; x1: number; y1: number }) {
+    for (const canvas of ['free', 'battle'] as const) this.q.stampPlaces.run(place.city, place.country, canvas, x0, x1, y0, y1);
+  }
+
+  /** Map tiles (of 2^shift cells) holding pixels whose city and country are not known yet. */
+  unplacedTiles(shift: number, limit: number): { tx: number; ty: number }[] {
+    return this.q.unplacedTiles.all(shift, shift, limit) as { tx: number; ty: number }[];
+  }
+
   close() {
     this.db.close();
   }
+}
+
+/** Ids in the areas table; 0 = none (e.g. at sea). */
+export interface PlaceIds {
+  city: number;
+  country: number;
 }

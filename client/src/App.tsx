@@ -2,13 +2,17 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { io, type Socket } from 'socket.io-client';
 import { cellSizeMeters, colorToHex, gridToLngLat, lngLatToCell, type Cell } from '../../shared/grid';
 import {
+  BOARD_SCOPES,
+  PERIODS,
   TEAM_COLORS,
   TEAM_NAMES,
+  type BoardScope,
   type CanvasId,
   type EditTuple,
   type Leaderboard,
   type LocationStatus,
   type PaintResult,
+  type Period,
   type PixelDTO,
   type PlayerStats,
   type ServerConfig,
@@ -19,7 +23,7 @@ import { DevPanel } from './DevPanel';
 import { IconBoard, IconClose, IconLocate, IconPause, IconPlay, IconReplay, Logo } from './icons';
 import { Onboarding } from './Onboarding';
 import { Palette } from './Palette';
-import { CANVAS_NAMES, LeaderboardPanel, ProfilePanel, TeamScore, type Scope } from './Panels';
+import { CANVAS_NAMES, LeaderboardPanel, ProfilePanel, TeamScore, type BoardState } from './Panels';
 import { useLocation } from './useLocation';
 
 type Panel = null | { kind: 'leaderboard' } | { kind: 'profile'; username: string };
@@ -31,6 +35,16 @@ const COLOR_KEY = 'colorland.color';
 const CUSTOM_KEY = 'colorland.custom';
 const CANVAS_KEY = 'colorland.canvas';
 const SCOPE_KEY = 'colorland.scope';
+const PERIOD_KEY = 'colorland.period';
+/** The leaderboard area last picked ("nearby" was the name of the neighbourhood board). */
+const savedScope = (): BoardScope => {
+  const s = localStorage.getItem(SCOPE_KEY);
+  return s === 'nearby' ? 'hood' : BOARD_SCOPES.includes(s as BoardScope) ? (s as BoardScope) : 'hood';
+};
+const savedPeriod = (): Period => {
+  const p = localStorage.getItem(PERIOD_KEY);
+  return PERIODS.includes(p as Period) ? (p as Period) : 'all';
+};
 /** Replays take 0.15 s per edit, between 3 and 8 seconds in total. */
 const replayMs = (edits: number) => Math.max(3000, Math.min(8000, edits * 150));
 
@@ -40,9 +54,10 @@ export function App() {
   const [token, setTok] = useState<string | null>(getToken());
   const [me, setMe] = useState<PlayerStats | null>(null);
   const [world, setWorld] = useState<Record<CanvasId, Leaderboard | null>>({ free: null, battle: null });
-  const [nearby, setNearby] = useState<Leaderboard | null>(null);
-  const [nearbyState, setNearbyState] = useState<'loading' | 'ready' | 'error'>('loading');
-  const [scope, setScope] = useState<Scope>(() => (localStorage.getItem(SCOPE_KEY) as Scope) || 'nearby');
+  const [board, setBoard] = useState<Leaderboard | null>(null);
+  const [boardState, setBoardState] = useState<BoardState>('loading');
+  const [scope, setScope] = useState<BoardScope>(savedScope);
+  const [period, setPeriod] = useState<Period>(savedPeriod);
   const [canvas, setCanvas] = useState<CanvasId>(() => (localStorage.getItem(CANVAS_KEY) === 'battle' ? 'battle' : 'free'));
   const [connected, setConnected] = useState(false);
   const [color, setColor] = useState(() => localStorage.getItem(COLOR_KEY) ?? '#e53935');
@@ -128,6 +143,7 @@ export function App() {
   useEffect(() => localStorage.setItem(COLOR_KEY, color), [color]);
   useEffect(() => cm.current?.setColor(paintColor), [paintColor]);
   useEffect(() => localStorage.setItem(SCOPE_KEY, scope), [scope]);
+  useEffect(() => localStorage.setItem(PERIOD_KEY, period), [period]);
   useEffect(() => {
     localStorage.setItem(CANVAS_KEY, canvas);
     cm.current?.setCanvas(canvas);
@@ -236,29 +252,33 @@ export function App() {
     }
   }, [reach]);
 
-  // ---- local leaderboard + neighbourhood borders ----
+  // ---- leaderboards (+ neighbourhood borders while the local one is open) ----
   const boardOpen = panel?.kind === 'leaderboard';
-  const nearbyKey = reach ? `${reach.x >> 6}:${reach.y >> 6}` : 'none';
+  // The world, all time, comes live over the socket; every other board is fetched and refreshed.
+  const liveWorld = scope === 'world' && period === 'all';
+  // Boards for an area are reloaded when you move to another ~1 km tile.
+  const areaKey = scope === 'world' ? 'world' : reach ? `${reach.x >> 6}:${reach.y >> 6}` : 'none';
   useEffect(() => {
-    if (!boardOpen || scope !== 'nearby' || !cm.current) {
+    if (!boardOpen || liveWorld || !cm.current) {
       cm.current?.setBorders(null);
       return;
     }
+    if (scope !== 'hood') cm.current.setBorders(null);
     const ctrl = new AbortController();
     const load = () => {
-      const at = live.current.reach ?? cm.current?.centerCell();
-      if (!at) return;
-      api.nearbyLeaderboard(canvas, at.x, at.y, ctrl.signal).then(
+      const at = scope === 'world' ? null : (live.current.reach ?? cm.current?.centerCell() ?? null);
+      if (scope !== 'world' && !at) return;
+      api.leaderboard(canvas, scope, period, at, token, ctrl.signal).then(
         (l) => {
-          setNearby(l);
-          setNearbyState('ready');
-          cm.current?.setBorders(l.borders ?? null);
+          setBoard(l);
+          setBoardState('ready');
+          if (scope === 'hood') cm.current?.setBorders(l.borders ?? null);
         },
         // A failed refresh keeps the board that is already showing.
-        (e: Error) => e.name !== 'AbortError' && setNearbyState((st) => (st === 'ready' ? st : 'error')),
+        (e: Error) => e.name !== 'AbortError' && setBoardState((st) => (st === 'ready' ? st : 'error')),
       );
     };
-    setNearbyState('loading');
+    setBoardState('loading');
     load();
     const t = setInterval(load, 10_000);
     return () => {
@@ -266,7 +286,17 @@ export function App() {
       clearInterval(t);
       cm.current?.setBorders(null);
     };
-  }, [boardOpen, scope, canvas, nearbyKey]);
+  }, [boardOpen, liveWorld, scope, period, canvas, areaKey, token]);
+  const liveBoard = world[canvas];
+  const shownBoard: Leaderboard | null = liveWorld
+    ? liveBoard && {
+        ...liveBoard,
+        you: me ? { rank: me[canvas].owned ? me[canvas].rank : null, value: me[canvas].owned } : undefined,
+      }
+    : board && board.canvas === canvas && board.scope === scope && board.period === period
+      ? board
+      : null;
+  const shownState: BoardState = liveWorld ? (liveBoard ? 'ready' : 'loading') : boardState;
 
   // ---- time-lapse ----
   const startReplay = async () => {
@@ -557,9 +587,10 @@ export function App() {
           canvas={canvas}
           scope={scope}
           onScope={setScope}
-          world={world[canvas]}
-          nearby={nearby?.canvas === canvas ? nearby : null}
-          nearbyState={nearbyState}
+          period={period}
+          onPeriod={setPeriod}
+          board={shownBoard}
+          state={shownState}
           me={me}
           onClose={() => setPanel(null)}
           onOpenPlayer={(u) => setPanel({ kind: 'profile', username: u })}

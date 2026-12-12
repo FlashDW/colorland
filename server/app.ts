@@ -7,6 +7,7 @@ import { Store, type Player } from './db.js';
 import { TileRenderer } from './tiles.js';
 import { hashPassword, hashToken, PASSWORD_MIN, Throttle, validPassword, verifyPassword } from './auth.js';
 import { Neighbourhoods, pointInRings, tierOf, type HoodProvider } from './neighbourhoods.js';
+import { Places, type PlaceProvider } from './places.js';
 import {
   CHUNK_SIZE,
   cellSizeMeters,
@@ -20,15 +21,21 @@ import {
   type Cell,
 } from '../shared/grid.js';
 import {
+  BOARD_SCOPES,
   CANVASES,
+  PERIODS,
+  PERIOD_MS,
   TEAM_COLORS,
   isCanvasId,
   type AuthResult,
+  type BoardScope,
   type CanvasId,
   type Leaderboard,
+  type LeaderboardEntry,
   type LocationPayload,
   type LocationStatus,
   type PaintResult,
+  type Period,
   type PixelDTO,
   type ServerConfig,
   type Team,
@@ -54,6 +61,12 @@ export interface AppOptions {
   hoodProvider: HoodProvider | null;
   /** How long a local leaderboard waits for a first neighbourhood lookup (default 12 s). */
   hoodWaitMs?: number;
+  /** Where city and country names come from; null turns city and country boards off. */
+  placeProvider?: PlaceProvider | null;
+  /** How long a city or country leaderboard waits for a first lookup (default 8 s). */
+  placeWaitMs?: number;
+  /** How long a leaderboard is reused before it is counted again (default 10 s). */
+  boardCacheMs?: number;
   staticDir?: string;
   /**
    * When hosted behind a provider's proxy, the request header that carries the visitor's real IP
@@ -107,11 +120,26 @@ const EDIT_REPLAY_LIMIT = 50_000;
 const MAX_REPLAY_CELLS = 4096;
 /** Most blocks sent for one heat-map view (the busiest ones). */
 const HEAT_LIMIT = 20_000;
+/** Players listed on a leaderboard. */
+const BOARD_TOP = 20;
+/** How often pixels painted before their area was known get their city and country filled in. */
+const BACKFILL_EVERY_MS = 120_000;
 
 export function createApp(opts: AppOptions) {
   const store = new Store(opts.dbPath);
   const hoods = new Neighbourhoods(store, opts.hoodProvider, opts.hoodWaitMs);
   const L = opts.gridLevel;
+  const places = new Places(store, opts.placeProvider ?? null, L, opts.placeWaitMs);
+  const backfill = () => {
+    try {
+      places.backfill();
+    } catch (e) {
+      console.error('[places] backfill failed', e);
+    }
+  };
+  const backfillTimers = opts.placeProvider
+    ? [setTimeout(backfill, 2000).unref(), setInterval(backfill, BACKFILL_EVERY_MS).unref()]
+    : [];
   const tiles = Object.fromEntries(CANVASES.map((c) => [c, new TileRenderer(store, L, c)])) as Record<CanvasId, TileRenderer>;
   const app = express();
   app.use(express.json({ limit: '16kb' }));
@@ -255,38 +283,104 @@ export function createApp(opts: AppOptions) {
     res.json(s);
   });
 
-  const worldBoard = (canvas: CanvasId): Leaderboard => ({ canvas, scope: 'world', ...store.worldLeaderboard(canvas) });
+  /** World, all time: the live ownership counters (also pushed to every player as they change). */
+  const worldBoard = (canvas: CanvasId): Leaderboard => ({ canvas, scope: 'world', period: 'all', ...store.worldLeaderboard(canvas, BOARD_TOP) });
+
+  /** A board from all its rows (most first): the top players, team totals and the asking player's place. */
+  const finishBoard = (rows: LeaderboardEntry[], me: string | undefined) => {
+    const teams: Record<Team, number> = { red: 0, blue: 0 };
+    for (const r of rows) teams[r.team] = (teams[r.team] ?? 0) + r.value;
+    const mine = me ? rows.find((r) => r.username === me) : undefined;
+    const you = me
+      ? mine
+        ? { rank: 1 + rows.filter((r) => r.value > mine.value).length, value: mine.value }
+        : { rank: null, value: 0 }
+      : undefined;
+    return { entries: rows.slice(0, BOARD_TOP), teams, players: rows.length, you };
+  };
+
+  /** Counting a big board is work, so its rows are reused for a few seconds. */
+  const boardCache = new Map<string, { at: number; rows: LeaderboardEntry[] }>();
+  const cachedRows = (key: string, count: () => LeaderboardEntry[]) => {
+    const ttl = opts.boardCacheMs ?? 10_000;
+    const hit = boardCache.get(key);
+    if (hit && Date.now() - hit.at < ttl) return hit.rows;
+    const rows = count();
+    boardCache.delete(key);
+    boardCache.set(key, { at: Date.now(), rows });
+    if (boardCache.size > 500) boardCache.delete(boardCache.keys().next().value!);
+    return rows;
+  };
+
+  const sinceOf = (period: Period) => (period === 'all' ? 0 : Date.now() - PERIOD_MS[period]);
+
+  /** Everyone, in a time frame (all time is the plain ownership counters). */
+  function worldPeriodBoard(canvas: CanvasId, period: Period, me: string | undefined): Leaderboard {
+    if (period === 'all') {
+      const board = worldBoard(canvas);
+      const s = me ? store.stats(me) : undefined;
+      const you = s ? { rank: s[canvas].owned ? s[canvas].rank : null, value: s[canvas].owned } : undefined;
+      return { ...board, you };
+    }
+    const rows = cachedRows(`${canvas}|world|${period}`, () => store.boardRows(canvas, sinceOf(period)));
+    return { canvas, scope: 'world', period, ...finishBoard(rows, me) };
+  }
+
+  /** The city or country containing cell (x, y), in a time frame. */
+  async function placeBoard(
+    canvas: CanvasId,
+    kind: 'city' | 'country',
+    x: number,
+    y: number,
+    period: Period,
+    me: string | undefined,
+  ): Promise<Leaderboard> {
+    const place = await places.at(x, y);
+    const found = place?.[kind];
+    if (!found) {
+      const name = kind === 'city' ? 'Your city' : 'Your country';
+      const status = place ? 'ready' : places.status(x, y);
+      return {
+        canvas, scope: kind, period, entries: [], teams: { red: 0, blue: 0 }, players: 0,
+        you: me ? { rank: null, value: 0 } : undefined,
+        area: { id: null, name, kind, status },
+      };
+    }
+    const rows = cachedRows(`${canvas}|${kind}:${found.id}|${period}`, () =>
+      store.boardRows(canvas, sinceOf(period), { kind, id: found.id }),
+    );
+    return { canvas, scope: kind, period, ...finishBoard(rows, me), area: { id: String(found.id), name: found.name, kind } };
+  }
 
   /** Leaderboard for the neighbourhood containing cell (x, y), or a fixed radius around it. */
-  async function nearbyBoard(canvas: CanvasId, x: number, y: number): Promise<Leaderboard> {
+  async function hoodBoard(canvas: CanvasId, x: number, y: number, period: Period, me: string | undefined): Promise<Leaderboard> {
     const [lng, lat] = gridToLngLat(x + 0.5, y + 0.5, L);
     const hood = await hoods.at(lng, lat);
+    const since = sinceOf(period);
     let pixels: PixelDTO[];
     let area: Leaderboard['area'];
     if (hood) {
       const nw = lngLatToCell(hood.west, hood.north, L);
       const se = lngLatToCell(hood.east, hood.south, L);
       pixels = store.region(canvas, nw.x, nw.y, se.x, se.y).filter((p) => {
+        if (p.t < since) return false;
         const [plng, plat] = gridToLngLat(p.x + 0.5, p.y + 0.5, L);
         return pointInRings(plng, plat, hood.rings);
       });
       area = { id: hood.id, name: hood.name, kind: hood.kind };
     } else {
       const r = opts.nearbyRadius;
-      pixels = store.region(canvas, x - r, y - r, x + r, y + r);
+      pixels = store.region(canvas, x - r, y - r, x + r, y + r).filter((p) => p.t >= since);
       const km = Math.max(1, Math.round((cellSizeMeters(lat, L) * r) / 1000));
       area = { id: null, name: `Within ~${km} km`, kind: 'radius', status: hoods.status(lng, lat) };
     }
-    const tally = new Map<string, { username: string; team: Team; value: number }>();
-    const teams: Record<Team, number> = { red: 0, blue: 0 };
+    const tally = new Map<string, LeaderboardEntry>();
     for (const p of pixels) {
-      const team = (p.team ?? 'red') as Team;
-      const e = tally.get(p.owner!) ?? { username: p.owner!, team, value: 0 };
+      const e = tally.get(p.owner!) ?? { username: p.owner!, team: (p.team ?? 'red') as Team, value: 0 };
       e.value++;
       tally.set(p.owner!, e);
-      teams[team]++;
     }
-    const entries = [...tally.values()].sort((a, b) => b.value - a.value || a.username.localeCompare(b.username));
+    const rows = [...tally.values()].sort((a, b) => b.value - a.value || a.username.localeCompare(b.username));
     const dLat = 0.05;
     const dLng = dLat / Math.max(0.2, Math.cos((lat * Math.PI) / 180));
     // Borders of areas like yours: neighbourhoods, or towns if you are in a town without them.
@@ -301,21 +395,33 @@ export function createApp(opts: AppOptions) {
         geometry: { type: 'MultiLineString', coordinates: h.rings },
       })),
     };
-    return { canvas, scope: 'nearby', entries: entries.slice(0, 20), teams, players: tally.size, area, borders };
+    return { canvas, scope: 'hood', period, ...finishBoard(rows, me), area, borders };
   }
 
+  /**
+   * GET /api/leaderboard?canvas&scope&period&x&y — scope hood (alias nearby), city, country or
+   * world (default); period day, week, month, year or all (default). Every scope but the world
+   * needs the asking player's cell. With a sign-in token, the board includes your own place.
+   */
   app.get('/api/leaderboard', async (req, res) => {
     const canvas = req.query.canvas ?? 'free';
     if (!isCanvasId(canvas)) return res.status(400).json({ error: 'Bad canvas' });
-    if (req.query.scope !== 'nearby') return res.json(worldBoard(canvas));
+    const rawScope = req.query.scope === 'nearby' ? 'hood' : (req.query.scope ?? 'world');
+    if (!BOARD_SCOPES.includes(rawScope as BoardScope)) return res.status(400).json({ error: 'Bad scope' });
+    const scope = rawScope as BoardScope;
+    const rawPeriod = req.query.period ?? 'all';
+    if (!PERIODS.includes(rawPeriod as Period)) return res.status(400).json({ error: 'Bad period' });
+    const period = rawPeriod as Period;
+    const me = tokenOf(req) ? playerOf(req)?.username : undefined;
+    if (scope === 'world') return res.json(worldPeriodBoard(canvas, period, me));
     const x = Number(req.query.x);
     const y = Number(req.query.y);
     if (!isCellInt(x) || !isCellInt(y)) return res.status(400).json({ error: 'Bad location' });
     try {
-      res.json(await nearbyBoard(canvas, x, y));
+      res.json(scope === 'hood' ? await hoodBoard(canvas, x, y, period, me) : await placeBoard(canvas, scope, x, y, period, me));
     } catch (e) {
       console.error(e);
-      res.status(500).json({ error: 'Could not load the local leaderboard.' });
+      res.status(500).json({ error: 'Could not load this leaderboard.' });
     }
   });
 
@@ -464,6 +570,8 @@ export function createApp(opts: AppOptions) {
       }
       const cell = lngLatToCell(lng, lat, L);
       locations.set(socket.id, { lat, lng, cell, at: Date.now(), simulated });
+      // Look up the city and country here before the player paints (once per ~1 km tile).
+      void places.ensure(cell.x, cell.y);
       reply({ ok: true, x: cell.x, y: cell.y });
     });
 
@@ -500,7 +608,7 @@ export function createApp(opts: AppOptions) {
       if (!isWithinReach(loc.cell, { x, y }, opts.reachRadius)) {
         return reply({ ok: false, error: 'That pixel is out of reach.' });
       }
-      const { pixel, prevOwnerId, changed } = store.paint(canvas, x, y, color, player.id);
+      const { pixel, prevOwnerId, changed } = store.paint(canvas, x, y, color, player.id, places.cached(x, y));
       const stats = store.statsById(player.id);
       if (!changed) return reply({ ok: true, changed, pixel, stats });
       tiles[canvas].invalidate(x, y);
@@ -532,7 +640,7 @@ export function createApp(opts: AppOptions) {
       }),
     close: () =>
       new Promise<void>((res) => {
-        for (const t of [...lbTimers.values(), ...overviewTimers.values()]) clearTimeout(t);
+        for (const t of [...lbTimers.values(), ...overviewTimers.values(), ...backfillTimers]) clearTimeout(t);
         io.close();
         http.close(() => {
           store.close();

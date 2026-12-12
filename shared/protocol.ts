@@ -36,20 +36,37 @@ export interface LeaderboardEntry {
   value: number;
 }
 
+/** Leaderboard areas: your neighbourhood, city, country, or the whole world. */
+export type BoardScope = 'hood' | 'city' | 'country' | 'world';
+export const BOARD_SCOPES: BoardScope[] = ['hood', 'city', 'country', 'world'];
+/** Leaderboard time frames: pixels owned now that were painted in the past day, week, … */
+export type Period = 'day' | 'week' | 'month' | 'year' | 'all';
+export const PERIODS: Period[] = ['day', 'week', 'month', 'year', 'all'];
+export const PERIOD_MS: Record<Period, number> = {
+  day: 24 * 3600_000,
+  week: 7 * 24 * 3600_000,
+  month: 30 * 24 * 3600_000,
+  year: 365 * 24 * 3600_000,
+  all: 0,
+};
+
 export interface Leaderboard {
   canvas: CanvasId;
-  scope: 'world' | 'nearby';
+  scope: BoardScope;
+  period: Period;
+  /** The top players: pixels they own right now (painted within the period). */
   entries: LeaderboardEntry[];
   teams: Record<Team, number>;
-  /** Registered players (world) or players with pixels in the area (nearby). */
+  /** World, all time: registered players. Otherwise: players with pixels on this board. */
   players: number;
-  /** Nearby only: the neighbourhood (or fallback radius) the board covers. */
+  /** The asking player's own place (rank null: not on this board). */
+  you?: { rank: number | null; value: number };
   /**
-   * The area ranked. `status` explains a radius fallback: the OpenStreetMap lookup is still running,
-   * failed, found no boundary containing you ('ready'), or is turned off.
+   * The area ranked (not for the world). `status` explains a missing area: the OpenStreetMap
+   * lookup is still running, failed, found nothing here ('ready'), or is turned off.
    */
   area?: { id: string | null; name: string; kind: string; status?: 'ready' | 'pending' | 'failed' | 'off' };
-  /** Nearby only: faint neighbourhood borders to draw while the board is open. */
+  /** Neighbourhood only: faint neighbourhood borders to draw while the board is open. */
   borders?: GeoJSON.FeatureCollection;
 }
 

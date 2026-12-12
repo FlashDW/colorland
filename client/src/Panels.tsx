@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { CanvasId, Leaderboard, PlayerStats, Team } from '../../shared/protocol';
+import type { BoardScope, CanvasId, Leaderboard, Period, PlayerStats, Team } from '../../shared/protocol';
 import { TEAM_NAMES } from '../../shared/protocol';
 import { api } from './api';
 import { IconClose } from './icons';
@@ -48,75 +48,133 @@ export function TeamScore({ teams }: { teams: Record<Team, number> }) {
   );
 }
 
-export type Scope = 'nearby' | 'world';
+const SCOPE_TABS: { id: BoardScope; label: string }[] = [
+  { id: 'hood', label: 'Local' },
+  { id: 'city', label: 'City' },
+  { id: 'country', label: 'Country' },
+  { id: 'world', label: 'World' },
+];
+const PERIOD_TABS: { id: Period; label: string }[] = [
+  { id: 'day', label: 'Day' },
+  { id: 'week', label: 'Week' },
+  { id: 'month', label: 'Month' },
+  { id: 'year', label: 'Year' },
+  { id: 'all', label: 'All time' },
+];
+const PERIOD_TEXT: Record<Period, string> = {
+  day: 'in the past day',
+  week: 'in the past week',
+  month: 'in the past 30 days',
+  year: 'in the past year',
+  all: '',
+};
+const AREA_WORD: Record<'hood' | 'city' | 'country', string> = { hood: 'neighbourhood', city: 'city', country: 'country' };
+
+/** Says which area a board is for, or why it has none yet. */
+function AreaLine({ scope, board, state }: { scope: Exclude<BoardScope, 'world'>; board: Leaderboard | null; state: BoardState }) {
+  const word = AREA_WORD[scope];
+  if (state === 'error' && !board) return <span className="muted">Couldn't load this leaderboard.</span>;
+  if (!board) return <span className="muted">Finding your {word}…</span>;
+  const area = board.area;
+  if (!area) return null;
+  if (area.id) {
+    return (
+      <>
+        <span className="area-title">{area.name}</span>
+        {scope === 'hood' && <span className="muted small"> · borders shown on the map</span>}
+      </>
+    );
+  }
+  const status = area.status;
+  const why =
+    status === 'pending'
+      ? `Looking up your ${word} on OpenStreetMap…`
+      : status === 'failed'
+        ? `Couldn't reach OpenStreetMap to find your ${word}. Trying again shortly.`
+        : status === 'off'
+          ? scope === 'hood'
+            ? null
+            : `${word[0].toUpperCase()}${word.slice(1)} leaderboards are turned off on this server.`
+          : scope === 'hood'
+            ? 'OpenStreetMap has no neighbourhood or town boundary here.'
+            : `OpenStreetMap has no ${word} here.`;
+  return (
+    <>
+      <span className="area-title">{area.name}</span>
+      {why && <span className="muted small area-status">{why}</span>}
+    </>
+  );
+}
+
+export type BoardState = 'loading' | 'ready' | 'error';
 
 export function LeaderboardPanel({
   canvas,
   scope,
   onScope,
-  world,
-  nearby,
-  nearbyState,
+  period,
+  onPeriod,
+  board,
+  state,
   me,
   onClose,
   onOpenPlayer,
 }: {
   canvas: CanvasId;
-  scope: Scope;
-  onScope: (s: Scope) => void;
-  world: Leaderboard | null;
-  nearby: Leaderboard | null;
-  nearbyState: 'loading' | 'ready' | 'error';
+  scope: BoardScope;
+  onScope: (s: BoardScope) => void;
+  period: Period;
+  onPeriod: (p: Period) => void;
+  /** The board for this canvas, scope and time frame, once loaded. */
+  board: Leaderboard | null;
+  state: BoardState;
   me: PlayerStats | null;
   onClose: () => void;
   onOpenPlayer: (u: string) => void;
 }) {
-  const data = scope === 'world' ? world : nearby;
-  const rows = data?.entries ?? [];
-  const mine = me ? me[canvas] : null;
-  const myNearbyIndex = me ? rows.findIndex((r) => r.username === me.username) : -1;
+  const rows = board?.entries ?? [];
   // Equal scores share a rank (1, 1, 3), matching the rank on profiles.
   const ranks: number[] = [];
   rows.forEach((r, i) => ranks.push(i > 0 && r.value === rows[i - 1].value ? ranks[i - 1] : i + 1));
+  const when = PERIOD_TEXT[period];
+  const you = board?.you;
+  const players = board
+    ? scope === 'world' && period === 'all'
+      ? `${fmt(board.players)} ${board.players === 1 ? 'player' : 'players'} on Colorland`
+      : [fmt(board.players), board.players === 1 ? 'player' : 'players', 'painted', scope === 'world' ? '' : 'here', when].filter(Boolean).join(' ')
+    : null;
   return (
     <Sheet title="Leaderboard" subtitle={CANVAS_NAMES[canvas]} onClose={onClose}>
-      <div className="tabs" role="tablist">
-        <button role="tab" aria-selected={scope === 'nearby'} className={scope === 'nearby' ? 'active' : ''} onClick={() => onScope('nearby')}>
-          Nearby
-        </button>
-        <button role="tab" aria-selected={scope === 'world'} className={scope === 'world' ? 'active' : ''} onClick={() => onScope('world')}>
-          World
-        </button>
+      <div className="tabs scopes" role="tablist" aria-label="Area">
+        {SCOPE_TABS.map((t) => (
+          <button key={t.id} role="tab" aria-selected={scope === t.id} className={scope === t.id ? 'active' : ''} onClick={() => onScope(t.id)}>
+            {t.label}
+          </button>
+        ))}
       </div>
-      {scope === 'nearby' && (
+      <div className="periods" role="radiogroup" aria-label="Time frame">
+        {PERIOD_TABS.map((t) => (
+          <button key={t.id} role="radio" aria-checked={period === t.id} className={period === t.id ? 'active' : ''} onClick={() => onPeriod(t.id)}>
+            {t.label}
+          </button>
+        ))}
+      </div>
+      {scope !== 'world' && (
         <div className="area-name">
-          {nearbyState === 'loading' && !nearby ? (
-            <span className="muted">Finding your neighbourhood…</span>
-          ) : nearbyState === 'error' ? (
-            <span className="muted">Couldn't load the local leaderboard.</span>
-          ) : (
-            nearby?.area && (
-              <>
-                <span className="area-title">{nearby.area.name}</span>
-                {nearby.area.id && <span className="muted small"> · borders shown on the map</span>}
-                {!nearby.area.id && nearby.area.status && nearby.area.status !== 'off' && (
-                  <span className="muted small area-status">
-                    {nearby.area.status === 'pending'
-                      ? 'Looking up your neighbourhood on OpenStreetMap…'
-                      : nearby.area.status === 'failed'
-                        ? "Couldn't reach OpenStreetMap to find your neighbourhood. Trying again shortly."
-                        : 'OpenStreetMap has no neighbourhood or town boundary here.'}
-                  </span>
-                )}
-              </>
-            )
-          )}
+          <AreaLine scope={scope} board={board} state={state} />
         </div>
       )}
-      {canvas === 'battle' && data && <TeamScore teams={data.teams} />}
-      <p className="muted small">Pixels owned{scope === 'nearby' ? ' in this area' : ''}: pixels whose latest edit is yours, right now.</p>
-      <ol className="board">
-        {data && rows.length === 0 && <li className="empty muted">No pixels here yet. Be the first.</li>}
+      {canvas === 'battle' && board && <TeamScore teams={board.teams} />}
+      <p className="muted small">
+        {period === 'all'
+          ? 'Pixels each player owns right now (their edit is the latest on that pixel).'
+          : `Pixels each player still owns that they painted ${when}.`}
+      </p>
+      <ol className={`board${state === 'loading' && board ? ' stale' : ''}`}>
+        {!board && state === 'loading' && <li className="empty muted">Loading…</li>}
+        {board && rows.length === 0 && (
+          <li className="empty muted">{period === 'all' ? 'No pixels here yet. Be the first.' : `Nobody has painted here ${when}. Be the first.`}</li>
+        )}
         {rows.map((r, i) => (
           <li key={r.username} className={r.username === me?.username ? 'me' : ''}>
             <button onClick={() => onOpenPlayer(r.username)}>
@@ -130,22 +188,14 @@ export function LeaderboardPanel({
           </li>
         ))}
       </ol>
-      {me && mine && (
+      {me && you && (
         <div className="board-me">
           <span>You</span>
-          <span className="muted">
-            {scope === 'world'
-              ? mine.owned > 0 ? `#${fmt(mine.rank)}` : '—'
-              : myNearbyIndex >= 0 ? `#${ranks[myNearbyIndex]}` : '—'}
-          </span>
-          <span className="value">{fmt(scope === 'world' ? mine.owned : myNearbyIndex >= 0 ? rows[myNearbyIndex].value : 0)}</span>
+          <span className="muted">{you.rank ? `#${fmt(you.rank)}` : '—'}</span>
+          <span className="value">{fmt(you.value)}</span>
         </div>
       )}
-      {data && (
-        <p className="muted small center">
-          {fmt(data.players)} {scope === 'world' ? 'players on Colorland' : 'players painted here'}
-        </p>
-      )}
+      {players && <p className="muted small center">{players}</p>}
     </Sheet>
   );
 }

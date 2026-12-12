@@ -1,4 +1,4 @@
-import type { AuthResult, CanvasId, EditTuple, Leaderboard, PixelDTO, PlayerStats, ServerConfig } from '../../shared/protocol';
+import type { AuthResult, BoardScope, CanvasId, EditTuple, Leaderboard, Period, PixelDTO, PlayerStats, ServerConfig } from '../../shared/protocol';
 
 const TOKEN_KEY = 'colorland.token';
 
@@ -33,9 +33,19 @@ export const api = {
     fetch('/api/me', { headers: { authorization: `Bearer ${token}` } }).then((r) => json<PlayerStats>(r)),
   player: (username: string) =>
     fetch(`/api/players/${encodeURIComponent(username)}`).then((r) => json<PlayerStats>(r)),
-  worldLeaderboard: (canvas: CanvasId) => fetch(`/api/leaderboard?canvas=${canvas}`).then((r) => json<Leaderboard>(r)),
-  nearbyLeaderboard: (canvas: CanvasId, x: number, y: number, signal?: AbortSignal) =>
-    fetch(`/api/leaderboard?canvas=${canvas}&scope=nearby&x=${x}&y=${y}`, { signal }).then((r) => json<Leaderboard>(r)),
+  /** A leaderboard; every scope but the world is the area around cell `at`. With a token it includes your place. */
+  leaderboard: (
+    canvas: CanvasId,
+    scope: BoardScope,
+    period: Period,
+    at: { x: number; y: number } | null,
+    token: string | null,
+    signal?: AbortSignal,
+  ) =>
+    fetch(`/api/leaderboard?canvas=${canvas}&scope=${scope}&period=${period}${at ? `&x=${at.x}&y=${at.y}` : ''}`, {
+      signal,
+      headers: token ? { authorization: `Bearer ${token}` } : {},
+    }).then((r) => json<Leaderboard>(r)),
   chunk: (canvas: CanvasId, cx: number, cy: number, signal?: AbortSignal) =>
     fetch(`/api/chunks/${canvas}/${cx}/${cy}`, { signal }).then((r) => json<{ pixels: PixelDTO[] }>(r)),
   heat: (canvas: CanvasId, level: number, a: { x0: number; y0: number; x1: number; y1: number }, signal?: AbortSignal) =>
