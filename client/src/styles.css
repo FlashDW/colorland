@@ -83,6 +83,18 @@ button:disabled { cursor: default; }
 .bottom > * { pointer-events: auto; }
 .bottom-row { align-self: stretch; display: flex; justify-content: flex-end; align-items: center; gap: 8px; pointer-events: none; }
 .bottom-row > * { pointer-events: auto; }
+/* Paint charges: how many pixels you can paint now, and when the next one comes back. */
+.charges {
+  margin-right: auto; position: relative; overflow: hidden; display: flex; align-items: center; gap: 6px;
+  height: 36px; padding: 0 11px; border-radius: 10px; background: var(--surface); box-shadow: var(--shadow);
+  font-size: 13px; color: var(--ink-2); font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.charges b { color: var(--ink); font-size: 14px; font-weight: 650; }
+.charges-drop { display: grid; place-items: center; }
+.charges-next { font-size: 12px; }
+.charges-bar { position: absolute; left: 0; bottom: 0; height: 3px; background: var(--ink); opacity: 0.25; transition: width 900ms linear; }
+.charges.empty { color: var(--danger); }
+.charges.empty b { color: var(--danger); }
 .scale-note {
   font-size: 12px; color: var(--ink-2); background: rgba(255,255,255,0.92); padding: 5px 9px; border-radius: 8px;
   font-variant-numeric: tabular-nums;

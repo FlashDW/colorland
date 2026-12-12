@@ -9,6 +9,9 @@ export const IconBoard = () => (
 export const IconClose = () => (
   <svg {...base}><path d="M6 6l12 12M18 6L6 18" /></svg>
 );
+export const IconDrop = () => (
+  <svg {...base} width={16} height={16}><path d="M12 3.5c-3.6 4.4-6 7.5-6 10.3a6 6 0 0 0 12 0c0-2.8-2.4-5.9-6-10.3z" fill="currentColor" stroke="rgba(0,0,0,0.3)" strokeWidth={1} /></svg>
+);
 export const IconPlus = () => (
   <svg {...base} width={16} height={16}><path d="M12 5v14M5 12h14" /></svg>
 );

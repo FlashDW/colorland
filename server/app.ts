@@ -9,6 +9,7 @@ import { hashPassword, hashToken, PASSWORD_MIN, Throttle, validPassword, verifyP
 import { readFileSync } from 'node:fs';
 import { hoodOutline, Neighbourhoods, pointInRings, type Hood, type HoodProvider } from './neighbourhoods.js';
 import { Places, type PlaceProvider, type ShapeProvider } from './places.js';
+import { chargesNow, formatWait, nextChargeIn, type StoredCharges } from '../shared/charges.js';
 import {
   CHUNK_SIZE,
   cellSizeMeters,
@@ -33,6 +34,7 @@ import {
   type AuthResult,
   type BoardScope,
   type CanvasId,
+  type Charges,
   type Leaderboard,
   type LeaderboardEntry,
   type LocationPayload,
@@ -40,6 +42,7 @@ import {
   type PaintResult,
   type Period,
   type PixelDTO,
+  type PlayerStats,
   type ServerConfig,
   type Team,
 } from '../shared/protocol.js';
@@ -59,6 +62,10 @@ export interface AppOptions {
   /** Only browsers on the host computer itself (not via tunnel/proxy) get the testing tools. */
   localTools: boolean;
   reachRadius: number;
+  /** Paint charges per canvas (default 50): painting a pixel uses one. */
+  paintCharges?: number;
+  /** One charge comes back this often (default 30 s). */
+  chargeEveryMs?: number;
   nearbyRadius: number;
   /** Where neighbourhood boundaries come from; null disables lookups (radius fallback only). */
   hoodProvider: HoodProvider | null;
@@ -147,6 +154,24 @@ export function createApp(opts: AppOptions) {
   const hoods = new Neighbourhoods(store, opts.hoodProvider, opts.hoodWaitMs);
   const L = opts.gridLevel;
   const places = new Places(store, opts.placeProvider ?? null, L, opts.placeWaitMs, opts.shapeProvider ?? null);
+
+  // ---- paint charges ----
+  const chargeRule = { max: Math.max(1, opts.paintCharges ?? 50), everyMs: Math.max(100, opts.chargeEveryMs ?? 30_000) };
+  const chargesOf = (playerId: number, canvas: CanvasId, now = Date.now()) => chargesNow(store.charges(playerId, canvas), chargeRule, now);
+  const chargeView = (c: StoredCharges, now = Date.now()): Charges => ({
+    count: c.count,
+    max: chargeRule.max,
+    everyMs: chargeRule.everyMs,
+    nextInMs: nextChargeIn(c, chargeRule, now),
+  });
+  /** A player's own stats: with their paint charges on each canvas. */
+  const ownStats = (id: number): PlayerStats => {
+    const now = Date.now();
+    return {
+      ...store.statsById(id),
+      charges: { free: chargeView(chargesOf(id, 'free', now), now), battle: chargeView(chargesOf(id, 'battle', now), now) },
+    };
+  };
   const backfill = () => {
     try {
       places.backfill();
@@ -292,7 +317,7 @@ export function createApp(opts: AppOptions) {
   app.get('/api/me', (req, res) => {
     const player = playerOf(req);
     if (!player) return res.status(401).json({ error: 'Unknown player' });
-    res.json({ ...store.statsById(player.id), hasPassword: store.hasPassword(player.id) });
+    res.json({ ...ownStats(player.id), hasPassword: store.hasPassword(player.id) });
   });
 
   app.get('/api/players/:username', (req, res) => {
@@ -671,7 +696,7 @@ export function createApp(opts: AppOptions) {
   io.on('connection', (socket: Socket) => {
     const player = socket.data.player as Player;
     socket.join(`p:${player.id}`);
-    socket.emit('me', { ...store.statsById(player.id), hasPassword: store.hasPassword(player.id) });
+    socket.emit('me', { ...ownStats(player.id), hasPassword: store.hasPassword(player.id) });
     for (const c of CANVASES) socket.emit('leaderboard', worldBoard(c));
 
     socket.on('location', (loc: LocationPayload, ack?: (s: LocationStatus) => void) => {
@@ -745,8 +770,16 @@ export function createApp(opts: AppOptions) {
       if (!isWithinReach(loc.cell, { x, y }, opts.reachRadius)) {
         return reply({ ok: false, error: 'That pixel is out of reach.' });
       }
+      // Each pixel that changes uses a paint charge; they come back over time.
+      const now = Date.now();
+      const charges = chargesOf(player.id, canvas, now);
+      if (charges.count < 1) {
+        const wait = formatWait(nextChargeIn(charges, chargeRule, now) ?? 0);
+        return reply({ ok: false, error: `Out of paint. One more in ${wait}.`, charges: chargeView(charges, now) });
+      }
       const { pixel, prevOwnerId, changed } = store.paint(canvas, x, y, color, player.id, places.cached(x, y));
-      const stats = store.statsById(player.id);
+      if (changed) store.setCharges(player.id, canvas, { count: charges.count - 1, at: charges.at });
+      const stats = ownStats(player.id);
       if (!changed) return reply({ ok: true, changed, pixel, stats });
       tiles[canvas].invalidate(x, y);
       const { cx, cy } = chunkOf(pixel);
@@ -757,7 +790,7 @@ export function createApp(opts: AppOptions) {
       // Keep the painter's other devices and the previous owner's counters current.
       socket.to(`p:${player.id}`).emit('me', stats);
       if (prevOwnerId !== null && prevOwnerId !== player.id) {
-        io.to(`p:${prevOwnerId}`).emit('me', store.statsById(prevOwnerId));
+        io.to(`p:${prevOwnerId}`).emit('me', ownStats(prevOwnerId));
       }
     });
 

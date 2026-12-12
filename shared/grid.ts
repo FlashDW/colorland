@@ -56,7 +56,7 @@ export function cellSizeMeters(lat: number, level: number) {
   return (40075016.686 / cellsPerSide(level)) * Math.cos((lat * Math.PI) / 180);
 }
 
-/** True when `target` is in the (2r+1)×(2r+1) block centred on `center` (r = 3 → 7×7). */
+/** True when `target` is in the (2r+1)×(2r+1) block centred on `center` (r = 5 → 11×11). */
 export function isWithinReach(center: Cell, target: Cell, radius: number) {
   return Math.abs(center.x - target.x) <= radius && Math.abs(center.y - target.y) <= radius;
 }

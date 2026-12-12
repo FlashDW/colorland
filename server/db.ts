@@ -15,6 +15,7 @@ import type {
   PlayerStats,
   Team,
 } from '../shared/protocol.js';
+import type { StoredCharges } from '../shared/charges.js';
 
 export interface Player {
   id: number;
@@ -83,6 +84,14 @@ const SCHEMA = `
     player_id INTEGER NOT NULL REFERENCES players(id),
     canvas    TEXT NOT NULL,
     owned     INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (player_id, canvas)
+  ) WITHOUT ROWID;
+  -- Paint charges per player per canvas: the count they had at time "at" (ms); see shared/charges.ts.
+  CREATE TABLE IF NOT EXISTS charges (
+    player_id INTEGER NOT NULL REFERENCES players(id),
+    canvas    TEXT NOT NULL,
+    count     INTEGER NOT NULL,
+    at        INTEGER NOT NULL,
     PRIMARY KEY (player_id, canvas)
   ) WITHOUT ROWID;
   -- Cached neighbourhood boundaries (from OpenStreetMap) for local leaderboards.
@@ -198,6 +207,8 @@ export class Store {
                        west = excluded.west, south = excluded.south, east = excluded.east, north = excluded.north,
                        rings = excluded.rings, fetched_at = excluded.fetched_at`),
       coverage: p('SELECT fetched_at FROM hood_coverage WHERE tile = ?'),
+      charges: p('SELECT count, at FROM charges WHERE player_id = ? AND canvas = ?'),
+      setCharges: p('INSERT OR REPLACE INTO charges (player_id, canvas, count, at) VALUES (?, ?, ?, ?)'),
       setCoverage: p('INSERT OR REPLACE INTO hood_coverage (tile, fetched_at) VALUES (?, ?)'),
       // Leaderboards for a time frame and/or a city or country: pixels owned right now, counting
       // only those painted since a moment (0 = all time).
@@ -447,6 +458,17 @@ export class Store {
   edits(canvas: CanvasId, x0: number, y0: number, x1: number, y1: number, limit: number): EditTuple[] {
     const rows = this.q.edits.all(canvas, x0, x1, y0, y1, limit) as { x: number; y: number; color: number; t: number }[];
     return rows.reverse().map((r) => [r.x, r.y, r.color, r.t]);
+  }
+
+  // ---------- paint charges ----------
+  /** A player's stored paint charges on a canvas (see shared/charges.ts), or null if never used. */
+  charges(playerId: number, canvas: CanvasId): StoredCharges | null {
+    const row = this.q.charges.get(playerId, canvas) as { count: number; at: number } | undefined;
+    return row ? { count: row.count, at: row.at } : null;
+  }
+
+  setCharges(playerId: number, canvas: CanvasId, c: StoredCharges) {
+    this.q.setCharges.run(playerId, canvas, c.count, c.at);
   }
 
   // ---------- neighbourhood cache ----------

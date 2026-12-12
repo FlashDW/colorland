@@ -21,6 +21,16 @@ export interface CanvasStats {
   rank: number;
 }
 
+/** Paint charges on one canvas (see shared/charges.ts). */
+export interface Charges {
+  count: number;
+  max: number;
+  /** One comes back this often (ms). */
+  everyMs: number;
+  /** Until the next one comes back (ms, counted from when this was sent); null when full. */
+  nextInMs: number | null;
+}
+
 export interface PlayerStats {
   username: string;
   team: Team;
@@ -28,6 +38,8 @@ export interface PlayerStats {
   battle: CanvasStats;
   /** Only present for your own account. */
   hasPassword?: boolean;
+  /** Your paint charges on each canvas. Only present for your own account. */
+  charges?: Record<CanvasId, Charges>;
 }
 
 export interface LeaderboardEntry {
@@ -111,7 +123,7 @@ export interface ServerConfig {
   overviewMaxZoom: number;
   devLocationAllowed: boolean;
   maxAccuracyMeters: number;
-  /** Players may paint cells within this many cells of their own (3 → a 7×7 block). */
+  /** Players may paint cells within this many cells of their own (5 → an 11×11 block). */
   reachRadius: number;
   /** Half-width, in cells, of the "nearby" leaderboard area. */
   nearbyRadius: number;
@@ -143,7 +155,7 @@ export interface PaintRequest {
 
 export type PaintResult =
   | { ok: true; changed: boolean; pixel: PixelDTO; stats: PlayerStats }
-  | { ok: false; error: string };
+  | { ok: false; error: string; /** Set when you are out of paint. */ charges?: Charges };
 
 /** One historical edit for time-lapse replay: [x, y, color, time]. */
 export type EditTuple = [number, number, number, number];

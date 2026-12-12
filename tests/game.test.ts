@@ -45,6 +45,8 @@ const baseOpts: AppOptions = {
   nearbyRadius: 1024,
   hoodProvider: fakeProvider,
   boardCacheMs: 0,
+  // Plenty of paint for the other tests; the charges test sets its own.
+  paintCharges: 100_000,
 };
 
 let app: ReturnType<typeof createApp>;
@@ -380,6 +382,50 @@ test('outside any neighbourhood the town is used; slow or failed lookups are exp
     assert.equal(failed.failed, true, 'the map says this view could not be loaded yet');
     assert.ok(!failed.pending);
   } finally {
+    await app.close();
+    await start();
+  }
+});
+
+test('painting uses paint charges, one per pixel that changes, each canvas its own, and they come back', async () => {
+  sockets.forEach((s) => s.close());
+  await app.close();
+  await start({ ...baseOpts, paintCharges: 3, chargeEveryMs: 400 });
+  try {
+    const { body } = await register('painter');
+    const s = await joinGame(body.token);
+    const fresh = await (await fetch(`${url}/api/me`, { headers: { authorization: `Bearer ${body.token}` } })).json();
+    assert.deepEqual(fresh.charges.free, { count: 3, max: 3, everyMs: 400, nextInMs: null }, 'a new player has a full set');
+    const P = { lat: 48.85, lng: 2.35 };
+    await locate(s, P.lat, P.lng);
+    const c = lngLatToCell(P.lng, P.lat, LEVEL);
+    const r1 = await paint(s, c.x, c.y, '#ff0000');
+    assert.ok(r1.ok && r1.stats.charges);
+    assert.equal(r1.ok && r1.stats.charges!.free.count, 2);
+    assert.ok(r1.ok && r1.stats.charges!.free.nextInMs! > 300, 'the next one is on its way');
+    // The same colour again changes nothing, and costs nothing.
+    const same = await paint(s, c.x, c.y, '#ff0000');
+    assert.ok(same.ok && !same.changed);
+    assert.equal(same.ok && same.stats.charges!.free.count, 2);
+    assert.ok((await paint(s, c.x + 1, c.y, '#ff0000')).ok);
+    assert.ok((await paint(s, c.x + 2, c.y, '#ff0000')).ok);
+    const out = await paint(s, c.x + 3, c.y, '#ff0000');
+    assert.equal(out.ok, false);
+    assert.match(!out.ok ? out.error : '', /Out of paint\. One more in 0:0\d\./);
+    assert.equal(!out.ok && out.charges?.count, 0);
+    const pixels = (await (await fetch(`${url}/api/chunks/free/${Math.floor(c.x / 256)}/${Math.floor(c.y / 256)}`)).json()).pixels as PixelDTO[];
+    assert.equal(pixels.some((p) => p.x === c.x + 3 && p.y === c.y), false, 'not painted');
+    // The competition canvas has its own charges.
+    const battle = await paint(s, c.x + 3, c.y, '#ff0000', 'battle');
+    assert.ok(battle.ok && battle.changed);
+    assert.equal(battle.ok && battle.stats.charges!.battle.count, 2);
+    // One comes back after a while.
+    await new Promise((r) => setTimeout(r, 450));
+    const again = await paint(s, c.x + 3, c.y, '#ff0000');
+    assert.ok(again.ok && again.changed);
+    assert.equal(again.ok && again.stats.charges!.free.count, 0);
+  } finally {
+    sockets.forEach((s) => s.close());
     await app.close();
     await start();
   }

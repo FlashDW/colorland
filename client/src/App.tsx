@@ -3,6 +3,7 @@ import { io, type Socket } from 'socket.io-client';
 import { cellSizeMeters, colorToHex, gridToLngLat, lngLatToCell, type Cell } from '../../shared/grid';
 import {
   BOARD_SCOPES,
+  CANVASES,
   PERIODS,
   type AreaMap,
   type AreaScope,
@@ -10,6 +11,7 @@ import {
   TEAM_NAMES,
   type BoardScope,
   type CanvasId,
+  type Charges,
   type EditTuple,
   type Leaderboard,
   type LocationStatus,
@@ -22,6 +24,8 @@ import {
 import { api, clearToken, getToken, setToken } from './api';
 import { CanvasMap, LIVE_MIN_ZOOM, PAINT_MIN_ZOOM, type AreaProps } from './canvasMap';
 import countriesUrl from '../../shared/countries.json?url';
+import { chargesNow, formatWait, nextChargeIn } from '../../shared/charges';
+import { ChargeMeter, toLocalCharges, type LocalCharges } from './Charges';
 import { DevPanel } from './DevPanel';
 import { IconBoard, IconClose, IconLocate, IconPause, IconPlay, IconReplay, Logo } from './icons';
 import { Onboarding } from './Onboarding';
@@ -103,6 +107,9 @@ export function App() {
   const [configError, setConfigError] = useState(false);
   const [token, setTok] = useState<string | null>(getToken());
   const [me, setMe] = useState<PlayerStats | null>(null);
+  /** Your paint charges per canvas (kept on this device's clock; the server has the final say). */
+  const [charges, setCharges] = useState<Partial<Record<CanvasId, LocalCharges>>>({});
+  const [now, setNow] = useState(() => Date.now());
   const [world, setWorld] = useState<Record<CanvasId, Leaderboard | null>>({ free: null, battle: null });
   const [board, setBoard] = useState<{ key: string; board: Leaderboard } | null>(null);
   /** An area picked on the map (its board shows instead of the one for where you are). */
@@ -149,6 +156,53 @@ export function App() {
   live.current = { reach, paintColor, me, geo, reachError, canvas, replay };
 
   const say = useCallback((text: string, tone: Toast['tone'] = 'info') => setToast({ id: Date.now(), text, tone }), []);
+
+  // ---- paint charges ----
+  // Paints are counted here as they are sent, so a quick drag stops when the paint runs out;
+  // each answer from the server (with paints still on their way taken off) puts it right.
+  const chargesRef = useRef(charges);
+  const inFlight = useRef<Record<CanvasId, number>>({ free: 0, battle: 0 });
+  const takeCharges = useCallback((server: Partial<Record<CanvasId, Charges>> | undefined) => {
+    if (!server) return;
+    const t = Date.now();
+    const next = { ...chargesRef.current };
+    for (const c of CANVASES) {
+      const s = server[c];
+      if (!s) continue;
+      const local = toLocalCharges(s, t);
+      const pending = inFlight.current[c];
+      next[c] = pending ? { ...local, count: Math.max(0, local.count - pending), at: local.count >= local.max ? t : local.at } : local;
+    }
+    chargesRef.current = next;
+    setCharges(next);
+    setNow(t);
+  }, []);
+  const outOfPaintSaid = useRef(0);
+  /** Uses one charge for a paint about to be sent; false (and says so) when there is none left. */
+  const spendCharge = (c: CanvasId): boolean => {
+    const local = chargesRef.current[c];
+    if (!local) return true; // not known yet: the server decides
+    const t = Date.now();
+    const cur = chargesNow(local, local, t);
+    if (cur.count < 1) {
+      if (t - outOfPaintSaid.current > 2500) {
+        outOfPaintSaid.current = t;
+        say(`Out of paint. One more in ${formatWait(nextChargeIn(cur, local, t) ?? 0)}.`, 'error');
+      }
+      return false;
+    }
+    chargesRef.current = { ...chargesRef.current, [c]: { ...local, count: cur.count - 1, at: cur.at } };
+    setCharges(chargesRef.current);
+    return true;
+  };
+  // Tick once a second while a charge is on its way back, for the countdown.
+  const shownCharges = charges[canvas];
+  const refilling = !!shownCharges && chargesNow(shownCharges, shownCharges, now).count < shownCharges.max;
+  useEffect(() => {
+    if (!refilling) return;
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [refilling]);
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(() => setToast(null), toast.tone === 'error' ? 3200 : 2400);
@@ -185,6 +239,8 @@ export function App() {
     clearToken();
     setTok(null);
     setMe(null);
+    chargesRef.current = {};
+    setCharges({});
     setPanel(null);
     setReach(null);
     flewHome.current = false;
@@ -245,6 +301,7 @@ export function App() {
     let connectedBefore = false;
     s.on('connect', () => {
       setConnected(true);
+      inFlight.current = { free: 0, battle: 0 }; // paints lost with the old connection get no answer
       if (connectedBefore) cm.current?.reload(); // we may have missed edits while offline
       else if (subs.current.length) s.emit('subscribe', { canvas: live.current.canvas, keys: subs.current });
       connectedBefore = true;
@@ -262,7 +319,10 @@ export function App() {
     s.on('pixel', ({ canvas, pixel }: { canvas: CanvasId; pixel: PixelDTO }) => {
       if (canvas === live.current.canvas) cm.current?.applyPixel(pixel);
     });
-    s.on('me', (m: PlayerStats) => setMe((prev) => ({ ...m, hasPassword: m.hasPassword ?? prev?.hasPassword })));
+    s.on('me', (m: PlayerStats) => {
+      setMe((prev) => ({ ...m, hasPassword: m.hasPassword ?? prev?.hasPassword }));
+      takeCharges(m.charges);
+    });
     s.on('leaderboard', (l: Leaderboard) => setWorld((w) => ({ ...w, [l.canvas]: l })));
     s.on('overview', ({ canvas }: { canvas: CanvasId }) => cm.current?.refreshOverview(canvas));
     return () => {
@@ -556,10 +616,15 @@ export function App() {
       if (!dragging && canvas === 'battle' && me) say(`Already Team ${TEAM_NAMES[me.team]}`);
       return;
     }
+    if (!spendCharge(canvas)) return;
+    inFlight.current[canvas]++;
     // Optimistic: show it now (t = 0 so any real server update supersedes it).
     m.applyPixel({ x: cell.x, y: cell.y, color: value, owner: me?.username ?? null, team: me?.team, t: 0 }, true);
     m.flash(cell);
+    setNow(Date.now());
     s.emit('paint', { canvas, x: cell.x, y: cell.y, color: paintColor }, (res: PaintResult) => {
+      inFlight.current[canvas] = Math.max(0, inFlight.current[canvas] - 1);
+      takeCharges(res.ok ? res.stats.charges : res.charges && { [canvas]: res.charges });
       if (res.ok) {
         // Not forced: if someone else's newer edit already arrived, theirs stays.
         m.applyPixel(res.pixel);
@@ -679,6 +744,7 @@ export function App() {
       <div className="bottom">
         {!replay && (
           <div className="bottom-row">
+            {token && shownCharges && <ChargeMeter charges={shownCharges} now={now} tint={paintColor} />}
             {pixelMeters !== null && reach && zoom >= PAINT_MIN_ZOOM && (
               <span className="scale-note" title={roughFix ? 'Your location is approximate. Phones with GPS are more precise.' : undefined}>
                 1 pixel ≈ {pixelMeters} m{roughFix && <> · location ±{roughFix} m</>}

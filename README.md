@@ -3,8 +3,10 @@
 > **Disclaimer:** This project was made using AI. The code was written with Claude Code, Anthropic's AI coding assistant.
 
 One persistent pixel canvas covering the whole planet. Every geographic grid cell is a pixel.
-You can paint the 7×7 block of pixels around where you're standing — nothing else. No cooldowns,
-no limits: anyone can overwrite anyone, and the latest edit wins.
+You can paint the 11×11 block of pixels around where you're standing — nothing else. Each pixel
+you paint uses a paint charge: you hold up to 50 on each canvas, and one comes back every 30
+seconds (the counter at the bottom shows how many you have and when the next one arrives).
+Anyone can overwrite anyone, and the latest edit wins.
 
 There are two canvases, switched with the toggle at the top:
 
@@ -132,7 +134,10 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
 - **Storage** (`server/db.ts`): `players` (scrypt-hashed passwords, team), `sessions` (one per
   device), `pixels` and `edits` per canvas (unpainted pixels are implicitly white; edits are the
   time-lapse history), `ownership` (pixels owned per player per canvas, updated in the same transaction
-  as each edit). Older databases are upgraded automatically on start.
+  as each edit), `charges` (paint charges per player per canvas: the count at a moment, so the ones
+  that came back since are worked out on the next paint; `shared/charges.ts`). Older databases are
+  upgraded automatically on start. `REACH_RADIUS` (default 5, an 11×11 block), `PAINT_CHARGES`
+  (50) and `CHARGE_SECONDS` (30) change the painting rules.
 - **Neighbourhoods** (`server/neighbourhoods.ts`): boundaries are fetched from the free Overpass API
   the first time an area is asked about (by a player's location, or by looking at it on the map with
   the local leaderboard open), then cached in the database. The public servers take 10–40 s to

@@ -36,7 +36,8 @@ export function Onboarding({ onDone }: { onDone: (r: AuthResult) => void }) {
           <h2>You're on Team {TEAM_NAMES[joined.team]}</h2>
           <p className="lead">
             On the <b>Competition</b> canvas you paint in {joined.team} and battle the other team for territory.
-            On <b>Free draw</b> you can paint anything, in any colour.
+            On <b>Free draw</b> you can paint anything, in any colour. Each pixel uses one paint charge; they
+            come back over time.
           </p>
           <button className="primary" onClick={() => onDone(joined)}>Start painting</button>
         </div>
