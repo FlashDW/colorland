@@ -75,6 +75,9 @@ export function LeaderboardPanel({
   const rows = data?.entries ?? [];
   const mine = me ? me[canvas] : null;
   const myNearbyIndex = me ? rows.findIndex((r) => r.username === me.username) : -1;
+  // Equal scores share a rank (1, 1, 3), matching the rank on profiles.
+  const ranks: number[] = [];
+  rows.forEach((r, i) => ranks.push(i > 0 && r.value === rows[i - 1].value ? ranks[i - 1] : i + 1));
   return (
     <Sheet title="Leaderboard" subtitle={CANVAS_NAMES[canvas]} onClose={onClose}>
       <div className="tabs" role="tablist">
@@ -108,7 +111,7 @@ export function LeaderboardPanel({
         {rows.map((r, i) => (
           <li key={r.username} className={r.username === me?.username ? 'me' : ''}>
             <button onClick={() => onOpenPlayer(r.username)}>
-              <span className="rank">{i + 1}</span>
+              <span className="rank">{ranks[i]}</span>
               <span className="name">
                 {canvas === 'battle' && <TeamDot team={r.team} />}
                 {r.username}
@@ -122,7 +125,9 @@ export function LeaderboardPanel({
         <div className="board-me">
           <span>You</span>
           <span className="muted">
-            {scope === 'world' ? `#${fmt(mine.rank)}` : myNearbyIndex >= 0 ? `#${myNearbyIndex + 1}` : '—'}
+            {scope === 'world'
+              ? mine.owned > 0 ? `#${fmt(mine.rank)}` : '—'
+              : myNearbyIndex >= 0 ? `#${ranks[myNearbyIndex]}` : '—'}
           </span>
           <span className="value">{fmt(scope === 'world' ? mine.owned : myNearbyIndex >= 0 ? rows[myNearbyIndex].value : 0)}</span>
         </div>

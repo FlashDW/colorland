@@ -5,8 +5,8 @@ export type GeoState =
   | { status: 'ok'; lat: number; lng: number; accuracy: number; simulated: boolean };
 
 /**
- * Wraps the Geolocation API. When `simulated` is given (development only), it replaces
- * the device position entirely.
+ * Wraps the Geolocation API. When `simulated` is given (testing tools), it replaces the device
+ * position entirely.
  */
 export function useLocation(enabled: boolean, simulated: { lat: number; lng: number } | null): GeoState {
   const [real, setReal] = useState<GeoState>({ status: 'idle' });
@@ -28,7 +28,13 @@ export function useLocation(enabled: boolean, simulated: { lat: number; lng: num
           accuracy: pos.coords.accuracy,
           simulated: false,
         }),
-      (err) => setReal({ status: err.code === err.PERMISSION_DENIED ? 'denied' : 'unavailable' }),
+      (err) => {
+        if (err.code === err.PERMISSION_DENIED) return setReal({ status: 'denied' });
+        // A slow or missed update (common indoors) is not fatal: the watch keeps trying, so keep the
+        // last good fix, or keep "locating" until the first one arrives.
+        if (err.code === err.TIMEOUT) return setReal((s) => (s.status === 'ok' ? s : { status: 'locating' }));
+        setReal((s) => (s.status === 'ok' ? s : { status: 'unavailable' }));
+      },
       { enableHighAccuracy: true, maximumAge: 5_000, timeout: 30_000 },
     );
     return () => {

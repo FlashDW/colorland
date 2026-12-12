@@ -15,48 +15,58 @@ There are two canvases, switched with the toggle at the top:
 
 Leaderboards rank pixels currently owned, for the **world** and for your **neighbourhood**
 (real neighbourhood boundaries from OpenStreetMap, shown as faint borders while the local
-leaderboard is open; places without neighbourhood data use a ~15 km area). The **time-lapse**
-button replays how the area on screen was painted. Accounts have a username and password, so you
-can log in on several devices.
+leaderboard is open; places without neighbourhood data use the area within about 13 km). The
+**time-lapse** button replays how the area on screen was painted. Accounts have a username and
+password, so you can log in on several devices.
 
-## Run locally
+## Play
 
-Requires Node.js 22.13+ (uses the built-in `node:sqlite`).
+Requires [Node.js](https://nodejs.org) 22.13 or newer (it uses the built-in `node:sqlite`) and
+[Git](https://git-scm.com).
+
+**Windows:** double-click a launcher in the project folder. Each one downloads the latest version
+first, so there is nothing to re-download by hand.
+
+- **`Play on computer.bat`** opens the game in your browser at http://localhost:5173.
+- **`Play on phone.bat`** shows a QR code: scan it with your phone's camera and allow location
+  access. The first time, it installs Cloudflare's free tunnel tool (`cloudflared`).
+
+Both can be open at once: they share one game server, and if you close one window the other keeps
+the game running. Keep at least one window open while you play. The phone link changes every time,
+so on the phone you log in with your username and password.
+
+**Other systems:** `npm install`, then `npm run play` (computer) or `npm run phone` (phone; install
+[cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)
+first).
+
+If something goes wrong, the details are in `colorland-computer-log.txt` / `colorland-log.txt`.
+
+### Testing tools
+
+The browser on the computer running the game gets a **Simulate location** panel (top-left, marked
+TEST) to teleport to the map centre and step one pixel at a time, and it accepts the rough Wi-Fi
+locations laptops report. Players coming in through the phone link never get these: they need a
+real, precise (≤ 150 m) location.
+
+### Where the game data lives
+
+On Windows: `%LOCALAPPDATA%\Colorland\colorland.db` (kept out of OneDrive, whose syncing can damage
+a database that is in use). Elsewhere: `data/colorland.db` in the project folder. Set `DB_PATH` to
+choose another place. The server prints the location when it starts. To back up, copy the file while
+the game is closed.
+
+## Develop
 
 ```bash
 npm install
-npm run dev        # server on :3001, client on http://localhost:5173
+npm run dev        # server on :3001 with auto-reload, client on http://localhost:5173
+npm test           # server tests: reach, overwrite, teams, accounts, persistence, realtime, leaderboards
+npm run typecheck
 ```
 
-Open http://localhost:5173, pick a username and allow location access.
-In development a **Simulate location** panel (top-left) lets you teleport to the map centre and
-step one pixel at a time, so you can test anywhere in the world.
-
-Production:
-
-```bash
-npm run build
-npm start          # serves the built client + API on :3001, simulated location OFF
-```
-
-Geolocation only works on `localhost` or over HTTPS, so deploy behind TLS for phones.
-
-### Play on your phone
-
-**Windows:** double-click **`Play on phone.bat`**. It updates the game, installs the free Cloudflare
-tunnel tool the first time, starts everything and shows a QR code: scan it with your phone's camera
-and allow location access. Keep the window open while you play; close it to stop.
-(**`Play on computer.bat`** does the same for playing in your computer's browser.)
-
-Other systems: install
-[cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/),
-then run `npm run phone`.
-
-The link changes every time and only works while your computer is on and the window is open.
-
-```bash
-npm test           # server gameplay tests (reach, overwrite, persistence, realtime, leaderboard)
-```
+In development everyone gets the testing tools. Production: `npm run build`, then `npm start`
+(serves the built client and API on :3001, testing tools off). Geolocation only works on `localhost`
+or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.example`.
 
 ## How it works
 
@@ -65,18 +75,27 @@ npm test           # server gameplay tests (reach, overwrite, persistence, realt
   zoom and screen, and render as perfect squares. Change the size with `GRID_LEVEL`; the client reads
   it from `/api/config`.
 - **Server** (`server/`): Express + Socket.IO + SQLite. The client reports its location; the server
-  turns it into a cell and is the only authority on which 9 pixels a player may paint. It rejects stale
-  (> 2 min), imprecise and implausibly fast-moving fixes, and refuses simulated locations in production.
-  The precision limit (`MAX_ACCURACY_M`) is 150 m in production and 5 km in development, because
-  laptops locate by Wi-Fi and are often hundreds of metres off. Locations are kept in memory per connection and never sent to other players.
+  turns it into a cell and is the only authority on which 49 pixels a player may paint. It rejects stale
+  (> 2 min), imprecise (`MAX_ACCURACY_M`, 150 m) and implausibly fast-moving fixes. Simulated
+  locations and Wi-Fi-grade precision (`RELAXED_ACCURACY_M`, 5 km) are allowed only in development or,
+  with `--local-tools`, for a browser on the host computer that is not coming through a tunnel or
+  proxy. Locations are kept in memory per connection and never sent to other players.
+- **Accounts**: passwords are hashed with scrypt; each device gets its own session token, stored
+  only as a SHA-256 hash. Log-in and sign-up attempts are rate-limited; changing a password signs out
+  your other devices.
+- **Launchers** (`scripts/launch.mjs`): rebuild the client only when its files changed, start or
+  share the production server (`--local-tools`) on port 5173, and for phones run a Cloudflare quick
+  tunnel and print its QR code.
 - **Storage** (`server/db.ts`): `players` (scrypt-hashed passwords, team), `sessions` (one per
   device), `pixels` and `edits` per canvas (unpainted pixels are implicitly white; edits are the
   time-lapse history), `ownership` (pixels owned per player per canvas, updated in the same transaction
   as each edit). Older databases are upgraded automatically on start.
 - **Neighbourhoods** (`server/neighbourhoods.ts`): boundaries are fetched from the free Overpass API
   the first time an area is asked about, then cached in the database. Set `NEIGHBOURHOODS=off` to
-  disable lookups, or `OVERPASS_URL` to use another Overpass server. All SQL lives in one class to ease a move to PostgreSQL/PostGIS.
+  disable lookups. Queries go to the public Overpass servers one at a time, moving on to a mirror
+  when one is busy; `OVERPASS_URL` (one URL or a comma-separated list) overrides them. All SQL lives
+  in one class to ease a move to PostgreSQL/PostGIS.
 - **Map** (`client/src/canvasMap.ts`): MapLibre GL with the free OpenFreeMap Positron style (no API key).
   Zoomed out, the canvas comes from server-rendered PNG tiles (one tile pixel = one cell at z13,
-  nearest-neighbour overzoom). Zoomed in, the client loads 256×256-cell chunks for the viewport only,
+  nearest-neighbour overzoom; an edit re-renders only the tiles that contain it). Zoomed in, the client loads 256×256-cell chunks for the viewport only,
   subscribes to them over Socket.IO and renders live vector pixels.
