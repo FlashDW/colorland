@@ -170,8 +170,9 @@ export function App() {
     }
   });
 
-  // Testing tools: the server offers them in development, or to the browser on the host computer.
-  const devEnabled = !!config?.devLocationAllowed;
+  // Testing tools: the server offers them in development, or to the browser on the host computer,
+  // and setting your location by hand to the accounts it names (`canSetLocation`).
+  const devEnabled = !!config?.devLocationAllowed || !!me?.canSetLocation;
   const [geo, refreshGeo] = useLocation(!!token, devEnabled ? sim : null);
   const heading = useHeading(!!token);
 
@@ -987,7 +988,14 @@ export function App() {
       </div>
 
       {devEnabled && token && !replay && (
-        <DevPanel active={!!sim} onToggle={(on) => (on ? simHere() : updateSim(null))} onHere={simHere} onStep={simStep} cell={here} />
+        <DevPanel
+          active={!!sim}
+          onToggle={(on) => (on ? simHere() : updateSim(null))}
+          onHere={simHere}
+          onStep={simStep}
+          cell={here}
+          hint={config?.devLocationAllowed ? 'Testing tool: only on the computer running the game' : 'Testing tool: only for your account'}
+        />
       )}
 
       {boardOpen && (

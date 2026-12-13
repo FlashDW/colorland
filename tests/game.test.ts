@@ -939,6 +939,42 @@ test('testing tools (simulated location, loose accuracy) are for the host comput
   assert.equal((await locate(phone, LAT, LNG, { accuracy: 20 })).ok, true);
 });
 
+test('accounts named in locationTesters may set their location by hand on the live site, no one else', async () => {
+  sockets.forEach((s) => s.close());
+  await app.close();
+  await start({ ...baseOpts, devLocationAllowed: false, localTools: false, locationTesters: [' WBK2011 ', ''] });
+  const tester = (await register('wbk2011')).body.token as string;
+  const other = (await register('notwbk')).body.token as string;
+  const tunnel = { 'cf-connecting-ip': '203.0.113.9', 'cf-ray': 'test' };
+
+  // The site-wide config doesn't change; only the tester's own account says so.
+  const config = await (await fetch(`${url}/api/config`)).json();
+  assert.deepEqual([config.devLocationAllowed, config.maxAccuracyMeters], [false, baseOpts.maxAccuracyMeters]);
+  assert.equal((await me(tester)).canSetLocation, true);
+  assert.equal('canSetLocation' in (await me(other)), false);
+  assert.equal('canSetLocation' in (await stats('wbk2011')), false, 'not shown on the public profile');
+
+  // From a phone, through the site's proxy: the tester can jump anywhere and draw there.
+  const raw = connect(url, { auth: { token: tester }, transports: ['websocket'], forceNew: true, extraHeaders: tunnel });
+  const live = new Promise<PlayerStats>((done) => raw.once('me', done));
+  const s = await connected(raw);
+  assert.equal((await live).canSetLocation, true);
+  const far = at(400, 400);
+  assert.equal((await goTo(s, at(0, 200), { accuracy: 0, simulated: true })).ok, true);
+  assert.equal((await goTo(s, far, { accuracy: 0, simulated: true })).ok, true, 'a jump is fine');
+  await setDrawing(s, true);
+  const next = { x: far.x + 1, y: far.y };
+  const r = await goTo(s, next, { accuracy: 0, simulated: true });
+  assert.ok(r.ok && r.drawn && r.drawn.painted === 1, JSON.stringify(r));
+  assert.equal(app.store.pixel(next.x, next.y)?.team, (await me(tester)).team);
+  // Real fixes keep the normal precision rules.
+  assert.equal((await locate(s, LAT, LNG, { accuracy: 900 })).ok, false);
+
+  const o = await joinGame(other, tunnel);
+  const refused = await goTo(o, at(0, 210), { accuracy: 0, simulated: true });
+  assert.equal(refused.ok, false);
+});
+
 // The real first-version layout, foreign keys included (they once made an upgrade fail).
 test('a first-version database starts the new game afresh, keeping accounts and sign-ins, and a copy', () => {
   const folder = join(dir, 'v0');

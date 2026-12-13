@@ -107,6 +107,11 @@ so you can try the game without going outside), and it accepts the rough Wi-Fi l
 report. Players coming in through the phone link never get these: they need a real, precise
 location (±150 m to be located, ±40 m to draw).
 
+The accounts listed in `LOCATION_TESTERS` (usernames, comma-separated; `wbk2011` if it is not set,
+and set it empty to turn this off) get the Simulate location panel everywhere, the live site and
+phones included, to set their location by hand. Their real GPS fixes keep the normal precision
+rules. Pixels drawn this way count like any others.
+
 ### Where the game data lives
 
 On Windows: `%LOCALAPPDATA%\Colorland\colorland.db` (kept out of OneDrive, whose syncing can damage
@@ -175,7 +180,7 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
   implausible fixes (faster than `MAX_SPEED_MPS`, 120 m/s, over more than 250 m), draws nothing from
   fixes worse than `DRAW_ACCURACY_M` (40 m), and starts a new stretch after a 2-minute or 1 km gap. Simulated locations and Wi-Fi-grade precision (`RELAXED_ACCURACY_M`, 5 km) are allowed only in
   development or, with `--local-tools`, for a browser on the host computer that is not coming through
-  a tunnel or proxy. Locations are kept in memory per connection and never sent to other players;
+  a tunnel or proxy; simulated locations also for the accounts in `LOCATION_TESTERS`. Locations are kept in memory per connection and never sent to other players;
   changes go out per 256×256 chunk, only to chunks someone is looking at (`runs`: runs of cells of
   one team, `shared/runs.ts`), with their team only, never who drew them.
 - **Accounts**: passwords are hashed with scrypt; each device gets its own session token, stored

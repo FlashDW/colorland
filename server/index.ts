@@ -35,6 +35,8 @@ console.log(
     })`,
 );
 console.log(`Game data: ${resolve(config.dbPath)}`);
+const testers = config.locationTesters.map((u) => u.trim()).filter(Boolean);
+if (testers.length) console.log(`Setting the location by hand is allowed for: ${testers.join(', ')}`);
 if (onRailway && !process.env.RAILWAY_VOLUME_MOUNT_PATH && !process.env.DB_PATH) {
   console.warn(
     '\n*** WARNING: this Railway service has no volume, so the game data is wiped every time the ' +

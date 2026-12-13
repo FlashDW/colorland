@@ -46,6 +46,12 @@ export const config = {
    */
   localTools: env.LOCAL_TOOLS === '1' || process.argv.includes('--local-tools'),
   /**
+   * Accounts (usernames, comma-separated) that may set their location by hand anywhere, live site
+   * included: the "Simulate location" tool, without the looser accuracy. LOCATION_TESTERS= (empty)
+   * turns it off.
+   */
+  locationTesters: (env.LOCATION_TESTERS ?? 'wbk2011').split(','),
+  /**
    * Header with the visitor's real IP when hosted behind a proxy (see AppOptions.clientIpHeader).
    * Railway and Fly.io are recognised automatically; elsewhere set CLIENT_IP_HEADER, but only to a
    * header your host's proxy always overwrites, or visitors could fake their address.

@@ -62,6 +62,8 @@ export interface AppOptions {
   devLocationAllowed: boolean;
   /** Only browsers on the host computer itself (not via tunnel/proxy) get the testing tools. */
   localTools: boolean;
+  /** Usernames that may set their location by hand from anywhere (no looser accuracy). */
+  locationTesters?: string[];
   nearbyRadius: number;
   /** Where neighbourhood boundaries come from; null disables lookups (radius fallback only). */
   hoodProvider: HoodProvider | null;
@@ -214,7 +216,12 @@ export function createApp(opts: AppOptions) {
     store.recordProgress(playerId, { painted: painted.length, distance: Math.round(meters), captured, loops }, days);
   };
   /** A player's own stats: with their progress toward achievements. */
-  const ownStats = (id: number): PlayerStats => ({ ...store.statsById(id), progress: store.progress(id) });
+  const testers = new Set((opts.locationTesters ?? []).map((u) => u.trim().toLowerCase()).filter(Boolean));
+  const isTester = (player: { username: string } | null | undefined) => !!player && testers.has(player.username.toLowerCase());
+  const ownStats = (id: number): PlayerStats => {
+    const stats = store.statsById(id);
+    return { ...stats, progress: store.progress(id), ...(isTester(stats) && { canSetLocation: true as const }) };
+  };
 
   const backfill = () => {
     try {
@@ -325,11 +332,14 @@ export function createApp(opts: AppOptions) {
   };
 
   // ---------- HTTP API ----------
-  /** What a given connection may do: testing tools are for development or the host computer only. */
-  const perksFor = (addr: string | undefined, headers: Parameters<typeof isDirectLocal>[1]) => {
+  /**
+   * What a given connection may do: testing tools are for development or the host computer only;
+   * the accounts in `locationTesters` may also set their location by hand, from anywhere.
+   */
+  const perksFor = (addr: string | undefined, headers: Parameters<typeof isDirectLocal>[1], player?: Player) => {
     const tools = opts.devLocationAllowed || (opts.localTools && isDirectLocal(addr, headers));
     return {
-      simulate: tools,
+      simulate: tools || isTester(player),
       maxAccuracy: tools ? opts.relaxedAccuracyMeters : opts.maxAccuracyMeters,
       drawAccuracy: tools ? Math.max(drawAccuracy, opts.relaxedAccuracyMeters) : drawAccuracy,
     };
@@ -829,7 +839,7 @@ export function createApp(opts: AppOptions) {
     if (!player) return next(new Error('unauthorized'));
     socket.data.player = player;
     socket.data.tokenHash = hashToken(token);
-    socket.data.perks = perksFor(socket.handshake.address, socket.handshake.headers);
+    socket.data.perks = perksFor(socket.handshake.address, socket.handshake.headers, player);
     next();
   });
 

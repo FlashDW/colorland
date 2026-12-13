@@ -38,6 +38,8 @@ export interface PlayerStats {
   progress?: Counts;
   /** Only present for your own account. */
   hasPassword?: boolean;
+  /** Your account may set its location by hand (LOCATION_TESTERS): only present, and true, if so. */
+  canSetLocation?: true;
 }
 
 export interface LeaderboardEntry {
