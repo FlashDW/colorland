@@ -10,12 +10,12 @@ import {
   type AreaMap,
   type AreaScope,
   type BoardScope,
+  type ChunkRuns,
   type DrawStatus,
   type EditTuple,
   type Leaderboard,
   type LocationStatus,
   type Period,
-  type PixelDTO,
   type PlayerStats,
   type ServerConfig,
   type Team,
@@ -310,7 +310,7 @@ export function App() {
     s.on('connect_error', (e) => {
       if (token && e.message === 'unauthorized') signOut();
     });
-    s.on('pixels', (pixels: PixelDTO[]) => cm.current?.applyPixels(pixels));
+    s.on('runs', (update: ChunkRuns) => cm.current?.applyRuns(update));
     s.on('me', (m: PlayerStats) => setMe((prev) => ({ ...m, hasPassword: m.hasPassword ?? prev?.hasPassword })));
     s.on('leaderboard', (l: Leaderboard) => setWorld(l));
     s.on('overview', () => cm.current?.refreshOverview());

@@ -5,7 +5,8 @@
  */
 import { PNG } from 'pngjs';
 import type { Store } from './db.js';
-import { TEAM_COLORS } from '../shared/protocol.js';
+import { TEAM_COLORS, teamOfCode } from '../shared/protocol.js';
+import { BLOCK, BLOCK_SHIFT, blockXY, eachRun } from './blocks.js';
 
 export class TileRenderer {
   /** Rendered tiles, least recently used first. A tile is dropped when a pixel inside it changes. */
@@ -45,20 +46,52 @@ export class TileRenderer {
     }
 
     const span = 2 ** (this.level - z); // cells per tile side
-    const per = span / 256; // cells per tile pixel (>= 1)
+    const shift = this.level - z - 8; // a tile pixel is 2^shift cells across
     const x0 = tx * span;
     const y0 = ty * span;
+    // Each tile pixel shows the team of the newest pixel drawn in it.
+    const team = new Uint8Array(256 * 256);
+    const newest = new Int32Array(256 * 256).fill(-1);
+    const put = (px: number, py: number, code: number, minute: number) => {
+      const i = py * 256 + px;
+      if (minute >= newest[i]) {
+        newest[i] = minute;
+        team[i] = code;
+      }
+    };
+    if (shift >= BLOCK_SHIFT) {
+      // A tile pixel covers whole blocks: their summaries say which team drew there last.
+      for (const b of this.store.blocks(x0, y0, x0 + span - 1, y0 + span - 1, false)) {
+        const { bx, by } = blockXY(b.id);
+        put((bx * BLOCK - x0) >> shift, (by * BLOCK - y0) >> shift, b.last_team, b.last_at);
+      }
+    } else {
+      for (const b of this.store.blocks(x0, y0, x0 + span - 1, y0 + span - 1, true)) {
+        const { bx, by } = blockXY(b.id);
+        const ox = bx * BLOCK - x0;
+        const oy = by * BLOCK - y0;
+        eachRun(b.data!, (start, length, code, _owner, minute) => {
+          if (!code) return;
+          // Row by row through the run, a tile pixel at a time.
+          for (let k = start; k < start + length; ) {
+            const col = k & (BLOCK - 1);
+            const n = Math.min(start + length - k, BLOCK - col);
+            const py = (oy + (k >> BLOCK_SHIFT)) >> shift;
+            for (let px = (ox + col) >> shift; px <= (ox + col + n - 1) >> shift; px++) put(px, py, code, minute);
+            k += n;
+          }
+        });
+      }
+    }
     const png = new PNG({ width: 256, height: 256 });
-    // Ordered oldest → newest so the latest edit wins inside an aggregated tile pixel.
-    for (const p of this.store.regionTeams(x0, y0, x0 + span - 1, y0 + span - 1)) {
-      const px = Math.floor((p.x - x0) / per);
-      const py = Math.floor((p.y - y0) / per);
-      const i = (py * 256 + px) * 4;
-      const color = TEAM_COLORS[p.team];
-      png.data[i] = (color >> 16) & 255;
-      png.data[i + 1] = (color >> 8) & 255;
-      png.data[i + 2] = color & 255;
-      png.data[i + 3] = 255;
+    for (let i = 0; i < team.length; i++) {
+      const name = teamOfCode(team[i]);
+      if (!name) continue;
+      const color = TEAM_COLORS[name];
+      png.data[i * 4] = (color >> 16) & 255;
+      png.data[i * 4 + 1] = (color >> 8) & 255;
+      png.data[i * 4 + 2] = color & 255;
+      png.data[i * 4 + 3] = 255;
     }
     const buf = PNG.sync.write(png);
     this.cache.set(key, buf);

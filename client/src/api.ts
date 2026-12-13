@@ -1,4 +1,4 @@
-import type { AreaMap, AreaScope, AuthResult, BoardScope, EditTuple, Leaderboard, Period, PixelDTO, PlayerStats, ServerConfig } from '../../shared/protocol';
+import type { AreaMap, AreaScope, AuthResult, BoardScope, ChunkRuns, EditTuple, Leaderboard, Period, PlayerStats, ServerConfig } from '../../shared/protocol';
 
 const TOKEN_KEY = 'colorland.token';
 
@@ -60,9 +60,9 @@ export const api = {
     const q = `scope=${scope}&period=${period}&w=${w}&s=${s}&e=${e}&n=${n}&have=${have.map(encodeURIComponent).join(',')}`;
     return fetch(`/api/areas?${q}`, { signal }).then((r) => json<AreaMap>(r));
   },
-  /** The drawn pixels of a chunk: each pixel's team only, never who drew it. */
+  /** The drawn pixels of a chunk, as runs: each pixel's team only, never who drew it. */
   chunk: (cx: number, cy: number, signal?: AbortSignal) =>
-    fetch(`/api/chunks/${cx}/${cy}`, { signal }).then((r) => json<{ pixels: PixelDTO[] }>(r)),
+    fetch(`/api/chunks/${cx}/${cy}`, { signal }).then((r) => json<ChunkRuns>(r)),
   heat: (level: number, a: Area, signal?: AbortSignal) =>
     fetch(`/api/heat?level=${level}&${box(a)}`, { signal }).then((r) => json<{ level: number; cells: number[] }>(r)),
   edits: (a: Area) => fetch(`/api/edits?${box(a)}`).then((r) => json<{ edits: EditTuple[]; truncated: boolean }>(r)),

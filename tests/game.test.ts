@@ -13,9 +13,13 @@ import { TileRenderer } from '../server/tiles.js';
 import { assembleRings, hoodOutline, makeHood, Neighbourhoods, overpassProvider, parseOverpass, pointInRings, TooBigError, type Hood } from '../server/neighbourhoods.js';
 import { createServer, get } from 'node:http';
 import { gridToLngLat, lineCells, lngLatToCell, loopInterior, loopSpans, type Cell } from '../shared/grid.js';
+import { applyRuns } from '../shared/runs.js';
 import {
   TEAMS,
+  TEAM_CODE,
   TEAM_COLORS,
+  teamOfCode,
+  type ChunkRuns,
   type DrawStatus,
   type Leaderboard,
   type LocationStatus,
@@ -121,8 +125,15 @@ const stats = async (name: string): Promise<PlayerStats> => (await fetch(`${url}
 const me = async (token: string): Promise<PlayerStats> =>
   (await fetch(`${url}/api/me`, { headers: { authorization: `Bearer ${token}` } })).json();
 const board = async (q: string): Promise<Leaderboard> => (await fetch(`${url}/api/leaderboard?${q}`)).json();
-const chunkOfCell = async (c: Cell) => (await (await fetch(`${url}/api/chunks/${c.x >> 8}/${c.y >> 8}`)).json()).pixels as PixelDTO[];
-const pixelAt = async (c: Cell) => (await chunkOfCell(c)).find((p) => p.x === c.x && p.y === c.y);
+/** A chunk as the map loads it. */
+const chunkOfCell = async (c: Cell) => (await (await fetch(`${url}/api/chunks/${c.x >> 8}/${c.y >> 8}`)).json()) as ChunkRuns;
+/** The team of a pixel, as the map shows it (undefined: not drawn). */
+const pixelAt = async (c: Cell) => {
+  const teams = new Uint8Array(256 * 256);
+  assert.ok(applyRuns(teams, (await chunkOfCell(c)).runs));
+  const code = teams[(c.y & 255) * 256 + (c.x & 255)];
+  return code ? { team: teamOfCode(code)! } : undefined;
+};
 /** Pixels drawn in a rectangle of cells (straight from the database). */
 const drawnIn = (x0: number, y0: number, x1: number, y1: number) => app.store.chunk(x0, y0, x1, y1);
 /** The ring of pixels just outside a w × h rectangle whose top-left pixel is `c`, clockwise from its top-left corner. */
@@ -593,6 +604,16 @@ test('loops of any size fill in: big ones in the background, while the game carr
     const stats = dev.store.statsById(dev.store.playerByName('lasso')!.id);
     assert.equal(stats.owned, 151 * 151);
     assert.equal(dev.store.progress(dev.store.playerByName('lasso')!.id).loops, 1);
+    // The time-lapse has the whole loop: its trail, then everything inside in one go.
+    const history = dev.store.edits(field.x, field.y, field.x + side, field.y + side, 100_000);
+    assert.equal(new Set(history.map(([x, y]) => `${x}:${y}`)).size, 151 * 151);
+    assert.ok(history.every((e) => e[2] === TEAM_COLORS[stats.team]));
+    assert.deepEqual(history.at(-1)!.slice(0, 2), [field.x + side - 1, field.y + side - 1], 'the inside comes last, row by row');
+    // Stored in a few blocks of 64 × 64 pixels, a few bytes each, rather than a row per pixel.
+    const db = (dev.store as unknown as { db: DatabaseSync }).db;
+    const blocks = db.prepare('SELECT COUNT(*) AS n, SUM(LENGTH(data)) AS bytes FROM blocks').get() as { n: number; bytes: number };
+    assert.ok(blocks.n <= 16, `${blocks.n} blocks`);
+    assert.ok(blocks.bytes < 2000, `${blocks.bytes} bytes for ${151 * 151} pixels`);
   } finally {
     await dev.close();
   }
@@ -607,15 +628,14 @@ test('visitors watch the map live but cannot draw; nobody is told who drew a pix
   const c = at(0, 70);
   v.emit('subscribe', { keys: [`${c.x >> 8}:${c.y >> 8}`] });
   await new Promise((r) => setTimeout(r, 50));
-  const live = new Promise<PixelDTO[]>((res) => v.on('pixels', res));
+  const live = new Promise<ChunkRuns>((res) => v.on('runs', res));
   const s = await joinGame(carol);
   await startAt(s, c);
   await step(s, c);
-  const pixels = await live;
-  assert.deepEqual(pixels.map((p) => [p.x, p.y, p.team]), [[c.x, c.y, 'blue']]);
-  assert.deepEqual(Object.keys(pixels[0]).sort(), ['t', 'team', 'x', 'y'], 'no name');
-  const stored = await pixelAt(c);
-  assert.deepEqual(Object.keys(stored!).sort(), ['t', 'team', 'x', 'y']);
+  const update = await live;
+  assert.deepEqual(update, { cx: c.x >> 8, cy: c.y >> 8, runs: [(c.y & 255) * 256 + (c.x & 255), 1, TEAM_CODE.blue] }, 'no name');
+  assert.deepEqual(await pixelAt(c), { team: 'blue' });
+  assert.deepEqual(Object.keys(await chunkOfCell(c)).sort(), ['cx', 'cy', 'runs'], 'no names in what the map loads');
   const replay = await (await fetch(`${url}/api/edits?x0=${c.x}&y0=${c.y}&x1=${c.x}&y1=${c.y}`)).text();
   assert.ok(!replay.includes('carol'));
 
@@ -629,12 +649,9 @@ test('visitors watch the map live but cannot draw; nobody is told who drew a pix
 
 test('the world leaderboard: pixels each player holds right now, and each team\'s total', async () => {
   const w = await board('');
-  const db = new DatabaseSync(baseOpts.dbPath);
-  const total = (db.prepare('SELECT COUNT(*) AS n FROM pixels').get() as { n: number }).n;
-  const byTeam = db.prepare('SELECT team, COUNT(*) AS n FROM pixels GROUP BY team').all() as { team: string; n: number }[];
-  db.close();
-  assert.equal(TEAMS.reduce((n, t) => n + w.teams[t], 0), total);
-  for (const r of byTeam) assert.equal(w.teams[r.team as 'red'], r.n);
+  const all = app.store.chunk(0, 0, 2 ** LEVEL - 1, 2 ** LEVEL - 1);
+  assert.equal(TEAMS.reduce((n, t) => n + w.teams[t], 0), all.length);
+  for (const t of TEAMS) assert.equal(w.teams[t], all.filter((p) => p.team === t).length);
   assert.ok(w.entries.length >= 3);
   for (let i = 1; i < w.entries.length; i++) assert.ok(w.entries[i].value <= w.entries[i - 1].value);
   for (const e of w.entries) {
@@ -756,7 +773,7 @@ test('neighbourhood borders are looked up ahead of time where players have been 
     const c = lngLatToCell(LYON.lng, LYON.lat, LEVEL);
     app.store.paint(c.x, c.y, 'red', app.store.playerByName('lyonnais')!.id);
     const m = lngLatToCell(5.37, 43.3, 15);
-    app.store.savePlaceTile(`15:${m.x}:${m.y}`, { city: 0, country: 0 }, { x0: 0, y0: 0, x1: -1, y1: -1 });
+    app.store.savePlaceTile(`15:${m.x}:${m.y}`, { city: 0, country: 0 });
     const holds = (b: (typeof asked)[number], lng: number, lat: number) => b.west <= lng && lng <= b.east && b.south <= lat && lat <= b.north;
 
     const made = await app.prepareBorders();
@@ -810,12 +827,13 @@ test('other players receive real-time updates for the chunks they watch, and the
   const c = at(0, 80);
   watcher.emit('subscribe', { keys: [`${c.x >> 8}:${c.y >> 8}`] });
   await new Promise((r) => setTimeout(r, 50));
-  const got = new Promise<PixelDTO[]>((res) => watcher.on('pixels', res));
+  const got = new Promise<ChunkRuns>((res) => watcher.on('runs', res));
   const lb = new Promise<Leaderboard>((res) => watcher.on('leaderboard', res));
   const bobMe = new Promise<PlayerStats>((res) => a.on('me', res));
   await startAt(a, c);
   await step(a, c);
-  assert.deepEqual((await got).map((p) => [p.x, p.y, p.team]), [[c.x, c.y, 'red']]);
+  // Only the pixel that changed, as a run: [where in the chunk, how many, team code].
+  assert.deepEqual(await got, { cx: c.x >> 8, cy: c.y >> 8, runs: [(c.y & 255) * 256 + (c.x & 255), 1, TEAM_CODE.red] });
   assert.ok((await lb).entries.some((e) => e.username === 'alice'));
   assert.equal((await bobMe).username, 'alice', 'your own counters come back after each step');
 });
@@ -1037,7 +1055,7 @@ test('a two-team database starts afresh with four teams: accounts, passwords, si
   store.close();
   assert.ok(existsSync(join(folder, 'backups', 'game-before-four-teams.db')));
   const check = new DatabaseSync(path);
-  assert.equal((check.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 4);
+  assert.equal((check.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 5);
   const tables = (check.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((t) => t.name);
   assert.ok(!tables.includes('charges') && !tables.includes('meta'), 'drops and old jobs are gone');
   check.close();

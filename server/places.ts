@@ -3,8 +3,9 @@
  *
  * The map is split into tiles of about 1 km (grid level 15). The first time a tile matters (a
  * player stands in it, or it holds pixels), its centre is looked up once with OpenStreetMap's
- * Nominatim reverse geocoder and the answer is cached in the database. Every pixel records the
- * city and country of its tile, so those leaderboards are plain database counts.
+ * Nominatim reverse geocoder and the answer is cached in the database. Pixels are counted per tile
+ * (see "held" in db.ts), so a tile's pixels count for its city and country as soon as it is known,
+ * including ones drawn there before.
  */
 import { gridToLngLat, lngLatToCell } from '../shared/grid.js';
 import type { PlaceIds, Store } from './db.js';
@@ -150,16 +151,10 @@ export class Places {
   private tileOf(x: number, y: number) {
     const tx = x >> this.shift;
     const ty = y >> this.shift;
-    const size = 2 ** this.shift;
-    return {
-      key: `${PLACE_TILE_LEVEL}:${tx}:${ty}`,
-      tx,
-      ty,
-      cells: { x0: tx * size, y0: ty * size, x1: tx * size + size - 1, y1: ty * size + size - 1 },
-    };
+    return { key: `${PLACE_TILE_LEVEL}:${tx}:${ty}`, tx, ty };
   }
 
-  /** The city and country ids of the cell's tile, if it has been looked up (for stamping a drawn pixel). */
+  /** The city and country ids of the cell's tile, if it has been looked up. */
   cached(x: number, y: number): PlaceIds | null {
     if (!this.provider) return null;
     const row = this.store.placeTile(this.tileOf(x, y).key);
@@ -174,7 +169,7 @@ export class Places {
     return this.failedAt.has(t.key) ? 'failed' : 'pending';
   }
 
-  /** Looks the cell's tile up (once), then records it on the tile's pixels. */
+  /** Looks the cell's tile up (once). */
   ensure(x: number, y: number): Promise<void> {
     if (!this.provider) return Promise.resolve();
     const t = this.tileOf(x, y);
@@ -189,7 +184,7 @@ export class Places {
             city: p.city ? this.store.areaId('city', p.city.key, p.city.name) : 0,
             country: p.country ? this.store.areaId('country', p.country.key, p.country.name) : 0,
           };
-          this.store.savePlaceTile(t.key, ids, t.cells);
+          this.store.savePlaceTile(t.key, ids);
           this.failedAt.delete(t.key);
           // A city seen for the first time: fetch its outline too (once).
           if (ids.city && p.city?.osm && !this.store.shape(ids.city)) void this.fetchShape(ids.city, p.city.osm);
@@ -273,17 +268,11 @@ export class Places {
   }
 
   /**
-   * Fills in the city and country of pixels painted before their tile was looked up (or before
-   * this feature existed): tiles already known are filled in at once, others are queued.
+   * Looks up the tiles that hold pixels but whose city and country are not known yet (drawn while a
+   * lookup failed, or before this feature existed).
    */
   backfill(limit = 40) {
     if (!this.provider) return;
-    for (const { tx, ty } of this.store.unplacedTiles(this.shift, limit)) {
-      const x = tx * 2 ** this.shift;
-      const y = ty * 2 ** this.shift;
-      const known = this.cached(x, y);
-      if (known) this.store.stampPlaces(known, this.tileOf(x, y).cells);
-      else void this.ensure(x, y);
-    }
+    for (const { tx, ty } of this.store.unplacedTiles(limit)) void this.ensure(tx * 2 ** this.shift, ty * 2 ** this.shift);
   }
 }

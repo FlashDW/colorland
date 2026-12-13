@@ -13,10 +13,9 @@ before you included. Your teammates' pixels stay as they are. Press **Stop** whe
 **Loops.** Get back to your own trail (onto it, or within 2 pixels of it) and you close a loop:
 everything inside turns your team's color too, other teams' pixels included. Going out and back the
 same way surrounds nothing. Loops can be any size: small ones fill in at once, big ones (more than
-5,000 pixels inside) fill in the background a little at a time, about 30,000 pixels a second, and the
-game tells you when yours is done. Every filled pixel is stored (about 160 bytes each, history
-included), so a loop round a whole town takes room on the server's disk: a 5 km square is about
-160,000 pixels and 25 MB.
+20,000 pixels inside) fill in the background, and the game tells you when yours is done. Filled
+areas cost the server almost nothing to keep: a loop round a 50 km square (16 million pixels) fills
+in about 5 seconds and takes about 1 MB on disk, history included.
 
 While you draw, the map follows you and a dark beam from your dot shows which way you're facing,
 from the phone's compass (there's no beam without one, e.g. on a computer). On iPhone the compass
@@ -69,6 +68,12 @@ screen was colored. Accounts have a username and password, so you can log in on 
 devices are kept (everyone is dealt out evenly to the four teams, at random), while all pixels, history,
 levels and achievements are erased. A copy of the old database is saved first, in the `backups`
 folder next to it (`colorland-before-four-teams.db`).
+
+**Upgrading from the four-team version before compact storage** keeps everything: every pixel, the
+time-lapse history, leaderboards, levels and achievements are converted to the new storage the first
+time the new server starts (a few seconds for a big map). A copy of the old database is saved first,
+in the `backups` folder (`colorland-before-blocks.db`). Browser tabs left open from before need a
+reload to show pixels.
 
 ## Play
 
@@ -165,26 +170,41 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
   neighbours), or comes within 2 cells of an older part of the stretch, the cells walked since then
   make a loop. What it surrounds is worked out row by row from the loop's steps up and down the grid
   and the way each goes (the winding number; `loopSpans`), so the work grows with the loop's length,
-  not its area. Up to 5,000 cells are painted in the same transaction; more are painted in the
-  background, 2,000 cells a turn, taking turns between loops, and the player is sent `loopFilled`. It rejects imprecise (`MAX_ACCURACY_M`, 150 m) and
+  not its area. Up to 20,000 cells are painted in the same transaction; more are painted in the
+  background, 16,000 cells a turn, taking turns between loops, and the player is sent `loopFilled`. It rejects imprecise (`MAX_ACCURACY_M`, 150 m) and
   implausible fixes (faster than `MAX_SPEED_MPS`, 120 m/s, over more than 250 m), draws nothing from
   fixes worse than `DRAW_ACCURACY_M` (40 m), and starts a new stretch after a 2-minute or 1 km gap. Simulated locations and Wi-Fi-grade precision (`RELAXED_ACCURACY_M`, 5 km) are allowed only in
   development or, with `--local-tools`, for a browser on the host computer that is not coming through
   a tunnel or proxy. Locations are kept in memory per connection and never sent to other players;
-  pixels go out (`pixels`, batched per 256×256 chunk) with their team only, never who drew them.
+  changes go out per 256×256 chunk, only to chunks someone is looking at (`runs`: runs of cells of
+  one team, `shared/runs.ts`), with their team only, never who drew them.
 - **Accounts**: passwords are hashed with scrypt; each device gets its own session token, stored
   only as a SHA-256 hash. Log-in and sign-up attempts are rate-limited; changing a password signs out
   your other devices.
 - **Launchers** (`scripts/launch.mjs`): rebuild the client only when its files changed, start or
   share the production server (`--local-tools`) on port 5173, and for phones run a Cloudflare quick
   tunnel and print its QR code.
-- **Storage** (`server/db.ts`, schema version 4): `players` (scrypt-hashed passwords, team),
-  `sessions` (one per device), `pixels` (the team holding each drawn cell, who drew it, when, and its
-  city and country; undrawn cells are simply absent) and `edits` (the time-lapse history),
-  `ownership` (pixels held per player, updated in the same transaction as each change), `progress`
-  and `progress_marks` (each player's counts for achievements, and the different days and places
-  behind two of them), plus the caches of neighbourhood, city and country lookups. Older databases
-  are upgraded automatically on start (see "Upgrading" above).
+- **Storage** (`server/db.ts`, schema version 5): `players` (scrypt-hashed passwords, team),
+  `sessions` (one per device), `progress` and `progress_marks` (each player's counts for
+  achievements, and the different days and places behind two of them), the caches of neighbourhood,
+  city and country lookups, and the map itself in three compact tables, all updated in the same
+  transaction as each change:
+  - `blocks`: the map in blocks of 64×64 cells (`server/blocks.ts`). Each block is one row holding
+    every drawn cell's team, who drew it and the minute they did, run-length encoded (cells in a row
+    that share all three are one run), plus a summary (pixel count, centre, newest team and time)
+    for zoomed-out tiles and the heat map. Undrawn blocks are absent. A filled-in area is a few bytes
+    per block; a walked trail about 5 bytes a pixel.
+  - `held`: running counts of the pixels each player holds per place tile (about 1 km) and hour they
+    drew them, which is all the city, country and world leaderboards need (pixels still held that were
+    drawn since the period began). Counts older than 400 days are merged into one row per player and
+    tile once a day.
+  - `strokes`: the time-lapse history, per player and 256×256 chunk: trails as steps from one
+    cell to the next with the time between (merged over up to 10 minutes or 2,000 cells), and filled
+    loops as their rows of cells (first and last cell per row).
+
+  A walked trail costs about 12 bytes a pixel in all (it was about 150 before version 5); a filled
+  loop, a few bytes per 64×64 block. Older databases are upgraded automatically on start (see
+  "Upgrading" above).
 - **Neighbourhoods** (`server/neighbourhoods.ts`): boundaries are fetched from the free Overpass API
   the first time an area is asked about (by a player's location, or by looking at it on the map with
   the local leaderboard open), then cached in the database. The public servers take 10–40 s to
@@ -205,9 +225,9 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
   0.8° across), skipping areas that are almost entirely split into smaller ones.
 - **Cities and countries** (`server/places.ts`): the map is cut into tiles of about 1 km; the first
   time a player stands in one (or it holds pixels), its centre is looked up once with OpenStreetMap's
-  Nominatim (at most one request a second) and cached in the database. Each pixel records its city
-  and country, so those leaderboards are plain counts; pixels drawn before their tile was known are
-  filled in every couple of minutes. Each new city's outline is fetched once from Nominatim and
+  Nominatim (at most one request a second) and cached in the database. The held counts are kept per
+  tile, so a city's or country's leaderboard adds up its tiles' counts; tiles holding pixels that are
+  not looked up yet are looked up every couple of minutes, and count from then on. Each new city's outline is fetched once from Nominatim and
   cached (`area_shapes`) for the city borders on the map; looking at the map also looks up a few
   tiles across the view, so nearby cities appear over time. `PLACES=off` turns lookups off;
   `NOMINATIM_URL` picks another server (its base URL, e.g. `https://nominatim.openstreetmap.org`).
@@ -217,7 +237,8 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
 - **Map** (`client/src/canvasMap.ts`): MapLibre GL with the free OpenFreeMap Positron style (no API key).
   Zoomed out, the map comes from server-rendered PNG tiles (one tile pixel = one cell at z13,
   nearest-neighbour overzoom; an edit re-renders only the tiles that contain it). Zoomed in, the client loads 256×256-cell chunks for the viewport only,
-  subscribes to them over Socket.IO and renders live vector pixels. Below z15 a heat map, built from
-  drawn-pixel counts per block (`/api/heat`, one SQL `GROUP BY`), shows where people draw. Your
+  subscribes to them over Socket.IO and renders live vector pixels, joining cells of one team into
+  rectangles (`chunkRects`), so a filled area is a handful of shapes however many pixels it covers.
+  Below z15 a heat map, built from the blocks' pixel counts (`/api/heat`), shows where people draw. Your
   own position is a dot in your team's color with the pixel you're on outlined (dashed while drawing
   is off) and a dark beam turned to the compass heading (`client/src/useHeading.ts`).

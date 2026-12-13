@@ -7,8 +7,36 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { hashToken, newToken } from './auth.js';
 import { STAT_KEYS, levelOf, xpOf, type Counts, type StatKey } from '../shared/levels.js';
-import { TEAMS, TEAM_COLORS, noTeams, type EditTuple, type LeaderboardEntry, type PixelDTO, type PlayerStats, type Team } from '../shared/protocol.js';
-import type { Cell } from '../shared/grid.js';
+import {
+  TEAMS,
+  TEAM_CODE,
+  TEAM_COLORS,
+  noTeams,
+  teamOfCode,
+  type EditTuple,
+  type LeaderboardEntry,
+  type PixelDTO,
+  type PlayerStats,
+  type Team,
+} from '../shared/protocol.js';
+import { CHUNK_SIZE, type Cell, type Span } from '../shared/grid.js';
+import { CHUNK_PIXELS, teamRuns } from '../shared/runs.js';
+import {
+  BLOCK,
+  BLOCK_ROW,
+  BLOCK_SHIFT,
+  Reader,
+  Writer,
+  blockId,
+  blockXY,
+  decodeBlock,
+  eachRun,
+  emptyBlock,
+  encodeBlock,
+  pixelIndex,
+  type BlockPixels,
+} from './blocks.js';
+import { PLACE_TILE_LEVEL } from './places.js';
 
 export interface Player {
   id: number;
@@ -38,11 +66,14 @@ export interface Painted {
 /**
  * 1: two canvases, teams, passwords. 2: session tokens stored hashed. 3: each pixel records the city
  * and country it is in (for city and country leaderboards). 4: one map, four teams, drawn by walking.
- * Upgrading to 4 starts the game afresh: accounts and sign-ins are kept (each player is put on a
- * new random team), everything drawn and earned is erased, after a copy of the old database is
- * saved in "backups".
+ * 5: the map is stored in compressed blocks of 64 × 64 pixels, leaderboards count pixels per ~1 km
+ * tile and hour, and history is kept as strokes rather than a row per pixel.
+ * Upgrading from 0–3 to 4 starts the game afresh: accounts and sign-ins are kept (each player is put
+ * on a new random team), everything drawn and earned is erased, after a copy of the old database is
+ * saved in "backups". Upgrading from 4 to 5 keeps everything: the pixels and their history are
+ * converted (a copy of the database is saved in "backups" first).
  */
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 
 const TEAM_CHECK = `CHECK (team IN (${TEAMS.map((t) => `'${t}'`).join(', ')}))`;
 const PLAYERS = (name: string) => `
@@ -64,28 +95,42 @@ const SESSIONS = (name: string) => `
 const SCHEMA = `
   ${PLAYERS('players')}
   ${SESSIONS('sessions')}
-  -- Only pixels someone has drawn are stored; every other pixel is empty. team: whose color it
-  -- is; owner_id: who drew it (for leaderboards only, never shown on the map).
-  -- city/country: ids in "areas" for where the pixel is, from a lookup of its ~1 km map tile
-  -- (NULL: not looked up yet; 0: looked up, none, e.g. at sea).
-  CREATE TABLE IF NOT EXISTS pixels (
-    x          INTEGER NOT NULL,
-    y          INTEGER NOT NULL,
-    team       TEXT NOT NULL,
-    owner_id   INTEGER NOT NULL REFERENCES players(id),
-    updated_at INTEGER NOT NULL,
-    city       INTEGER,
-    country    INTEGER,
-    PRIMARY KEY (x, y)
+  -- The map, in blocks of 64 × 64 pixels (id: by * 2^24 + bx); blocks nobody has drawn in are not
+  -- stored. data: every pixel's team, who drew it (for leaderboards only, never shown on the map)
+  -- and the minute they did, run-length encoded (see server/blocks.ts). n: pixels drawn; sx, sy:
+  -- the sums of their x and y within the block (for the heat map); last_team, last_at: the team
+  -- code and minute of the newest pixel (for zoomed-out tiles).
+  CREATE TABLE IF NOT EXISTS blocks (
+    id        INTEGER PRIMARY KEY,
+    n         INTEGER NOT NULL,
+    sx        INTEGER NOT NULL,
+    sy        INTEGER NOT NULL,
+    last_team INTEGER NOT NULL,
+    last_at   INTEGER NOT NULL,
+    data      BLOB NOT NULL
+  );
+  -- How many pixels each player holds in each ~1 km map tile (keyed as in place_tiles), by the hour
+  -- they were drawn (hours since 1970; 0: over 400 days ago). For the leaderboards of cities,
+  -- countries and time frames: the tile says which city and country, the hour which time frames.
+  CREATE TABLE IF NOT EXISTS held (
+    tile      TEXT NOT NULL,
+    player_id INTEGER NOT NULL REFERENCES players(id),
+    hour      INTEGER NOT NULL,
+    n         INTEGER NOT NULL,
+    PRIMARY KEY (tile, player_id, hour)
   ) WITHOUT ROWID;
-  -- Append-only history of every pixel that changed team (used for time-lapse replay).
-  CREATE TABLE IF NOT EXISTS edits (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    x          INTEGER NOT NULL,
-    y          INTEGER NOT NULL,
-    team       TEXT NOT NULL,
-    player_id  INTEGER NOT NULL REFERENCES players(id),
-    created_at INTEGER NOT NULL
+  -- What was drawn, for time-lapse replay, per chunk of 256 × 256 pixels (cy * 2^24 + cx), in the
+  -- order drawn. kind 0: pixels that changed team, in order, each with its time (a player's run of
+  -- them in a chunk over a few minutes is one stroke); kind 1: the rows of a filled-in loop, all at
+  -- time t. team: the team code. See recordCells and recordFill.
+  CREATE TABLE IF NOT EXISTS strokes (
+    id        INTEGER PRIMARY KEY,
+    chunk     INTEGER NOT NULL,
+    player_id INTEGER NOT NULL REFERENCES players(id),
+    team      INTEGER NOT NULL,
+    kind      INTEGER NOT NULL,
+    t         INTEGER NOT NULL,
+    data      BLOB NOT NULL
   );
   -- Pixels each player holds right now.
   CREATE TABLE IF NOT EXISTS ownership (
@@ -149,35 +194,95 @@ const SCHEMA = `
 
 const INDEXES = `
   CREATE INDEX IF NOT EXISTS sessions_player ON sessions (player_id);
-  CREATE INDEX IF NOT EXISTS pixels_owner ON pixels (owner_id);
-  CREATE INDEX IF NOT EXISTS edits_area ON edits (x, y);
   CREATE INDEX IF NOT EXISTS ownership_rank ON ownership (owned DESC);
   CREATE INDEX IF NOT EXISTS hoods_bbox ON neighbourhoods (west, east, south, north);
-  CREATE INDEX IF NOT EXISTS pixels_recent ON pixels (updated_at);
-  CREATE INDEX IF NOT EXISTS pixels_city ON pixels (city, updated_at);
-  CREATE INDEX IF NOT EXISTS pixels_country ON pixels (country, updated_at);
-  CREATE INDEX IF NOT EXISTS pixels_unplaced ON pixels (x, y) WHERE country IS NULL;
+  CREATE INDEX IF NOT EXISTS held_hour ON held (hour);
+  CREATE INDEX IF NOT EXISTS strokes_chunk ON strokes (chunk, id);
+  CREATE INDEX IF NOT EXISTS place_tiles_city ON place_tiles (city);
+  CREATE INDEX IF NOT EXISTS place_tiles_country ON place_tiles (country);
   CREATE INDEX IF NOT EXISTS area_shapes_bbox ON area_shapes (west, east, south, north);
 `;
 
 /** Tables of an older game, erased when upgrading to version 4 (the lookup caches are kept). */
 const OLD_GAME_TABLES = ['pixels', 'edits', 'ownership', 'charges', 'progress', 'progress_marks', 'meta'];
 
+/** A player's pixels changed within a chunk over at most this long (and this many) make one stroke. */
+const STROKE_MS = 10 * 60_000;
+const STROKE_MAX = 2000;
+/** Counts of pixels drawn longer ago than this are merged into one (no time frame goes back so far). */
+const HELD_KEEP_HOURS = 400 * 24;
+const MINUTE = 60_000;
+const HOUR = 3_600_000;
+const CHUNK_SHIFT = Math.log2(CHUNK_SIZE);
+
+/** A stroke still being added to (see recordCells). */
+interface OpenStroke {
+  id: number;
+  team: number;
+  t0: number;
+  lastT: number;
+  x: number;
+  y: number;
+  count: number;
+  w: Writer;
+}
+
+/** A stored block, with or without its pixels. */
+interface BlockRow {
+  id: number;
+  n: number;
+  sx: number;
+  sy: number;
+  last_team: number;
+  last_at: number;
+  data?: Uint8Array;
+}
+
+/** Changes to the held counts, added up before they are written. */
+class HeldChanges {
+  private map = new Map<string, { tile: string; player: number; hour: number; n: number }>();
+  private last: { tile: string; player: number; hour: number; n: number } | null = null;
+  add(tile: string, player: number, hour: number, n: number) {
+    let e = this.last;
+    if (!e || e.tile !== tile || e.player !== player || e.hour !== hour) {
+      const key = `${tile}|${player}|${hour}`;
+      e = this.map.get(key) ?? null;
+      if (!e) this.map.set(key, (e = { tile, player, hour, n: 0 }));
+      this.last = e;
+    }
+    e.n += n;
+  }
+  get entries() {
+    return this.map.values();
+  }
+}
+
 /** Deals players out to the teams in turn, in a random order (so the teams differ by at most one). */
 const DEAL_TEAMS_SQL = `CASE (ROW_NUMBER() OVER (ORDER BY random()) - 1) % ${TEAMS.length} ${TEAMS.map((t, i) => `WHEN ${i} THEN '${t}'`).join(' ')} END`;
 
 export class Store {
   private db: DatabaseSync;
-  private q: Record<string, ReturnType<DatabaseSync['prepare']>>;
+  private q!: Record<string, ReturnType<DatabaseSync['prepare']>>;
+  /** From a pixel to its ~1 km map tile (see places.ts): x >> placeShift. */
+  private placeShift: number;
+  /** Strokes still being added to, by player and chunk. */
+  private openStrokes = new Map<string, OpenStroke>();
 
-  constructor(private path: string) {
+  /** `gridLevel`: the grid level of the game's pixels (21 unless configured otherwise). */
+  constructor(private path: string, private gridLevel = 21) {
+    this.placeShift = gridLevel - PLACE_TILE_LEVEL;
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
     // busy_timeout: if another process briefly holds the database, wait instead of failing.
     this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
     this.migrate();
+    this.q ??= this.prepareQueries();
+  }
+
+  /** The statements the store runs, prepared once (the tables must exist). */
+  private prepareQueries(): Record<string, ReturnType<DatabaseSync['prepare']>> {
     const p = (sql: string) => this.db.prepare(sql);
-    this.q = {
+    return {
       insertPlayer: p('INSERT INTO players (username, password_hash, team, created_at) VALUES (?, ?, ?, ?)'),
       insertSession: p('INSERT INTO sessions (token, player_id, created_at) VALUES (?, ?, ?)'),
       deleteSession: p('DELETE FROM sessions WHERE token = ?'),
@@ -196,27 +301,26 @@ export class Store {
               WHERE o.owned > 0 ORDER BY o.owned DESC, pl.id ASC LIMIT ?`),
       teamTotals: p(`SELECT pl.team, SUM(o.owned) AS n FROM ownership o JOIN players pl ON pl.id = o.player_id GROUP BY pl.team`),
       playerCount: p('SELECT COUNT(*) AS n FROM players'),
-      prevPixel: p('SELECT owner_id, team FROM pixels WHERE x = ? AND y = ?'),
-      upsertPixel: p(`INSERT INTO pixels (x, y, team, owner_id, updated_at, city, country) VALUES (?, ?, ?, ?, ?, ?, ?)
-                      ON CONFLICT (x, y) DO UPDATE SET team = excluded.team, owner_id = excluded.owner_id,
-                        updated_at = excluded.updated_at, city = COALESCE(excluded.city, pixels.city),
-                        country = COALESCE(excluded.country, pixels.country)`),
-      insertEdit: p('INSERT INTO edits (x, y, team, player_id, created_at) VALUES (?, ?, ?, ?, ?)'),
       addOwned: p(`INSERT INTO ownership (player_id, owned) VALUES (?, ?)
                    ON CONFLICT (player_id) DO UPDATE SET owned = owned + excluded.owned`),
-      // With who drew each pixel: for counting leaderboards, never sent to players.
-      region: p(`SELECT p.x, p.y, p.team, pl.username AS owner, p.updated_at AS t
-                 FROM pixels p JOIN players pl ON pl.id = p.owner_id
-                 WHERE p.x BETWEEN ? AND ? AND p.y BETWEEN ? AND ?`),
-      chunk: p('SELECT x, y, team, updated_at AS t FROM pixels WHERE x BETWEEN ? AND ? AND y BETWEEN ? AND ?'),
-      regionTeams: p(`SELECT x, y, team FROM pixels WHERE x BETWEEN ? AND ? AND y BETWEEN ? AND ? ORDER BY updated_at ASC`),
-      density: p(`SELECT (x >> ?) AS bx, (y >> ?) AS by, COUNT(*) AS n,
-                    CAST(ROUND(AVG(x)) AS INTEGER) AS ax, CAST(ROUND(AVG(y)) AS INTEGER) AS ay FROM pixels
-                  WHERE x BETWEEN ? AND ? AND y BETWEEN ? AND ?
-                  GROUP BY bx, by ORDER BY n DESC LIMIT ?`),
-      pixel: p('SELECT x, y, team, updated_at AS t FROM pixels WHERE x = ? AND y = ?'),
-      edits: p(`SELECT x, y, team, created_at AS t FROM edits WHERE x BETWEEN ? AND ? AND y BETWEEN ? AND ?
-                ORDER BY id DESC LIMIT ?`),
+      block: p('SELECT data FROM blocks WHERE id = ?'),
+      putBlock: p('INSERT OR REPLACE INTO blocks (id, n, sx, sy, last_team, last_at, data) VALUES (?, ?, ?, ?, ?, ?, ?)'),
+      blocks: p('SELECT id, n, sx, sy, last_team, last_at, data FROM blocks WHERE id BETWEEN ? AND ?'),
+      blockSummaries: p('SELECT id, n, sx, sy, last_team, last_at FROM blocks WHERE id BETWEEN ? AND ?'),
+      // Pixels drawn per map tile at some level (blocks are 2^? tiles across), from the blocks.
+      blockTiles: p(`SELECT (id % ${BLOCK_ROW}) >> ? AS tx, (id / ${BLOCK_ROW}) >> ? AS ty, SUM(n) AS n FROM blocks GROUP BY tx, ty`),
+      heldAdd: p(`INSERT INTO held (tile, player_id, hour, n) VALUES (?, ?, ?, ?)
+                  ON CONFLICT (tile, player_id, hour) DO UPDATE SET n = n + excluded.n`),
+      heldTake: p('UPDATE held SET n = n - ? WHERE tile = ? AND player_id = ? AND hour = ?'),
+      heldDropEmpty: p('DELETE FROM held WHERE tile = ? AND player_id = ? AND n <= 0'),
+      heldCompact: p(`INSERT INTO held (tile, player_id, hour, n)
+                        SELECT tile, player_id, 0, SUM(n) FROM held WHERE hour > 0 AND hour < ? GROUP BY tile, player_id
+                      ON CONFLICT (tile, player_id, hour) DO UPDATE SET n = n + excluded.n`),
+      heldCompacted: p('DELETE FROM held WHERE hour > 0 AND hour < ?'),
+      insertStroke: p('INSERT INTO strokes (chunk, player_id, team, kind, t, data) VALUES (?, ?, ?, ?, ?, ?)'),
+      updateStroke: p('UPDATE strokes SET data = ? WHERE id = ?'),
+      strokesIn: p(`SELECT chunk, team, kind, t, data FROM strokes
+                    WHERE chunk IN (SELECT value FROM json_each(?)) ORDER BY id DESC`),
       hoodsAt: p(`SELECT * FROM neighbourhoods WHERE west <= ? AND east >= ? AND south <= ? AND north >= ?`),
       hoodsIn: p(`SELECT * FROM neighbourhoods WHERE east >= ? AND west <= ? AND north >= ? AND south <= ?`),
       upsertHood: p(`INSERT INTO neighbourhoods (id, name, kind, area, west, south, east, north, rings, fetched_at)
@@ -227,26 +331,26 @@ export class Store {
       coverage: p('SELECT fetched_at FROM hood_coverage WHERE tile = ?'),
       setCoverage: p('INSERT OR REPLACE INTO hood_coverage (tile, fetched_at) VALUES (?, ?)'),
       // Leaderboards for a time frame and/or a city or country: pixels held right now, counting
-      // only those drawn since a moment (0 = all time).
+      // only those drawn since an hour (0 = all time).
       boardWorld: p(`SELECT pl.username, pl.team, c.value FROM (
-                       SELECT owner_id, COUNT(*) AS value FROM pixels WHERE updated_at >= ? GROUP BY owner_id
-                     ) c JOIN players pl ON pl.id = c.owner_id ORDER BY c.value DESC, pl.username`),
+                       SELECT player_id, SUM(n) AS value FROM held WHERE hour >= ? GROUP BY player_id
+                     ) c JOIN players pl ON pl.id = c.player_id WHERE c.value > 0 ORDER BY c.value DESC, pl.username`),
       boardCity: p(`SELECT pl.username, pl.team, c.value FROM (
-                      SELECT owner_id, COUNT(*) AS value FROM pixels WHERE city = ? AND updated_at >= ? GROUP BY owner_id
-                    ) c JOIN players pl ON pl.id = c.owner_id ORDER BY c.value DESC, pl.username`),
+                      SELECT h.player_id, SUM(h.n) AS value FROM place_tiles t JOIN held h ON h.tile = t.tile
+                      WHERE t.city = ? AND h.hour >= ? GROUP BY h.player_id
+                    ) c JOIN players pl ON pl.id = c.player_id WHERE c.value > 0 ORDER BY c.value DESC, pl.username`),
       boardCountry: p(`SELECT pl.username, pl.team, c.value FROM (
-                         SELECT owner_id, COUNT(*) AS value FROM pixels WHERE country = ? AND updated_at >= ? GROUP BY owner_id
-                       ) c JOIN players pl ON pl.id = c.owner_id ORDER BY c.value DESC, pl.username`),
+                         SELECT h.player_id, SUM(h.n) AS value FROM place_tiles t JOIN held h ON h.tile = t.tile
+                         WHERE t.country = ? AND h.hour >= ? GROUP BY h.player_id
+                       ) c JOIN players pl ON pl.id = c.player_id WHERE c.value > 0 ORDER BY c.value DESC, pl.username`),
       areaId: p(`INSERT INTO areas (kind, key, name) VALUES (?, ?, ?)
                  ON CONFLICT (key) DO UPDATE SET name = excluded.name RETURNING id`),
       areaName: p('SELECT name FROM areas WHERE id = ?'),
       placeTile: p('SELECT city, country, fetched_at FROM place_tiles WHERE tile = ?'),
       setPlaceTile: p('INSERT OR REPLACE INTO place_tiles (tile, city, country, fetched_at) VALUES (?, ?, ?, ?)'),
-      stampPlaces: p(`UPDATE pixels SET city = ?, country = ?
-                      WHERE x BETWEEN ? AND ? AND y BETWEEN ? AND ? AND country IS NULL`),
-      paintedTiles: p('SELECT (x >> ?) AS tx, (y >> ?) AS ty, COUNT(*) AS n FROM pixels GROUP BY tx, ty'),
       placeTileKeys: p('SELECT tile FROM place_tiles'),
-      unplacedTiles: p('SELECT DISTINCT (x >> ?) AS tx, (y >> ?) AS ty FROM pixels WHERE country IS NULL LIMIT ?'),
+      unplacedTiles: p(`SELECT DISTINCT h.tile FROM held h
+                        WHERE NOT EXISTS (SELECT 1 FROM place_tiles t WHERE t.tile = h.tile) LIMIT ?`),
       areaById: p('SELECT id, kind, key, name FROM areas WHERE id = ?'),
       areaByKey: p('SELECT id, kind, key, name FROM areas WHERE key = ?'),
       hoodById: p('SELECT * FROM neighbourhoods WHERE id = ?'),
@@ -268,10 +372,13 @@ export class Store {
       addMark: p('INSERT OR IGNORE INTO progress_marks (player_id, kind, mark) VALUES (?, ?, ?)'),
       teamOf: p('SELECT team FROM players WHERE id = ?'),
       // Pixels per team in every city / country (for coloring areas by the team that holds the most).
-      cityTeams: p(`SELECT city AS id, team, COUNT(*) AS n FROM pixels
-                    WHERE city > 0 AND updated_at >= ? GROUP BY city, team`),
-      countryTeams: p(`SELECT a.key AS id, p.team, COUNT(*) AS n FROM pixels p JOIN areas a ON a.id = p.country
-                       WHERE p.country > 0 AND p.updated_at >= ? GROUP BY p.country, p.team`),
+      cityTeams: p(`SELECT t.city AS id, pl.team, SUM(h.n) AS n
+                    FROM held h JOIN place_tiles t ON t.tile = h.tile JOIN players pl ON pl.id = h.player_id
+                    WHERE t.city > 0 AND h.hour >= ? GROUP BY t.city, pl.team`),
+      countryTeams: p(`SELECT a.key AS id, pl.team, SUM(h.n) AS n
+                       FROM held h JOIN place_tiles t ON t.tile = h.tile JOIN areas a ON a.id = t.country
+                         JOIN players pl ON pl.id = h.player_id
+                       WHERE t.country > 0 AND h.hour >= ? GROUP BY t.country, pl.team`),
     };
   }
 
@@ -283,8 +390,13 @@ export class Store {
     if (before > SCHEMA_VERSION) {
       throw new Error(`This database was made by a newer version of Colorland (schema ${before}). Update the game.`);
     }
-    // An older game is about to be erased: keep a copy of it first.
-    if (before < SCHEMA_VERSION && hasTable('players')) this.saveCopyBeforeReset();
+    // An older game is about to be erased, or its pixels converted: keep a copy of it first.
+    if (before < 4 && hasTable('players')) {
+      this.saveCopy('before-four-teams', 'the game starts afresh with four teams; the old game is saved in');
+    } else if (before === 4 && hasTable('pixels')) {
+      this.saveCopy('before-blocks', 'the map is being converted to a more compact format; a copy of it as it was is saved in');
+    }
+    let converted = false;
     // Foreign-key checks are off while tables are swapped (SQLite's advice for schema changes; it
     // only works outside a transaction) and back on afterwards.
     this.db.exec('PRAGMA foreign_keys = OFF');
@@ -296,8 +408,13 @@ export class Store {
       if (version > SCHEMA_VERSION) {
         throw new Error(`This database was made by a newer version of Colorland (schema ${version}). Update the game.`);
       }
-      if (version < SCHEMA_VERSION && hasTable('players')) this.resetGame(version);
+      if (version < 4 && hasTable('players')) this.resetGame(version);
       this.db.exec(SCHEMA + INDEXES);
+      if (version === 4 && hasTable('pixels')) {
+        this.q = this.prepareQueries();
+        this.convertPixels();
+        converted = true;
+      }
       this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       this.db.exec('COMMIT');
     } catch (e) {
@@ -306,6 +423,69 @@ export class Store {
     } finally {
       this.db.exec('PRAGMA foreign_keys = ON');
     }
+    if (converted) {
+      // Hand the space the old pixel rows took back to the disk (the game works either way).
+      try {
+        this.db.exec('VACUUM');
+      } catch (e) {
+        console.warn(`[upgrade] could not shrink the database file: ${(e as Error).message}`);
+      }
+    }
+  }
+
+  /**
+   * Upgrading from 4: every pixel goes into its block, the held counts are added up from them,
+   * and each change in the history becomes part of a stroke. Then the old tables go.
+   */
+  private convertPixels() {
+    type PixelRow = { x: number; y: number; team: Team; owner_id: number; updated_at: number };
+    let current = -1;
+    let block: BlockPixels | null = null;
+    const pixels = this.db.prepare(
+      `SELECT x, y, team, owner_id, updated_at FROM pixels ORDER BY y >> ${BLOCK_SHIFT}, x >> ${BLOCK_SHIFT}`,
+    );
+    for (const r of pixels.iterate() as Iterable<PixelRow>) {
+      const id = blockId(r.x >> BLOCK_SHIFT, r.y >> BLOCK_SHIFT);
+      if (id !== current) {
+        if (block) this.putBlock(current, block);
+        current = id;
+        block = emptyBlock();
+      }
+      const code = TEAM_CODE[r.team];
+      if (!code) continue;
+      const i = pixelIndex(r.x, r.y);
+      block!.team[i] = code;
+      block!.owner[i] = r.owner_id;
+      block!.minute[i] = Math.floor(r.updated_at / MINUTE);
+    }
+    if (block) this.putBlock(current, block);
+    const ps = this.placeShift;
+    this.db.exec(`
+      INSERT INTO held (tile, player_id, hour, n)
+        SELECT '${PLACE_TILE_LEVEL}:' || (x >> ${ps}) || ':' || (y >> ${ps}), owner_id, updated_at / ${HOUR}, COUNT(*)
+        FROM pixels WHERE team IN (${TEAMS.map((t) => `'${t}'`).join(', ')}) GROUP BY 1, 2, 3;
+    `);
+    // The history, oldest first, a few thousand changes at a time.
+    type EditRow = { x: number; y: number; team: Team; player_id: number; created_at: number };
+    let batch = new Map<string, { player: number; team: number; cells: { x: number; y: number; t: number }[] }>();
+    let size = 0;
+    const flush = () => {
+      for (const b of batch.values()) this.recordCells(b.player, b.team, b.cells);
+      batch = new Map();
+      size = 0;
+    };
+    for (const e of this.db.prepare('SELECT x, y, team, player_id, created_at FROM edits ORDER BY id').iterate() as Iterable<EditRow>) {
+      const team = TEAM_CODE[e.team];
+      if (!team) continue;
+      const key = `${e.player_id}:${team}`;
+      let b = batch.get(key);
+      if (!b) batch.set(key, (b = { player: e.player_id, team, cells: [] }));
+      b.cells.push({ x: e.x, y: e.y, t: e.created_at });
+      if (++size >= 5000) flush();
+    }
+    flush();
+    this.openStrokes.clear();
+    this.db.exec('DROP TABLE pixels; DROP TABLE edits;');
   }
 
   /**
@@ -336,18 +516,18 @@ export class Store {
     this.db.exec('ALTER TABLE players_new RENAME TO players; ALTER TABLE sessions_new RENAME TO sessions;');
   }
 
-  /** Saves a copy of the database as it is, in "backups" next to it (once). */
-  private saveCopyBeforeReset() {
+  /** Saves a copy of the database as it is, in "backups" next to it (once per `suffix`). */
+  private saveCopy(suffix: string, saying: string) {
     if (this.path === ':memory:' || this.path === '') return;
     const dir = join(dirname(this.path), 'backups');
-    const file = join(dir, `${basename(this.path).replace(/\.db$/, '')}-before-four-teams.db`);
+    const file = join(dir, `${basename(this.path).replace(/\.db$/, '')}-${suffix}.db`);
     if (existsSync(file)) return;
     try {
       mkdirSync(dir, { recursive: true });
       this.db.exec(`VACUUM INTO '${file.replaceAll("'", "''")}'`);
-      console.log(`[upgrade] the game starts afresh with four teams; the old game is saved in ${file}`);
+      console.log(`[upgrade] ${saying} ${file}`);
     } catch (e) {
-      console.warn(`[upgrade] could not save a copy of the old game: ${(e as Error).message}`);
+      console.warn(`[upgrade] could not save a copy of the database: ${(e as Error).message}`);
     }
   }
 
@@ -455,31 +635,57 @@ export class Store {
   /**
    * Turns these cells `team`'s color, drawn by `playerId`, in one transaction. Cells that are
    * already that team's (drawn by you or a teammate) stay as they are. Returns the cells that
-   * changed, with who held them before; history and everyone's counters stay consistent.
+   * changed, with who held them before; everyone's counters stay consistent. The changes go into
+   * the history too, unless `history` is false (a filled-in loop is recorded whole: recordFill).
    */
-  paintCells(cells: Cell[], team: Team, playerId: number, placeOf?: (x: number, y: number) => PlaceIds | null | undefined): Painted[] {
+  paintCells(cells: Cell[], team: Team, playerId: number, opts: { history?: boolean } = {}): Painted[] {
     const now = Date.now();
+    const minute = Math.floor(now / MINUTE);
+    const hour = Math.floor(now / HOUR);
+    const code = TEAM_CODE[team];
+    const byBlock = new Map<number, Cell[]>();
+    for (const c of cells) {
+      const id = blockId(c.x >> BLOCK_SHIFT, c.y >> BLOCK_SHIFT);
+      const list = byBlock.get(id);
+      if (list) list.push(c);
+      else byBlock.set(id, [c]);
+    }
     const out: Painted[] = [];
-    const seen = new Set<string>();
     // How many pixels each player gains or loses, written once at the end.
     const owned = new Map<number, number>();
     const own = (id: number, n: number) => owned.set(id, (owned.get(id) ?? 0) + n);
+    const held = new HeldChanges();
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      for (const { x, y } of cells) {
-        const key = `${x}:${y}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        const prev = this.q.prevPixel.get(x, y) as { owner_id: number; team: Team } | undefined;
-        if (prev?.team === team) continue;
-        const place = placeOf?.(x, y);
-        this.q.upsertPixel.run(x, y, team, playerId, now, place?.city ?? null, place?.country ?? null);
-        this.q.insertEdit.run(x, y, team, playerId, now);
-        own(playerId, 1);
-        if (prev) own(prev.owner_id, -1);
-        out.push({ pixel: { x, y, team, t: now }, prevOwnerId: prev?.owner_id ?? null, prevTeam: prev?.team ?? null });
+      for (const [id, list] of byBlock) {
+        const row = this.q.block.get(id) as { data: Uint8Array } | undefined;
+        const b = row ? decodeBlock(row.data) : emptyBlock();
+        let changed = false;
+        for (const { x, y } of list) {
+          const i = pixelIndex(x, y);
+          const prev = b.team[i];
+          if (prev === code) continue;
+          const tile = this.tileOf(x, y);
+          const prevOwner = b.owner[i];
+          if (prev) {
+            own(prevOwner, -1);
+            held.add(tile, prevOwner, Math.floor(b.minute[i] / 60), -1);
+          }
+          b.team[i] = code;
+          b.owner[i] = playerId;
+          b.minute[i] = minute;
+          own(playerId, 1);
+          held.add(tile, playerId, hour, 1);
+          changed = true;
+          out.push({ pixel: { x, y, team, t: now }, prevOwnerId: prev ? prevOwner : null, prevTeam: prev ? teamOfCode(prev)! : null });
+        }
+        if (changed) this.putBlock(id, b);
       }
       for (const [id, n] of owned) if (n) this.q.addOwned.run(id, n);
+      this.applyHeld(held);
+      if (opts.history !== false && out.length) {
+        this.recordCells(playerId, code, out.map(({ pixel: { x, y } }) => ({ x, y, t: now })));
+      }
       this.db.exec('COMMIT');
     } catch (e) {
       this.db.exec('ROLLBACK');
@@ -489,18 +695,189 @@ export class Store {
   }
 
   /** One cell (see paintCells): what changed, or null if it was already that team's. */
-  paint(x: number, y: number, team: Team, playerId: number, place?: PlaceIds | null): Painted | null {
-    return this.paintCells([{ x, y }], team, playerId, () => place)[0] ?? null;
+  paint(x: number, y: number, team: Team, playerId: number): Painted | null {
+    return this.paintCells([{ x, y }], team, playerId)[0] ?? null;
   }
 
-  /** Drawn pixels inside an inclusive cell rectangle, with who drew each (for leaderboards only). */
-  region(x0: number, y0: number, x1: number, y1: number): (PixelDTO & { owner: string })[] {
-    return this.q.region.all(x0, x1, y0, y1) as unknown as (PixelDTO & { owner: string })[];
+  private putBlock(id: number, b: BlockPixels) {
+    const e = encodeBlock(b);
+    this.q.putBlock.run(id, e.n, e.sx, e.sy, e.lastTeam, e.lastAt, e.data);
+  }
+
+  /** The ~1 km map tile of a pixel, keyed as in place_tiles (the last one is remembered: runs of pixels share one). */
+  private lastTile = { tx: -1, ty: -1, key: '' };
+  private tileOf(x: number, y: number) {
+    const tx = x >> this.placeShift;
+    const ty = y >> this.placeShift;
+    const t = this.lastTile;
+    if (t.tx !== tx || t.ty !== ty) this.lastTile = { tx, ty, key: `${PLACE_TILE_LEVEL}:${tx}:${ty}` };
+    return this.lastTile.key;
+  }
+
+  private applyHeld(changes: HeldChanges) {
+    for (const e of changes.entries) {
+      if (e.n > 0) this.q.heldAdd.run(e.tile, e.player, e.hour, e.n);
+      else if (e.n < 0) {
+        // Pixels drawn over 400 days ago are counted in hour 0 (see compactCounts).
+        if (!this.q.heldTake.run(-e.n, e.tile, e.player, e.hour).changes) this.q.heldTake.run(-e.n, e.tile, e.player, 0);
+        this.q.heldDropEmpty.run(e.tile, e.player);
+      }
+    }
+  }
+
+  /**
+   * Merges the counts of pixels drawn over 400 days ago (no time frame reaches back that far), so
+   * the counts stay small however long the game runs. Returns how many counts were merged.
+   */
+  compactCounts(now = Date.now()): number {
+    const before = Math.floor(now / HOUR) - HELD_KEEP_HOURS;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.q.heldCompact.run(before);
+      const merged = Number(this.q.heldCompacted.run(before).changes);
+      this.db.exec('COMMIT');
+      return merged;
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
+  /** Sets when a pixel was drawn (tests and maintenance), keeping the counts consistent. */
+  backdate(x: number, y: number, at: number): boolean {
+    const id = blockId(x >> BLOCK_SHIFT, y >> BLOCK_SHIFT);
+    const row = this.q.block.get(id) as { data: Uint8Array } | undefined;
+    if (!row) return false;
+    const b = decodeBlock(row.data);
+    const i = pixelIndex(x, y);
+    if (!b.team[i]) return false;
+    const tile = this.tileOf(x, y);
+    const held = new HeldChanges();
+    held.add(tile, b.owner[i], Math.floor(b.minute[i] / 60), -1);
+    b.minute[i] = Math.floor(at / MINUTE);
+    held.add(tile, b.owner[i], Math.floor(b.minute[i] / 60), 1);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.applyHeld(held);
+      this.putBlock(id, b);
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+    return true;
+  }
+
+  /** Stored blocks overlapping an inclusive cell rectangle: with their pixels, or only their summaries. */
+  blocks(x0: number, y0: number, x1: number, y1: number, withData: boolean): BlockRow[] {
+    const max = 2 ** this.gridLevel - 1;
+    [x0, y0, x1, y1] = [Math.max(0, x0), Math.max(0, y0), Math.min(max, x1), Math.min(max, y1)];
+    if (x1 < x0 || y1 < y0) return [];
+    const [bx0, by0, bx1, by1] = [x0 >> BLOCK_SHIFT, y0 >> BLOCK_SHIFT, x1 >> BLOCK_SHIFT, y1 >> BLOCK_SHIFT];
+    const q = withData ? this.q.blocks : this.q.blockSummaries;
+    const rows: BlockRow[] = [];
+    if (by1 - by0 < 256) {
+      // Row by row: only the blocks inside are read.
+      for (let by = by0; by <= by1; by++) for (const r of q.all(blockId(bx0, by), blockId(bx1, by))) rows.push(r as unknown as BlockRow);
+    } else {
+      for (const r of q.all(blockId(bx0, by0), blockId(bx1, by1)) as unknown as BlockRow[]) {
+        const bx = r.id % BLOCK_ROW;
+        if (bx >= bx0 && bx <= bx1) rows.push(r);
+      }
+    }
+    return rows;
+  }
+
+  /** Calls `each` for every drawn pixel in an inclusive cell rectangle: its team code, holder and minute. */
+  private eachPixel(
+    x0: number, y0: number, x1: number, y1: number,
+    each: (x: number, y: number, team: number, owner: number, minute: number) => void,
+  ) {
+    for (const r of this.blocks(x0, y0, x1, y1, true)) {
+      const { bx, by } = blockXY(r.id);
+      const ox = bx * BLOCK;
+      const oy = by * BLOCK;
+      const whole = ox >= x0 && oy >= y0 && ox + BLOCK - 1 <= x1 && oy + BLOCK - 1 <= y1;
+      eachRun(r.data!, (start, length, team, owner, minute) => {
+        if (!team) return;
+        for (let k = start; k < start + length; k++) {
+          const x = ox + (k & (BLOCK - 1));
+          const y = oy + (k >> BLOCK_SHIFT);
+          if (whole || (x >= x0 && x <= x1 && y >= y0 && y <= y1)) each(x, y, team, owner, minute);
+        }
+      });
+    }
   }
 
   /** Drawn pixels inside an inclusive cell rectangle, as players see them: team only. */
   chunk(x0: number, y0: number, x1: number, y1: number): PixelDTO[] {
-    return this.q.chunk.all(x0, x1, y0, y1) as unknown as PixelDTO[];
+    const out: PixelDTO[] = [];
+    this.eachPixel(x0, y0, x1, y1, (x, y, team, _owner, minute) => out.push({ x, y, team: teamOfCode(team)!, t: minute * MINUTE }));
+    return out;
+  }
+
+  /** Drawn pixels inside an inclusive cell rectangle, with who drew each (tests and maintenance). */
+  region(x0: number, y0: number, x1: number, y1: number): (PixelDTO & { owner: string })[] {
+    const names = new Map<number, string>();
+    const out: (PixelDTO & { owner: string })[] = [];
+    this.eachPixel(x0, y0, x1, y1, (x, y, team, owner, minute) => {
+      let name = names.get(owner);
+      if (name === undefined) names.set(owner, (name = (this.q.playerById.get(owner) as Player | undefined)?.username ?? '?'));
+      out.push({ x, y, team: teamOfCode(team)!, t: minute * MINUTE, owner: name });
+    });
+    return out;
+  }
+
+  pixel(x: number, y: number): PixelDTO | undefined {
+    const row = this.q.block.get(blockId(x >> BLOCK_SHIFT, y >> BLOCK_SHIFT)) as { data: Uint8Array } | undefined;
+    if (!row) return undefined;
+    const b = decodeBlock(row.data);
+    const i = pixelIndex(x, y);
+    return b.team[i] ? { x, y, team: teamOfCode(b.team[i])!, t: b.minute[i] * MINUTE } : undefined;
+  }
+
+  /** A chunk's drawn pixels for the map, as runs (see ChunkRuns). */
+  chunkRuns(cx: number, cy: number): number[] {
+    const teams = new Uint8Array(CHUNK_PIXELS);
+    const x0 = cx * CHUNK_SIZE;
+    const y0 = cy * CHUNK_SIZE;
+    for (const r of this.blocks(x0, y0, x0 + CHUNK_SIZE - 1, y0 + CHUNK_SIZE - 1, true)) {
+      const { bx, by } = blockXY(r.id);
+      const lx = bx * BLOCK - x0;
+      const ly = by * BLOCK - y0;
+      eachRun(r.data!, (start, length, team) => {
+        if (!team) return;
+        // A run can go on over several of the block's rows: copied a row at a time.
+        for (let k = start; k < start + length; ) {
+          const row = k >> BLOCK_SHIFT;
+          const col = k & (BLOCK - 1);
+          const n = Math.min(start + length - k, BLOCK - col);
+          const at = (ly + row) * CHUNK_SIZE + lx + col;
+          teams.fill(team, at, at + n);
+          k += n;
+        }
+      });
+    }
+    return teamRuns(teams);
+  }
+
+  /**
+   * Pixels per player in an inclusive cell rectangle, held now and drawn at or after `since` (0:
+   * any time), counting only those `keep` accepts; most first.
+   */
+  tally(x0: number, y0: number, x1: number, y1: number, since: number, keep?: (x: number, y: number) => boolean): LeaderboardEntry[] {
+    const from = Math.floor(since / MINUTE);
+    const counts = new Map<number, number>();
+    this.eachPixel(x0, y0, x1, y1, (x, y, _team, owner, minute) => {
+      if (minute < from || (keep && !keep(x, y))) return;
+      counts.set(owner, (counts.get(owner) ?? 0) + 1);
+    });
+    const rows: LeaderboardEntry[] = [];
+    for (const [id, value] of counts) {
+      const p = this.q.playerById.get(id) as Player | undefined;
+      if (p) rows.push({ username: p.username, team: p.team, value });
+    }
+    return rows.sort((a, b) => b.value - a.value || a.username.localeCompare(b.username));
   }
 
   /**
@@ -515,8 +892,8 @@ export class Store {
       t.n += n;
       tally.set(k, t);
     };
-    const shift = gridLevel - level;
-    for (const r of this.q.paintedTiles.all(shift, shift) as { tx: number; ty: number; n: number }[]) add(r.tx, r.ty, r.n);
+    const shift = gridLevel - BLOCK_SHIFT - level;
+    if (shift >= 0) for (const r of this.q.blockTiles.all(shift, shift) as { tx: number; ty: number; n: number }[]) add(r.tx, r.ty, r.n);
     const placeShift = placeTileLevel - level;
     for (const { tile } of this.q.placeTileKeys.all() as { tile: string }[]) {
       const [lv, tx, ty] = tile.split(':').map(Number);
@@ -525,31 +902,174 @@ export class Store {
     return [...tally.values()].sort((a, b) => b.n - a.n);
   }
 
-  /** Each drawn pixel's team in a rectangle, oldest first (for overview tiles). */
-  regionTeams(x0: number, y0: number, x1: number, y1: number) {
-    return this.q.regionTeams.all(x0, x1, y0, y1) as unknown as { x: number; y: number; team: Team }[];
-  }
-
   /**
    * Drawn pixels per block of 2^shift × 2^shift cells, busiest first, as flat [x, y, n, …] where
    * (x, y) is the cell at the average position of the block's pixels: a heat spot drawn there stays
-   * on top of the actual pixels at any zoom.
+   * on top of the actual pixels at any zoom. Blocks of 64 cells or more are counted from the
+   * stored blocks' totals (whole blocks); smaller ones pixel by pixel.
    */
   density(shift: number, x0: number, y0: number, x1: number, y1: number, limit: number): number[] {
-    const rows = this.q.density.all(shift, shift, x0, x1, y0, y1, limit) as { ax: number; ay: number; n: number }[];
+    const spots = new Map<number, { n: number; sx: number; sy: number }>();
+    const add = (hx: number, hy: number, n: number, sx: number, sy: number) => {
+      const key = hy * 2 ** 31 + hx;
+      const s = spots.get(key);
+      if (s) {
+        s.n += n;
+        s.sx += sx;
+        s.sy += sy;
+      } else spots.set(key, { n, sx, sy });
+    };
+    if (shift >= BLOCK_SHIFT) {
+      const s = shift - BLOCK_SHIFT;
+      for (const r of this.blocks(x0, y0, x1, y1, false)) {
+        const { bx, by } = blockXY(r.id);
+        add(bx >> s, by >> s, r.n, bx * BLOCK * r.n + r.sx, by * BLOCK * r.n + r.sy);
+      }
+    } else {
+      this.eachPixel(x0, y0, x1, y1, (x, y) => add(x >> shift, y >> shift, 1, x, y));
+    }
     const out: number[] = [];
-    for (const r of rows) out.push(r.ax, r.ay, r.n);
+    for (const s of [...spots.values()].sort((a, b) => b.n - a.n).slice(0, limit)) {
+      out.push(Math.round(s.sx / s.n), Math.round(s.sy / s.n), s.n);
+    }
     return out;
   }
 
-  pixel(x: number, y: number): PixelDTO | undefined {
-    return this.q.pixel.get(x, y) as unknown as PixelDTO | undefined;
+  // ---------- history (time-lapse) ----------
+  /**
+   * Adds pixels a player turned their team's color to the history. A player's changes in a chunk
+   * over a few minutes make one stroke: per pixel, its step from the one before (zigzag varints x,
+   * y, from the chunk's corner for the first) and the time since (varint, tenths of a second).
+   */
+  private recordCells(playerId: number, team: number, cells: { x: number; y: number; t: number }[]) {
+    const byChunk = new Map<number, typeof cells>();
+    let latest = 0;
+    for (const c of cells) {
+      const chunk = (c.y >> CHUNK_SHIFT) * BLOCK_ROW + (c.x >> CHUNK_SHIFT);
+      const list = byChunk.get(chunk);
+      if (list) list.push(c);
+      else byChunk.set(chunk, [c]);
+      latest = Math.max(latest, c.t);
+    }
+    for (const [chunk, list] of byChunk) {
+      const key = `${playerId}:${chunk}`;
+      let s = this.openStrokes.get(key);
+      let dirty = false;
+      for (const c of list) {
+        if (!s || s.team !== team || c.t - s.t0 > STROKE_MS || s.count >= STROKE_MAX) {
+          if (s && dirty) this.saveStroke(s, chunk, playerId);
+          s = { id: 0, team, t0: c.t, lastT: c.t, x: 0, y: 0, count: 0, w: new Writer() };
+        }
+        const x = c.x & (CHUNK_SIZE - 1);
+        const y = c.y & (CHUNK_SIZE - 1);
+        const dt = Math.max(0, Math.round((c.t - s.lastT) / 100));
+        s.w.svarint(x - s.x);
+        s.w.svarint(y - s.y);
+        s.w.varint(dt);
+        [s.x, s.y, s.lastT] = [x, y, s.lastT + dt * 100];
+        s.count++;
+        dirty = true;
+      }
+      if (s && dirty) this.saveStroke(s, chunk, playerId);
+      if (s) this.openStrokes.set(key, s);
+    }
+    if (this.openStrokes.size > 10_000) {
+      for (const [k, s] of this.openStrokes) if (latest - s.t0 > STROKE_MS) this.openStrokes.delete(k);
+    }
+  }
+
+  private saveStroke(s: OpenStroke, chunk: number, playerId: number) {
+    const data = s.w.bytes();
+    if (s.id) this.q.updateStroke.run(data, s.id);
+    else s.id = Number(this.q.insertStroke.run(chunk, playerId, s.team, 0, s.t0, data).lastInsertRowid);
+  }
+
+  /**
+   * Adds a filled-in loop to the history, at time `t`: per chunk, its rows (varints: the step down
+   * from the row before, the first x, then how many more), so even a huge loop takes little room.
+   */
+  recordFill(playerId: number, team: Team, spans: Span[], t: number) {
+    const byChunk = new Map<number, number[]>();
+    for (const [y, x0, x1] of spans) {
+      const cy = y >> CHUNK_SHIFT;
+      for (let cx = x0 >> CHUNK_SHIFT; cx <= x1 >> CHUNK_SHIFT; cx++) {
+        const left = cx * CHUNK_SIZE;
+        const chunk = cy * BLOCK_ROW + cx;
+        let list = byChunk.get(chunk);
+        if (!list) byChunk.set(chunk, (list = []));
+        list.push(y & (CHUNK_SIZE - 1), Math.max(x0, left) - left, Math.min(x1, left + CHUNK_SIZE - 1) - left);
+      }
+    }
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const [chunk, flat] of byChunk) {
+        const rows: [number, number, number][] = [];
+        for (let k = 0; k < flat.length; k += 3) rows.push([flat[k], flat[k + 1], flat[k + 2]]);
+        rows.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+        const w = new Writer();
+        let y = 0;
+        for (const [ry, a, b] of rows) {
+          w.varint(ry - y);
+          w.varint(a);
+          w.varint(b - a);
+          y = ry;
+        }
+        this.q.insertStroke.run(chunk, playerId, TEAM_CODE[team], 1, t, w.bytes());
+      }
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
   }
 
   /** The most recent `limit` changes in a rectangle, oldest first, each as its team's color. */
   edits(x0: number, y0: number, x1: number, y1: number, limit: number): EditTuple[] {
-    const rows = this.q.edits.all(x0, x1, y0, y1, limit) as { x: number; y: number; team: Team; t: number }[];
-    return rows.reverse().map((r) => [r.x, r.y, TEAM_COLORS[r.team], r.t]);
+    const chunks: number[] = [];
+    for (let cy = y0 >> CHUNK_SHIFT; cy <= y1 >> CHUNK_SHIFT; cy++) {
+      for (let cx = x0 >> CHUNK_SHIFT; cx <= x1 >> CHUNK_SHIFT; cx++) chunks.push(cy * BLOCK_ROW + cx);
+    }
+    const strokes: EditTuple[][] = [];
+    let count = 0;
+    type StrokeRow = { chunk: number; team: number; kind: number; t: number; data: Uint8Array };
+    for (const r of this.q.strokesIn.iterate(JSON.stringify(chunks)) as Iterable<StrokeRow>) {
+      const team = teamOfCode(r.team);
+      if (!team) continue;
+      const color = TEAM_COLORS[team];
+      const ox = (r.chunk % BLOCK_ROW) * CHUNK_SIZE;
+      const oy = Math.floor(r.chunk / BLOCK_ROW) * CHUNK_SIZE;
+      const list: EditTuple[] = [];
+      const rd = new Reader(r.data);
+      if (r.kind === 0) {
+        let x = 0, y = 0, t = r.t;
+        while (!rd.done) {
+          x += rd.svarint();
+          y += rd.svarint();
+          t += rd.varint() * 100;
+          const ax = ox + x, ay = oy + y;
+          if (ax >= x0 && ax <= x1 && ay >= y0 && ay <= y1) list.push([ax, ay, color, t]);
+        }
+      } else {
+        let y = 0;
+        while (!rd.done) {
+          y += rd.varint();
+          const a = rd.varint();
+          const b = a + rd.varint();
+          const ay = oy + y;
+          if (ay < y0 || ay > y1) continue;
+          for (let x = Math.max(ox + a, x0); x <= Math.min(ox + b, x1); x++) list.push([x, ay, color, r.t]);
+        }
+      }
+      if (list.length) {
+        strokes.push(list);
+        count += list.length;
+        if (count >= limit) break;
+      }
+    }
+    // Newest strokes were read first; in the order drawn (a stroke spans a few minutes, so by time).
+    const all = strokes.reverse().flat();
+    all.sort((a, b) => a[3] - b[3]);
+    return all.slice(-limit);
   }
 
   // ---------- achievements and levels ----------
@@ -620,11 +1140,12 @@ export class Store {
    * worldwide or in one city or country, most first.
    */
   boardRows(since: number, area?: { kind: 'city' | 'country'; id: number }): LeaderboardEntry[] {
+    const hour = Math.floor(since / HOUR);
     const rows = !area
-      ? this.q.boardWorld.all(since)
+      ? this.q.boardWorld.all(hour)
       : area.kind === 'city'
-        ? this.q.boardCity.all(area.id, since)
-        : this.q.boardCountry.all(area.id, since);
+        ? this.q.boardCity.all(area.id, hour)
+        : this.q.boardCountry.all(area.id, hour);
     return rows as unknown as LeaderboardEntry[];
   }
 
@@ -665,7 +1186,7 @@ export class Store {
    * drawn at or after `since`.
    */
   teamsByArea(kind: 'city' | 'country', since: number): Map<string, Record<Team, number>> {
-    const rows = (kind === 'city' ? this.q.cityTeams : this.q.countryTeams).all(since) as {
+    const rows = (kind === 'city' ? this.q.cityTeams : this.q.countryTeams).all(Math.floor(since / HOUR)) as {
       id: number | string;
       team: Team;
       n: number;
@@ -693,27 +1214,20 @@ export class Store {
     return this.q.placeTile.get(tile) as (PlaceIds & { fetched_at: number }) | undefined;
   }
 
-  /** Records where a map tile is, and fills that in on its pixels that do not know yet. */
-  savePlaceTile(tile: string, place: PlaceIds, cells: { x0: number; y0: number; x1: number; y1: number }) {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      this.q.setPlaceTile.run(tile, place.city, place.country, Date.now());
-      this.stampPlaces(place, cells);
-      this.db.exec('COMMIT');
-    } catch (e) {
-      this.db.exec('ROLLBACK');
-      throw e;
-    }
+  /**
+   * Records which city and country a ~1 km map tile is in. The leaderboards count a tile's pixels
+   * for them from then on, including pixels drawn there before.
+   */
+  savePlaceTile(tile: string, place: PlaceIds) {
+    this.q.setPlaceTile.run(tile, place.city, place.country, Date.now());
   }
 
-  /** Fills in the city and country of pixels in a cell rectangle that do not have them yet. */
-  stampPlaces(place: PlaceIds, { x0, y0, x1, y1 }: { x0: number; y0: number; x1: number; y1: number }) {
-    this.q.stampPlaces.run(place.city, place.country, x0, x1, y0, y1);
-  }
-
-  /** Map tiles (of 2^shift cells) holding pixels whose city and country are not known yet. */
-  unplacedTiles(shift: number, limit: number): { tx: number; ty: number }[] {
-    return this.q.unplacedTiles.all(shift, shift, limit) as { tx: number; ty: number }[];
+  /** ~1 km map tiles (at PLACE_TILE_LEVEL) holding pixels whose city and country are not known yet. */
+  unplacedTiles(limit: number): { tx: number; ty: number }[] {
+    return (this.q.unplacedTiles.all(limit) as { tile: string }[]).map(({ tile }) => {
+      const [, tx, ty] = tile.split(':').map(Number);
+      return { tx, ty };
+    });
   }
 
   close() {

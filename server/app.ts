@@ -26,10 +26,12 @@ import {
   BOARD_SCOPES,
   PERIODS,
   PERIOD_MS,
+  TEAM_CODE,
   noTeams,
   type AreaMap,
   type AreaScope,
   type AuthResult,
+  type ChunkRuns,
   type BoardScope,
   type DrawStatus,
   type DrawnStep,
@@ -38,11 +40,11 @@ import {
   type LocationPayload,
   type LocationStatus,
   type Period,
-  type PixelDTO,
   type PlayerStats,
   type ServerConfig,
   type Team,
 } from '../shared/protocol.js';
+import { runsOf } from '../shared/runs.js';
 
 export interface AppOptions {
   port: number;
@@ -158,9 +160,9 @@ const LOOP_REACH = 2;
  */
 const LOOP_PATH_MAX = 200_000;
 /** Loops with up to this many pixels inside are filled in at once; bigger ones in the background. */
-const FILL_NOW = 5_000;
+const FILL_NOW = 20_000;
 /** Pixels filled per turn in the background (a few hundredths of a second, so the game stays quick). */
-const FILL_BATCH = 2_000;
+const FILL_BATCH = 16_000;
 
 /** What closing loops on one move added up to. */
 interface Loops {
@@ -184,6 +186,8 @@ interface FillJob {
   x: number;
   filled: number;
   lastUpdate: number;
+  /** When the loop was closed (its time in the history). */
+  closedAt: number;
 }
 
 /** Country names by ISO code, from the country borders that ship with the game. */
@@ -194,9 +198,9 @@ const COUNTRY_NAMES = new Map<string, string>(
 );
 
 export function createApp(opts: AppOptions) {
-  const store = new Store(opts.dbPath);
-  const hoods = new Neighbourhoods(store, opts.hoodProvider, opts.hoodWaitMs);
   const L = opts.gridLevel;
+  const store = new Store(opts.dbPath, L);
+  const hoods = new Neighbourhoods(store, opts.hoodProvider, opts.hoodWaitMs);
   const places = new Places(store, opts.placeProvider ?? null, L, opts.placeWaitMs, opts.shapeProvider ?? null);
   const drawAccuracy = opts.drawAccuracyMeters ?? 40;
   const clock = opts.now ?? Date.now;
@@ -223,6 +227,15 @@ export function createApp(opts: AppOptions) {
   const backfillTimers = opts.placeProvider
     ? [setTimeout(backfill, 2000).unref(), setInterval(backfill, BACKFILL_EVERY_MS).unref()]
     : [];
+  // Once a day, the counts of pixels drawn over 400 days ago are merged (no time frame goes so far back).
+  const compact = () => {
+    try {
+      store.compactCounts();
+    } catch (e) {
+      console.error('[store] merging old counts failed', e);
+    }
+  };
+  const compactTimers = [setTimeout(compact, 60_000).unref(), setInterval(compact, 24 * 3600_000).unref()];
   // ---- neighbourhood borders, looked up ahead of time ----
   // Wherever players have been located or have drawn (busiest first), then the areas around
   // those, so the Local tab and its borders are ready before anyone opens them there.
@@ -490,28 +503,14 @@ export function createApp(opts: AppOptions) {
     return areaBoard(kind, found.id, period, me);
   }
 
-  /** Pixels per player in a set of drawn pixels, most first. */
-  const tallyRows = (pixels: Iterable<PixelDTO & { owner: string }>): LeaderboardEntry[] => {
-    const tally = new Map<string, LeaderboardEntry>();
-    for (const p of pixels) {
-      const e = tally.get(p.owner) ?? { username: p.owner, team: p.team, value: 0 };
-      e.value++;
-      tally.set(p.owner, e);
-    }
-    return [...tally.values()].sort((a, b) => b.value - a.value || a.username.localeCompare(b.username));
-  };
-
   /** Pixels per player inside a neighbourhood, drawn at or after `since`. */
   function hoodRows(hood: Hood, since: number): LeaderboardEntry[] {
     const nw = lngLatToCell(hood.west, hood.north, L);
     const se = lngLatToCell(hood.east, hood.south, L);
-    return tallyRows(
-      store.region(nw.x, nw.y, se.x, se.y).filter((p) => {
-        if (p.t < since) return false;
-        const [plng, plat] = gridToLngLat(p.x + 0.5, p.y + 0.5, L);
-        return pointInRings(plng, plat, hood.rings);
-      }),
-    );
+    return store.tally(nw.x, nw.y, se.x, se.y, since, (x, y) => {
+      const [plng, plat] = gridToLngLat(x + 0.5, y + 0.5, L);
+      return pointInRings(plng, plat, hood.rings);
+    });
   }
 
   function hoodBoardOf(hood: Hood, period: Period, me: string | undefined): Leaderboard {
@@ -529,7 +528,7 @@ export function createApp(opts: AppOptions) {
     if (hood) return hoodBoardOf(hood, period, me);
     const since = sinceOf(period);
     const r = opts.nearbyRadius;
-    const rows = tallyRows(store.region(x - r, y - r, x + r, y + r).filter((p) => p.t >= since));
+    const rows = store.tally(x - r, y - r, x + r, y + r, since);
     const km = Math.max(1, Math.round((cellSizeMeters(lat, L) * r) / 1000));
     const area = { id: null, name: `Within ~${km} km`, kind: 'radius', status: hoods.status(lng, lat) };
     return { scope: 'hood', period, ...finishBoard(rows, me), area };
@@ -664,16 +663,14 @@ export function createApp(opts: AppOptions) {
     res.json(out);
   });
 
-  /** Drawn pixels of one chunk (CHUNK_SIZE² cells): which team holds each. Unlisted pixels are empty. */
+  /** Drawn pixels of one chunk (CHUNK_SIZE² cells): which team holds each, as runs (see ChunkRuns). */
   app.get('/api/chunks/:cx/:cy', (req, res) => {
     const cx = Number(req.params.cx);
     const cy = Number(req.params.cy);
     if (!Number.isInteger(cx) || !Number.isInteger(cy) || cx < 0 || cy < 0 || cx >= maxChunk || cy >= maxChunk) {
       return res.status(400).json({ error: 'Bad chunk' });
     }
-    const x0 = cx * CHUNK_SIZE;
-    const y0 = cy * CHUNK_SIZE;
-    res.json({ cx, cy, pixels: store.chunk(x0, y0, x0 + CHUNK_SIZE - 1, y0 + CHUNK_SIZE - 1) });
+    res.json({ cx, cy, runs: store.chunkRuns(cx, cy) } satisfies ChunkRuns);
   });
 
   /** History of a rectangle for time-lapse replay (most recent EDIT_REPLAY_LIMIT changes). */
@@ -753,30 +750,32 @@ export function createApp(opts: AppOptions) {
   };
 
   /**
-   * After pixels changed hands: live updates, tiles, boards, and the counters of the players who
-   * lost pixels (other than `actorId`, who drew them).
+   * After pixels changed hands: live updates (as runs, to whoever watches each chunk), tiles,
+   * boards, and the counters of the players who lost pixels (other than `actorId`, who drew them).
    */
   const announce = (painted: Painted[], actorId: number) => {
-    const rooms = new Map<string, PixelDTO[]>();
+    const rooms = new Map<string, { cx: number; cy: number; pixels: { i: number; team: number }[] | null }>();
     for (const { pixel } of painted) {
       const { cx, cy } = chunkOf(pixel);
       const room = `c:${chunkKey(cx, cy)}`;
-      const list = rooms.get(room);
-      if (list) list.push(pixel);
-      else {
-        rooms.set(room, [pixel]);
+      let r = rooms.get(room);
+      if (!r) {
+        // Pixels are only gathered for chunks somebody is watching.
+        r = { cx, cy, pixels: io.sockets.adapter.rooms.get(room)?.size ? [] : null };
+        rooms.set(room, r);
         tiles.invalidate(pixel.x, pixel.y); // a chunk lies in one tile at every zoom, so once per chunk
       }
+      r.pixels?.push({ i: (pixel.y - cy * CHUNK_SIZE) * CHUNK_SIZE + pixel.x - cx * CHUNK_SIZE, team: TEAM_CODE[pixel.team] });
     }
-    for (const [room, pixels] of rooms) io.to(room).emit('pixels', pixels);
+    for (const [room, { cx, cy, pixels }] of rooms) {
+      if (pixels) io.to(room).emit('runs', { cx, cy, runs: runsOf(pixels) } satisfies ChunkRuns);
+    }
     scheduleLeaderboard();
     scheduleOverview();
     for (const id of new Set(painted.map((p) => p.prevOwnerId))) {
       if (id !== null && id !== actorId) io.to(`p:${id}`).emit('me', ownStats(id));
     }
   };
-  const placeOf = (x: number, y: number) => places.cached(x, y);
-
   // ---- big loops, filled in the background ----
   // A batch at a time, taking turns between loops, so the game stays quick for everyone however
   // big a loop is. The player gets 'loopFilled' when theirs is done.
@@ -795,12 +794,16 @@ export function createApp(opts: AppOptions) {
         job.x = job.spans[job.span]?.[1] ?? 0;
       }
     }
-    const painted = store.paintCells(cells, job.team, job.playerId, placeOf);
+    // (The whole loop goes into the history in one piece when it is done.)
+    const painted = store.paintCells(cells, job.team, job.playerId, { history: false });
     job.filled += painted.length;
     recordDrawing(job.playerId, job.team, painted, 0, 0);
     if (painted.length) announce(painted, job.playerId);
     const done = job.span >= job.spans.length;
-    if (done && job.filled) store.recordProgress(job.playerId, { loops: 1 }, []);
+    if (done && job.filled) {
+      store.recordProgress(job.playerId, { loops: 1 }, []);
+      store.recordFill(job.playerId, job.team, job.spans, job.closedAt);
+    }
     if (done || Date.now() - job.lastUpdate > 2000) {
       job.lastUpdate = Date.now();
       io.to(`p:${job.playerId}`).emit('me', ownStats(job.playerId));
@@ -811,7 +814,7 @@ export function createApp(opts: AppOptions) {
   };
   const fillLater = (playerId: number, team: Team, spans: Span[]) => {
     if (!spans.length) return;
-    fills.push({ playerId, team, spans, span: 0, x: spans[0][1], filled: 0, lastUpdate: Date.now() });
+    fills.push({ playerId, team, spans, span: 0, x: spans[0][1], filled: 0, lastUpdate: Date.now(), closedAt: Date.now() });
     fillTimer ??= setImmediate(fillTurn);
   };
 
@@ -1024,7 +1027,7 @@ export function createApp(opts: AppOptions) {
       const loops: Loops = { inside: [], later: [], links: [], count: 0 };
       for (const c of walked) walkOnto(c, loops);
       const cells = [...walked, ...loops.links, ...loops.inside].filter((c) => isCellInt(c.x) && isCellInt(c.y));
-      const painted = store.paintCells(cells, player.team, player.id, placeOf);
+      const painted = store.paintCells(cells, player.team, player.id);
       let filled = 0;
       if (loops.inside.length) {
         const inside = new Set(loops.inside.map(keyOf));
@@ -1104,7 +1107,7 @@ export function createApp(opts: AppOptions) {
     close: () =>
       new Promise<void>((res) => {
         closing = true;
-        for (const t of [lbTimer, overviewTimer, ...backfillTimers, ...prepareTimers]) if (t) clearTimeout(t);
+        for (const t of [lbTimer, overviewTimer, ...backfillTimers, ...prepareTimers, ...compactTimers]) if (t) clearTimeout(t);
         if (fillTimer) clearImmediate(fillTimer);
         fills.length = 0;
         io.close();

@@ -6,6 +6,9 @@ export const TEAMS: Team[] = ['red', 'blue', 'green', 'yellow'];
 export const isTeam = (v: unknown): v is Team => TEAMS.includes(v as Team);
 export const TEAM_COLORS: Record<Team, number> = { red: 0xe53935, blue: 0x1e6fe5, green: 0x2e9d48, yellow: 0xf2c200 };
 export const TEAM_NAMES: Record<Team, string> = { red: 'Red', blue: 'Blue', green: 'Green', yellow: 'Yellow' };
+/** Teams as stored and sent compactly: 1–4 (0: not drawn). */
+export const TEAM_CODE: Record<Team, number> = { red: 1, blue: 2, green: 3, yellow: 4 };
+export const teamOfCode = (code: number): Team | undefined => TEAMS[code - 1];
 /** A count for every team, all 0. */
 export const noTeams = (): Record<Team, number> => ({ red: 0, blue: 0, green: 0, yellow: 0 });
 
@@ -158,6 +161,18 @@ export type LocationStatus =
 
 /** Answer to 'draw' (start or stop drawing). */
 export type DrawStatus = { ok: true; drawing: boolean } | { ok: false; error: string };
+
+/**
+ * The drawn pixels of a chunk (CHUNK_SIZE² cells, see shared/grid.ts), for the map: flat runs
+ * [start, length, team code, …] where start = y * CHUNK_SIZE + x within the chunk, running row by
+ * row (a run can carry on into the next row). Pixels in no run are not drawn. Sent by
+ * GET /api/chunks/:cx/:cy (every drawn pixel) and the live 'runs' event (pixels that changed).
+ */
+export interface ChunkRuns {
+  cx: number;
+  cy: number;
+  runs: number[];
+}
 
 /** One historical edit for time-lapse replay: [x, y, color, time]. */
 export type EditTuple = [number, number, number, number];

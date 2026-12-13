@@ -7,7 +7,6 @@ import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { io as connect, type Socket } from 'socket.io-client';
 import { createApp, type AppOptions } from '../server/app.js';
 import { Store } from '../server/db.js';
@@ -165,14 +164,11 @@ test('city, country and world leaderboards, over every time frame', async () => 
   assert.deepEqual(ranking(await board('world')), [['cat', 4], ['ann', 3], ['ben', 2]]);
 
   // Age the pixels: ann drew two of hers 2 days ago, ben one of his 400 days ago, cat all 40 days ago.
-  const db = new DatabaseSync(opts.dbPath);
-  const age = (x: number, y: number, ms: number) =>
-    db.prepare('UPDATE pixels SET updated_at = ? WHERE x = ? AND y = ?').run(Date.now() - ms, x, y);
+  const age = (x: number, y: number, ms: number) => assert.ok(app.store.backdate(x, y, Date.now() - ms));
   age(paris.x + 1, paris.y, 2 * DAY);
   age(paris.x + 2, paris.y, 2 * DAY);
   age(lyon.x + 1, lyon.y, 400 * DAY);
   for (let i = 0; i < 4; i++) age(berlin.x + i - 1, berlin.y, 40 * DAY);
-  db.close();
 
   assert.deepEqual(ranking(await board('world', 'day')), [['ann', 1], ['ben', 1]]);
   assert.deepEqual(ranking(await board('world', 'week')), [['ann', 3], ['ben', 1]]);
@@ -331,26 +327,25 @@ test('Places: older pixels get their city and country in the background', async 
   const zed = store.createPlayer('zed', 'x');
   let calls = 0;
   const places = new Places(store, (lng, lat) => (calls++, fakePlaces(lng, lat)), LEVEL, 1000);
-  const shift = LEVEL - PLACE_TILE_LEVEL;
   const p = cellOf(PARIS), s = cellOf(SEA);
   store.paint(p.x, p.y, 'red', zed.id);
   store.paint(s.x, s.y, 'red', zed.id);
-  assert.equal(store.unplacedTiles(shift, 10).length, 2);
+  assert.equal(store.unplacedTiles(10).length, 2);
   places.backfill();
   const paris = await places.at(p.x, p.y);
   await places.at(s.x, s.y);
   assert.equal(calls, 2);
   assert.equal(paris?.city?.name, 'Paris');
   assert.deepEqual(await places.at(s.x, s.y), { city: null, country: null });
-  assert.equal(store.unplacedTiles(shift, 10).length, 0, 'every pixel is placed, the one at sea as "none"');
+  assert.equal(store.unplacedTiles(10).length, 0, 'every pixel is placed, the one at sea as "none"');
   assert.deepEqual(store.boardRows(0, { kind: 'city', id: paris!.city!.id }).map((r) => [r.username, r.value]), [['zed', 1]]);
-  // A pixel drawn without a stamp in a tile that is already known is filled in without a lookup.
+  // A pixel drawn later in a tile that is already known counts at once, without a lookup.
   store.paint(p.x + 1, p.y, 'red', zed.id);
   places.backfill();
   assert.equal(calls, 2);
   assert.equal(store.boardRows(0, { kind: 'country', id: paris!.country!.id })[0].value, 2);
-  // Taking a pixel over without a stamp keeps the one it has.
-  store.paint(p.x, p.y, 'blue', zed.id, null);
+  // Taking a pixel over keeps it in its city.
+  store.paint(p.x, p.y, 'blue', zed.id);
   assert.equal(store.boardRows(0, { kind: 'country', id: paris!.country!.id })[0].value, 2);
   store.close();
 });

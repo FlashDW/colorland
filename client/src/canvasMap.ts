@@ -12,7 +12,8 @@ import {
   type StyleSpecification,
 } from 'maplibre-gl';
 import { CHUNK_SIZE, cellRing, chunkKey, colorToHex, gridToLngLat, lngLatToCell, type Cell } from '../../shared/grid';
-import { TEAMS, TEAM_COLORS, type EditTuple, type PixelDTO, type ServerConfig, type Team } from '../../shared/protocol';
+import { TEAMS, TEAM_COLORS, teamOfCode, type ChunkRuns, type EditTuple, type ServerConfig, type Team } from '../../shared/protocol';
+import { CHUNK_PIXELS, applyRuns as writeRuns, chunkRects } from '../../shared/runs';
 import { api } from './api';
 // MapLibre 6 ships its worker as a separate ES module; let Vite bundle it.
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
@@ -132,10 +133,19 @@ function circle(lng: number, lat: number, meters: number, steps = 40): GeoJSON.P
   return { type: 'Polygon', coordinates: [ring] };
 }
 
+/** A chunk on the map: each pixel's team code (0: not drawn), row by row. */
+interface ChunkState {
+  teams: Uint8Array;
+  /** While it loads: the live updates that came meanwhile, applied again on top of what loads. */
+  pending: number[][] | null;
+  /** Its drawn pixels as a few rectangles (see chunkRects), until it changes. */
+  features: GeoJSON.Feature[] | null;
+}
+
 export class CanvasMap {
   map!: MLMap;
   private level: number;
-  private chunks = new Map<string, Map<number, PixelDTO>>(); // chunk → (local index → pixel)
+  private chunks = new Map<string, ChunkState>();
   private loading = new Map<string, AbortController>();
   private visible: string[] = [];
   private renderQueued = false;
@@ -501,16 +511,18 @@ export class CanvasMap {
     const [cx, cy] = key.split(':').map(Number);
     const ctrl = new AbortController();
     this.loading.set(key, ctrl);
-    const store = new Map<number, PixelDTO>();
-    this.chunks.set(key, store); // live updates arriving meanwhile are kept
+    const state: ChunkState = { teams: new Uint8Array(CHUNK_PIXELS), pending: [], features: null };
+    this.chunks.set(key, state); // live updates arriving meanwhile are kept
     try {
-      const { pixels } = await api.chunk(cx, cy, ctrl.signal);
+      const { runs } = await api.chunk(cx, cy, ctrl.signal);
       if (this.loading.get(key) !== ctrl) return;
-      for (const p of pixels) {
-        const i = this.localIndex(p.x, p.y);
-        const cur = store.get(i);
-        if (!cur || cur.t <= p.t) store.set(i, p);
-      }
+      // What loaded, then the changes since (they come in order, so the newest wins).
+      const teams = new Uint8Array(CHUNK_PIXELS);
+      writeRuns(teams, runs);
+      for (const r of state.pending ?? []) writeRuns(teams, r);
+      state.teams = teams;
+      state.pending = null;
+      state.features = null;
       this.queueRender();
     } catch {
       if (this.loading.get(key) === ctrl) this.chunks.delete(key); // retried on next move
@@ -527,22 +539,30 @@ export class CanvasMap {
     return this.chunks.get(chunkKey(Math.floor(x / CHUNK_SIZE), Math.floor(y / CHUNK_SIZE)));
   }
 
-  /** Pixels from the server. The newest change to a pixel wins. */
-  applyPixels(pixels: PixelDTO[]) {
-    for (const p of pixels) {
-      const store = this.chunkFor(p.x, p.y);
-      if (!store) continue;
-      const i = this.localIndex(p.x, p.y);
-      const cur = store.get(i);
-      if (cur && cur.t > p.t) continue;
-      store.set(i, p);
-    }
+  /** Pixels that changed, live from the server (for chunks on screen). */
+  applyRuns(update: ChunkRuns) {
+    const state = this.chunks.get(chunkKey(update.cx, update.cy));
+    if (!state || !writeRuns(state.teams, update.runs)) return;
+    state.pending?.push(update.runs);
+    state.features = null;
     this.queueRender();
   }
 
-  /** The pixel at a cell, if anyone has drawn it (and it is loaded). */
-  getPixel(x: number, y: number): PixelDTO | undefined {
-    return this.chunkFor(x, y)?.get(this.localIndex(x, y));
+  /** The team holding a cell, if anyone has drawn it (and it is loaded). */
+  getPixel(x: number, y: number): { team: Team } | undefined {
+    const code = this.chunkFor(x, y)?.teams[this.localIndex(x, y)];
+    const team = code ? teamOfCode(code) : undefined;
+    return team ? { team } : undefined;
+  }
+
+  /** A chunk's pixels as GeoJSON: one rectangle per stretch of alike pixels, not one square each. */
+  private chunkFeatures(key: string, teams: Uint8Array): GeoJSON.Feature[] {
+    const [cx, cy] = key.split(':').map(Number);
+    return chunkRects(teams).map(([x, y, w, h, code]) => ({
+      type: 'Feature',
+      properties: { c: TEAM_HEX[teamOfCode(code)!] ?? '#888888' },
+      geometry: { type: 'Polygon', coordinates: [cellRing(cx * CHUNK_SIZE + x, cy * CHUNK_SIZE + y, this.level, w, h)] },
+    }));
   }
 
   private queueRender() {
@@ -553,15 +573,10 @@ export class CanvasMap {
       if (!this.ready) return;
       const features: GeoJSON.Feature[] = [];
       for (const k of this.visible) {
-        const store = this.chunks.get(k);
-        if (!store) continue;
-        for (const p of store.values()) {
-          features.push({
-            type: 'Feature',
-            properties: { c: TEAM_HEX[p.team] ?? '#888888' },
-            geometry: { type: 'Polygon', coordinates: [cellRing(p.x, p.y, this.level)] },
-          });
-        }
+        const state = this.chunks.get(k);
+        if (!state) continue;
+        state.features ??= this.chunkFeatures(k, state.teams);
+        for (const f of state.features) features.push(f);
       }
       (this.map.getSource('pixels') as GeoJSONSource).setData(fc(features));
     });
