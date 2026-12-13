@@ -1,36 +1,38 @@
 /**
- * Imperative MapLibre wrapper that renders the Colorland canvas:
- *   basemap → white "canvas wash" → overview raster tiles (zoomed out) →
- *   live vector pixels (zoomed in) → grid lines → area borders → your reach area → feedback.
+ * Imperative MapLibre wrapper that renders the Colorland map:
+ *   basemap → white "wash" → overview raster tiles (zoomed out) → live vector pixels (zoomed in)
+ *   → grid lines → area borders → you (your position, and the square your trail covers).
  *   (Area fills, for the open leaderboard, sit under the overview so pixels stay true to colour.)
  */
 import {
   setWorkerUrl,
   Map as MLMap,
-  type ExpressionSpecification,
   type GeoJSONSource,
   type RasterTileSource,
   type StyleSpecification,
 } from 'maplibre-gl';
-import { CHUNK_SIZE, cellRing, chunkKey, colorToHex, gridToLngLat, lngLatToCell, type Cell } from '../../shared/grid';
-import { ERASE, ERASED, type CanvasId, type EditTuple, type PixelDTO, type ServerConfig } from '../../shared/protocol';
-import { LEVELS } from '../../shared/levels';
+import { CHUNK_SIZE, brushCells, cellRing, chunkKey, colorToHex, gridToLngLat, lngLatToCell, type Cell } from '../../shared/grid';
+import { TEAMS, TEAM_COLORS, type EditTuple, type PixelDTO, type ServerConfig, type Team } from '../../shared/protocol';
 import { api } from './api';
 // MapLibre 6 ships its worker as a separate ES module; let Vite bundle it.
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 
 setWorkerUrl(workerUrl);
 
-/** The heat map shows where people paint while pixels are too small to see, fading out by this zoom. */
+/** The heat map shows where people draw while pixels are too small to see, fading out by this zoom. */
 const HEAT_MAX_ZOOM = 15;
-/** Below this map zoom the canvas is drawn from server-rendered overview tiles only. */
+/** Below this map zoom the map is drawn from server-rendered overview tiles only. */
 export const LIVE_MIN_ZOOM = 13.5;
-/** Painting needs at least this zoom so that taps land on the intended pixel. */
-export const PAINT_MIN_ZOOM = 16; // MapLibre world = 512·2^z px, so a level-21 cell is 2^(z-12) px (16 px here)
 const GRID_MIN_ZOOM = 16.5;
+/** Your trail's square is outlined from this zoom on (MapLibre world = 512·2^z px; a level-21 cell is 2^(z-12) px). */
+const BRUSH_MIN_ZOOM = 15.5;
+/** The zoom the map shows you at (a city block or two across). */
+const HOME_ZOOM = 17.5;
 const MAX_LIVE_CHUNKS = 64;
 /** While flying in from far away, the live pixels (loaded up front) are drawn from this zoom on. */
 const FLY_PIXELS_MIN_ZOOM = 12; // a cell is one screen pixel here
+
+const TEAM_HEX = Object.fromEntries(TEAMS.map((t) => [t, colorToHex(TEAM_COLORS[t])])) as Record<Team, string>;
 
 const DEFAULT_STYLE = 'https://tiles.openfreemap.org/styles/positron';
 const BLANK_STYLE: StyleSpecification = {
@@ -43,27 +45,19 @@ type FC = GeoJSON.FeatureCollection;
 const fc = (features: GeoJSON.Feature[] = []): FC => ({ type: 'FeatureCollection', features });
 
 export interface CanvasMapEvents {
-  /** A click or tap on a cell you cannot paint right now (out of reach, zoomed out, no location). */
+  /** A click or tap on the map (not on an area of the open leaderboard). */
   onCellClick: (cell: Cell, zoom: number) => void;
-  /**
-   * Paint this cell: a press inside your reach, or a cell crossed while dragging (`dragging`).
-   * `stroke` numbers the press or drag it belongs to (one tap or drag is one undo step in a draft).
-   */
-  onPaintCell: (cell: Cell, dragging: boolean, stroke: number) => void;
   onZoom: (zoom: number) => void;
   onVisibleChunks: (keys: string[]) => void;
-  /** With the eyedropper: a click or tap on this cell (anywhere on the map). */
-  onPickCell?: (cell: Cell) => void;
-  /** A click or tap on an area drawn for the open leaderboard (not on a pixel you can paint). */
+  /** A click or tap on an area drawn for the open leaderboard. */
   onAreaClick?: (id: string) => void;
   /** The map stopped moving (for loading what the new view needs). */
   onMoveEnd?: () => void;
+  /** The player moved the map themselves (so it should stop following them). */
+  onUserMove?: () => void;
 }
 
 /** Properties of an area drawn on the map (see setAreas). */
-/** Free draw's tools: paint with a colour, erase, or pick a colour from the map (eyedropper). */
-export type Tool = 'paint' | 'erase' | 'pick';
-
 export interface AreaProps {
   id: string;
   name: string;
@@ -74,6 +68,18 @@ export interface AreaProps {
   selected: boolean;
   /** Bounding-box size, so a click picks the smallest area under it. */
   size: number;
+}
+
+/** Where you are, as shown on the map. */
+export interface MePosition {
+  lat: number;
+  lng: number;
+  /** Metres (0: exact, e.g. a simulated location). */
+  accuracy: number;
+  team: Team;
+  /** Your trail's width in pixels: the square around you that your next step colours. */
+  width: number;
+  drawing: boolean;
 }
 
 async function loadStyle(): Promise<string | StyleSpecification> {
@@ -87,9 +93,21 @@ async function loadStyle(): Promise<string | StyleSpecification> {
     if (!r.ok) throw new Error(String(r.status));
     return (await r.json()) as StyleSpecification;
   } catch {
-    console.warn('[colorland] basemap style unavailable, using blank canvas');
+    console.warn('[colorland] basemap style unavailable, using blank map');
     return BLANK_STYLE;
   }
+}
+
+/** A circle of `meters` around a point, as a polygon (for the accuracy of your position). */
+function circle(lng: number, lat: number, meters: number, steps = 40): GeoJSON.Polygon {
+  const ring: [number, number][] = [];
+  const dLat = meters / 111_320;
+  const dLng = dLat / Math.max(0.01, Math.cos((lat * Math.PI) / 180));
+  for (let i = 0; i <= steps; i++) {
+    const a = (i / steps) * 2 * Math.PI;
+    ring.push([lng + dLng * Math.cos(a), lat + dLat * Math.sin(a)]);
+  }
+  return { type: 'Polygon', coordinates: [ring] };
 }
 
 export class CanvasMap {
@@ -99,32 +117,18 @@ export class CanvasMap {
   private loading = new Map<string, AbortController>();
   private visible: string[] = [];
   private renderQueued = false;
-  private reach: Cell | null = null;
-  private color = '#111111';
+  private me: MePosition | null = null;
   private overviewVersion = Date.now();
   private pendingOverview = false;
   private ready = false;
   private destroyed = false;
-  private flashTimer = 0;
-  /** Your reach (cells either side of yours), which grows with your level. */
-  private radius = LEVELS[0].reach;
-  private draft: { x: number; y: number; color: string }[] = [];
-  private tool: Tool = 'paint';
 
   constructor(
     private container: HTMLElement,
     private cfg: ServerConfig,
     private ev: CanvasMapEvents,
-    private canvas: CanvasId,
   ) {
     this.level = cfg.gridLevel;
-  }
-
-  /** Your reach changed (a new level): the square around you is redrawn at its new size. */
-  setRadius(radius: number) {
-    if (radius === this.radius) return;
-    this.radius = radius;
-    this.setReach(this.reach);
   }
 
   /** Drop all loaded pixels and fetch the visible ones again (after a reconnect). */
@@ -135,23 +139,6 @@ export class CanvasMap {
     this.heatArea = null;
     this.visible = [];
     if (!this.ready) return;
-    this.bumpOverview();
-    (this.map.getSource('overview') as RasterTileSource).setTiles([this.tileUrl()]);
-    this.queueRender();
-    this.updateViewport();
-  }
-
-  /** Switch between the free-draw and competition canvases. */
-  setCanvas(canvas: CanvasId) {
-    if (canvas === this.canvas) return;
-    this.canvas = canvas;
-    for (const c of this.loading.values()) c.abort();
-    this.loading.clear();
-    this.chunks.clear();
-    this.heatArea = null;
-    this.visible = [];
-    if (!this.ready) return;
-    (this.map.getSource('heat') as GeoJSONSource).setData(fc());
     this.bumpOverview();
     (this.map.getSource('overview') as RasterTileSource).setTiles([this.tileUrl()]);
     this.queueRender();
@@ -194,12 +181,20 @@ export class CanvasMap {
       }, 400);
     });
     this.map.on('zoom', () => this.ev.onZoom(this.map.getZoom()));
-    this.bindGestures();
+    // Dragging the map (not zooming it) stops it following you.
+    this.map.on('dragstart', () => this.ev.onUserMove?.());
+    this.map.on('click', (e) => {
+      const area = this.areaAt(e.point);
+      if (area && this.ev.onAreaClick) return this.ev.onAreaClick(area);
+      this.ev.onCellClick(lngLatToCell(e.lngLat.lng, e.lngLat.lat, this.level), this.map.getZoom());
+    });
+    this.map.on('mousemove', (e) => {
+      this.map.getCanvas().style.cursor = this.hasAreas && this.areaAt(e.point) ? 'pointer' : '';
+    });
     this.updateViewport();
     this.ev.onZoom(this.map.getZoom());
-    this.setReach(this.reach);
-    this.setDraft(this.draft);
-    if (this.pendingFly) this.flyToCell(...this.pendingFly);
+    this.setMe(this.me);
+    if (this.pendingFly) this.flyTo(...this.pendingFly);
     this.pendingFly = null;
   }
 
@@ -214,10 +209,10 @@ export class CanvasMap {
       paint: {
         'fill-color': '#ffffff',
         'fill-antialias': false,
-        'fill-opacity': ['interpolate', ['linear'], ['zoom'], 3, 0.05, 12, 0.3, 16, 0.5, 19, 0.58],
+        'fill-opacity': ['interpolate', ['linear'], ['zoom'], 3, 0.05, 12, 0.3, 16, 0.45, 19, 0.5],
       },
     });
-    // Under the overview tiles: where the pixel art is big enough to see, it draws over the glow.
+    // Under the overview tiles: where the pixels are big enough to see, they draw over the glow.
     m.addSource('heat', { type: 'geojson', data: fc() });
     m.addLayer({
       id: 'heat',
@@ -225,7 +220,7 @@ export class CanvasMap {
       source: 'heat',
       maxzoom: HEAT_MAX_ZOOM,
       paint: {
-        // n = painted pixels in the block (blocks are ~10 screen px, so they hold more when zoomed
+        // n = drawn pixels in the block (blocks are ~10 screen px, so they hold more when zoomed
         // out). Weighted by log n: a lone pixel is a soft yellow glow, a few dozen go orange-red,
         // only hundreds go purple.
         'heatmap-weight': ['interpolate', ['linear'], ['ln', ['get', 'n']], 0, 0.3, Math.log(1000), 1.35],
@@ -242,8 +237,7 @@ export class CanvasMap {
         ],
       },
     });
-    // Areas of the open leaderboard: filled with the winning team's colour on the competition
-    // canvas (nearly invisible otherwise, but still there to be clicked).
+    // Areas of the open leaderboard, filled with the colour of the team holding the most there.
     m.addSource('areas', { type: 'geojson', data: fc() });
     m.addLayer({
       id: 'areas-fill',
@@ -309,99 +303,47 @@ export class CanvasMap {
       layout: { visibility: 'none' },
       paint: { 'fill-color': ['get', 'c'], 'fill-antialias': false },
     });
-    // Your draft (Free draw): pixels not painted yet, each with a dashed outline.
-    m.addSource('draft', { type: 'geojson', data: fc(), buffer: 0, tolerance: 0 });
-    // Pixels to be erased: a white veil with a cross over them.
+    // You: how precise your location is, the square your next step colours, and a dot.
+    m.addSource('me', { type: 'geojson', data: fc() });
     m.addLayer({
-      id: 'draft-fill',
+      id: 'me-accuracy',
       type: 'fill',
-      source: 'draft',
-      paint: { 'fill-color': ['get', 'c'], 'fill-opacity': ['case', ['get', 'erase'], 0.72, 1], 'fill-antialias': false },
+      source: 'me',
+      filter: ['==', ['get', 'k'], 'accuracy'],
+      paint: { 'fill-color': ['get', 'c'], 'fill-opacity': 0.12 },
     });
     m.addLayer({
-      id: 'draft-erase-x',
+      id: 'me-brush-halo',
       type: 'line',
-      source: 'draft',
-      filter: ['==', ['get', 'k'], 'x'],
-      minzoom: PAINT_MIN_ZOOM,
-      layout: { 'line-cap': 'round' },
-      paint: {
-        'line-color': '#111111',
-        'line-opacity': 0.6,
-        'line-width': ['interpolate', ['linear'], ['zoom'], PAINT_MIN_ZOOM, 1.5, 18, 2, 20, 3],
-      },
+      source: 'me',
+      filter: ['==', ['get', 'k'], 'brush'],
+      minzoom: BRUSH_MIN_ZOOM,
+      paint: { 'line-color': '#ffffff', 'line-width': 5 },
     });
-    // Black dashes over a solid white line: bold, and visible on any colour (light or dark).
-    const draftLineWidth = ['interpolate', ['linear'], ['zoom'], PAINT_MIN_ZOOM, 2, 18, 3, 20, 4] as ExpressionSpecification;
     m.addLayer({
-      id: 'draft-line-under',
+      id: 'me-brush',
       type: 'line',
-      source: 'draft',
-      filter: ['!=', ['get', 'k'], 'x'],
-      minzoom: PAINT_MIN_ZOOM,
-      paint: { 'line-color': '#ffffff', 'line-width': draftLineWidth },
+      source: 'me',
+      filter: ['==', ['get', 'k'], 'brush'],
+      minzoom: BRUSH_MIN_ZOOM,
+      paint: { 'line-color': '#111111', 'line-width': 2, 'line-dasharray': ['case', ['get', 'drawing'], ['literal', [1, 0]], ['literal', [2, 1.5]]] },
     });
+    // A dark ring around the dot, so it stands out on your own team's colour too.
     m.addLayer({
-      id: 'draft-line',
-      type: 'line',
-      source: 'draft',
-      filter: ['!=', ['get', 'k'], 'x'],
-      minzoom: PAINT_MIN_ZOOM,
-      paint: { 'line-color': '#111111', 'line-width': draftLineWidth, 'line-dasharray': [1.6, 1.6] },
-    });
-    m.addSource('reach', { type: 'geojson', data: fc() });
-    m.addLayer({
-      id: 'reach-inner',
-      type: 'line',
-      source: 'reach',
-      filter: ['==', ['get', 'k'], 'cell'],
-      minzoom: 15,
-      paint: { 'line-color': '#111111', 'line-opacity': 0.25, 'line-width': 1 },
-    });
-    m.addSource('hover', { type: 'geojson', data: fc() });
-    m.addLayer({
-      id: 'hover-fill',
-      type: 'fill',
-      source: 'hover',
-      paint: { 'fill-color': ['get', 'c'], 'fill-opacity': 0.55, 'fill-antialias': false },
-    });
-    m.addLayer({
-      id: 'reach-outline-halo',
-      type: 'line',
-      source: 'reach',
-      filter: ['==', ['get', 'k'], 'area'],
-      paint: { 'line-color': '#ffffff', 'line-width': 6 },
-    });
-    m.addLayer({
-      id: 'reach-outline',
-      type: 'line',
-      source: 'reach',
-      filter: ['==', ['get', 'k'], 'area'],
-      paint: { 'line-color': '#111111', 'line-width': 2.5 },
-    });
-    m.addLayer({
-      id: 'hover-line',
-      type: 'line',
-      source: 'hover',
-      paint: { 'line-color': '#111111', 'line-width': 2 },
-    });
-    m.addSource('flash', { type: 'geojson', data: fc() });
-    m.addLayer({
-      id: 'flash',
-      type: 'line',
-      source: 'flash',
-      paint: { 'line-color': '#ffffff', 'line-width': 4, 'line-opacity': 0 },
-    });
-    // Marker for your area when zoomed out (the 3×3 block is too small to see).
-    m.addLayer({
-      id: 'reach-marker',
+      id: 'me-dot-halo',
       type: 'circle',
-      source: 'reach',
-      filter: ['==', ['get', 'k'], 'center'],
-      maxzoom: 15,
+      source: 'me',
+      filter: ['==', ['get', 'k'], 'dot'],
+      paint: { 'circle-radius': ['case', ['get', 'drawing'], 13.5, 11.5], 'circle-color': '#111111', 'circle-opacity': 0.55, 'circle-blur': 0.15 },
+    });
+    m.addLayer({
+      id: 'me-dot',
+      type: 'circle',
+      source: 'me',
+      filter: ['==', ['get', 'k'], 'dot'],
       paint: {
-        'circle-radius': 7,
-        'circle-color': '#111111',
+        'circle-radius': ['case', ['get', 'drawing'], 9, 7],
+        'circle-color': ['get', 'c'],
         'circle-stroke-color': '#ffffff',
         'circle-stroke-width': 3,
       },
@@ -409,7 +351,7 @@ export class CanvasMap {
   }
 
   private tileUrl() {
-    return `${location.origin}/tiles/${this.canvas}/{z}/{x}/{y}.png?v=${this.overviewVersion}`;
+    return `${location.origin}/tiles/{z}/{x}/{y}.png?v=${this.overviewVersion}`;
   }
 
   /** A fresh cache-busting value: never reused, even across server restarts or page loads. */
@@ -418,8 +360,7 @@ export class CanvasMap {
   }
 
   /** The server tells us when overview tiles changed; reload only while they're on screen. */
-  refreshOverview(canvas: CanvasId) {
-    if (canvas !== this.canvas) return;
+  refreshOverview() {
     if (this.ready && this.map.getZoom() < HEAT_MAX_ZOOM) this.updateHeat(true);
     else this.heatArea = null; // reload when zooming back out
     this.pendingOverview = true;
@@ -434,7 +375,7 @@ export class CanvasMap {
   }
 
   // ---------- heat map ----------
-  private heatArea: { canvas: CanvasId; level: number; x0: number; y0: number; x1: number; y1: number } | null = null;
+  private heatArea: { level: number; x0: number; y0: number; x1: number; y1: number } | null = null;
   private heatCtrl: AbortController | null = null;
 
   /** Loads pixel counts for the view (plus a screen of margin) at a block size that suits the zoom. */
@@ -450,22 +391,19 @@ export class CanvasMap {
     const nw = lngLatToCell(b.getWest(), b.getNorth(), this.level);
     const se = lngLatToCell(b.getEast(), b.getSouth(), this.level);
     const a = this.heatArea;
-    if (
-      !force && a && a.canvas === this.canvas && a.level === level &&
-      clamp(nw.x) >= a.x0 && clamp(nw.y) >= a.y0 && clamp(se.x) <= a.x1 && clamp(se.y) <= a.y1
-    ) {
+    if (!force && a && a.level === level && clamp(nw.x) >= a.x0 && clamp(nw.y) >= a.y0 && clamp(se.x) <= a.x1 && clamp(se.y) <= a.y1) {
       return;
     }
     const w = se.x - nw.x;
     const h = se.y - nw.y;
-    const area = { canvas: this.canvas, level, x0: clamp(nw.x - w), y0: clamp(nw.y - h), x1: clamp(se.x + w), y1: clamp(se.y + h) };
+    const area = { level, x0: clamp(nw.x - w), y0: clamp(nw.y - h), x1: clamp(se.x + w), y1: clamp(se.y + h) };
     this.heatArea = area;
     this.heatCtrl?.abort();
     const ctrl = new AbortController();
     this.heatCtrl = ctrl;
-    api.heat(area.canvas, level, area, ctrl.signal).then(
+    api.heat(level, area, ctrl.signal).then(
       ({ cells }) => {
-        if (ctrl.signal.aborted || area.canvas !== this.canvas || !this.ready) return;
+        if (ctrl.signal.aborted || !this.ready) return;
         const features: GeoJSON.Feature[] = [];
         for (let i = 0; i < cells.length; i += 3) {
           features.push({
@@ -526,13 +464,12 @@ export class CanvasMap {
   private async loadChunk(key: string) {
     const [cx, cy] = key.split(':').map(Number);
     const ctrl = new AbortController();
-    const canvas = this.canvas;
     this.loading.set(key, ctrl);
     const store = new Map<number, PixelDTO>();
     this.chunks.set(key, store); // live updates arriving meanwhile are kept
     try {
-      const { pixels } = await api.chunk(canvas, cx, cy, ctrl.signal);
-      if (this.loading.get(key) !== ctrl || canvas !== this.canvas) return;
+      const { pixels } = await api.chunk(cx, cy, ctrl.signal);
+      if (this.loading.get(key) !== ctrl) return;
       for (const p of pixels) {
         const i = this.localIndex(p.x, p.y);
         const cur = store.get(i);
@@ -554,31 +491,22 @@ export class CanvasMap {
     return this.chunks.get(chunkKey(Math.floor(x / CHUNK_SIZE), Math.floor(y / CHUNK_SIZE)));
   }
 
-  /** Apply a pixel from the server (or an optimistic local edit). Newest timestamp wins. */
-  applyPixel(p: PixelDTO, force = false) {
-    const store = this.chunkFor(p.x, p.y);
-    if (!store) return;
-    const i = this.localIndex(p.x, p.y);
-    const cur = store.get(i);
-    if (!force && cur && cur.t > p.t) return;
-    store.set(i, p);
+  /** Pixels from the server. The newest change to a pixel wins. */
+  applyPixels(pixels: PixelDTO[]) {
+    for (const p of pixels) {
+      const store = this.chunkFor(p.x, p.y);
+      if (!store) continue;
+      const i = this.localIndex(p.x, p.y);
+      const cur = store.get(i);
+      if (cur && cur.t > p.t) continue;
+      store.set(i, p);
+    }
     this.queueRender();
   }
 
-  /** Revert an optimistic edit. */
-  restorePixel(x: number, y: number, prev: PixelDTO | undefined) {
-    const store = this.chunkFor(x, y);
-    if (!store) return;
-    const i = this.localIndex(x, y);
-    if (prev) store.set(i, prev);
-    else store.delete(i);
-    this.queueRender();
-  }
-
-  /** The pixel at a cell, if painted (an erased one is kept only to order updates, as ERASED). */
+  /** The pixel at a cell, if anyone has drawn it (and it is loaded). */
   getPixel(x: number, y: number): PixelDTO | undefined {
-    const p = this.chunkFor(x, y)?.get(this.localIndex(x, y));
-    return p && p.color !== ERASED ? p : undefined;
+    return this.chunkFor(x, y)?.get(this.localIndex(x, y));
   }
 
   private queueRender() {
@@ -592,10 +520,9 @@ export class CanvasMap {
         const store = this.chunks.get(k);
         if (!store) continue;
         for (const p of store.values()) {
-          if (p.color === ERASED) continue;
           features.push({
             type: 'Feature',
-            properties: { c: colorToHex(p.color) },
+            properties: { c: TEAM_HEX[p.team] ?? '#888888' },
             geometry: { type: 'Polygon', coordinates: [cellRing(p.x, p.y, this.level)] },
           });
         }
@@ -604,7 +531,7 @@ export class CanvasMap {
     });
   }
 
-  // ---------- grid, reach, hover, feedback ----------
+  // ---------- grid, you ----------
   private updateGrid(z: number) {
     const src = this.map.getSource('grid') as GeoJSONSource;
     if (z < GRID_MIN_ZOOM) return src.setData(fc());
@@ -626,285 +553,48 @@ export class CanvasMap {
     src.setData(fc([{ type: 'Feature', properties: {}, geometry: { type: 'MultiLineString', coordinates: lines } }]));
   }
 
-  setReach(cell: Cell | null) {
-    this.reach = cell;
+  /** Shows where you are (null: hidden). */
+  setMe(me: MePosition | null) {
+    this.me = me;
     if (!this.ready) return;
     const features: GeoJSON.Feature[] = [];
-    if (cell) {
+    if (me) {
+      const c = TEAM_HEX[me.team];
+      const props = { c, drawing: me.drawing };
+      if (me.accuracy > 8) features.push({ type: 'Feature', properties: { ...props, k: 'accuracy' }, geometry: circle(me.lng, me.lat, me.accuracy) });
+      const cell = lngLatToCell(me.lng, me.lat, this.level);
+      const corner = brushCells(cell, me.width)[0];
       features.push({
         type: 'Feature',
-        properties: { k: 'area' },
-        geometry: {
-          type: 'Polygon',
-          coordinates: [cellRing(cell.x - this.radius, cell.y - this.radius, this.level, 2 * this.radius + 1, 2 * this.radius + 1)],
-        },
+        properties: { ...props, k: 'brush' },
+        geometry: { type: 'Polygon', coordinates: [cellRing(corner.x, corner.y, this.level, me.width, me.width)] },
       });
-      for (let dy = -this.radius; dy <= this.radius; dy++)
-        for (let dx = -this.radius; dx <= this.radius; dx++)
-          features.push({
-            type: 'Feature',
-            properties: { k: 'cell' },
-            geometry: { type: 'Polygon', coordinates: [cellRing(cell.x + dx, cell.y + dy, this.level)] },
-          });
-      features.push({
-        type: 'Feature',
-        properties: { k: 'center' },
-        geometry: { type: 'Point', coordinates: gridToLngLat(cell.x + 0.5, cell.y + 0.5, this.level) },
-      });
+      features.push({ type: 'Feature', properties: { ...props, k: 'dot' }, geometry: { type: 'Point', coordinates: [me.lng, me.lat] } });
     }
-    (this.map.getSource('reach') as GeoJSONSource).setData(fc(features));
+    (this.map.getSource('me') as GeoJSONSource).setData(fc(features));
   }
 
-  /** Shows a draft over the canvas (an empty list hides it). */
-  setDraft(pixels: { x: number; y: number; color: string }[]) {
-    this.draft = pixels;
+  /** Keeps you in the middle of the map (while drawing), without changing the zoom. */
+  follow(lng: number, lat: number) {
     if (!this.ready) return;
-    const features: GeoJSON.Feature[] = [];
-    for (const p of pixels) {
-      const erase = p.color === ERASE;
-      features.push({
-        type: 'Feature',
-        properties: { c: erase ? '#ffffff' : p.color, erase, k: 'cell' },
-        geometry: { type: 'Polygon', coordinates: [cellRing(p.x, p.y, this.level)] },
-      });
-      if (!erase) continue;
-      const at = (fx: number, fy: number) => gridToLngLat(p.x + fx, p.y + fy, this.level);
-      for (const line of [[at(0.28, 0.28), at(0.72, 0.72)], [at(0.72, 0.28), at(0.28, 0.72)]]) {
-        features.push({ type: 'Feature', properties: { k: 'x', erase }, geometry: { type: 'LineString', coordinates: line } });
-      }
-    }
-    (this.map.getSource('draft') as GeoJSONSource).setData(fc(features));
+    this.map.easeTo({ center: [lng, lat], duration: 600 });
   }
 
-  setColor(hex: string) {
-    this.color = hex;
-  }
+  private pendingFly: [number, number, number] | null = null;
 
-  /** Free draw's tool (Competition always paints). The eyedropper picks instead of painting. */
-  setTool(tool: Tool) {
-    this.tool = tool;
-    this.gesture = null;
-    this.hoverKey = '';
-    if (this.ready) (this.map.getSource('hover') as GeoJSONSource).setData(fc());
-  }
-
-  private hoverKey = '';
-  private updateHover(cell: Cell | null) {
-    if (!this.ready) return;
-    // The eyedropper outlines any pixel close enough to see; painting and erasing, those you can reach.
-    const picking = this.tool === 'pick';
-    const ok = picking ? !!cell && this.map.getZoom() >= LIVE_MIN_ZOOM : this.paintable(cell);
-    const fill = picking ? 'rgba(0,0,0,0)' : this.tool === 'erase' ? '#ffffff' : this.color;
-    const key = ok ? `${cell!.x}:${cell!.y}:${fill}` : '';
-    this.map.getCanvas().style.cursor = picking ? 'crosshair' : ok ? 'pointer' : '';
-    if (key === this.hoverKey) return;
-    this.hoverKey = key;
-    (this.map.getSource('hover') as GeoJSONSource).setData(
-      ok
-        ? fc([{ type: 'Feature', properties: { c: fill }, geometry: { type: 'Polygon', coordinates: [cellRing(cell!.x, cell!.y, this.level)] } }])
-        : fc(),
-    );
-  }
-
-  /** Brief white outline pulse confirming a successful edit. */
-  flash(cell: Cell) {
-    if (!this.ready) return;
-    (this.map.getSource('flash') as GeoJSONSource).setData(
-      fc([{ type: 'Feature', properties: {}, geometry: { type: 'Polygon', coordinates: [cellRing(cell.x, cell.y, this.level)] } }]),
-    );
-    this.hoverKey = '';
-    (this.map.getSource('hover') as GeoJSONSource).setData(fc());
-    cancelAnimationFrame(this.flashTimer);
-    const start = performance.now();
-    const tick = (now: number) => {
-      const k = Math.max(0, Math.min(1, (now - start) / 450));
-      this.map.setPaintProperty('flash', 'line-opacity', 1 - k);
-      this.map.setPaintProperty('flash', 'line-width', 2 + 6 * k);
-      if (k < 1) this.flashTimer = requestAnimationFrame(tick);
-    };
-    this.flashTimer = requestAnimationFrame(tick);
-  }
-
-  // ---------- painting gestures and zoom taps ----------
-  //
-  // A press inside your reach paints, and dragging from there paints every cell it crosses (the map
-  // does not move). Pressing anywhere else moves the map as usual; two fingers always pinch/move.
-  // Double-click / double-tap zooms in only until your square fills most of the screen, and never
-  // when the taps land on pixels you can paint (tapping fast to paint used to zoom in).
-  private gesture: { last: Cell; pending: Cell | null } | null = null;
-  private stroke = 0;
-  private touchStart: { t: number; x: number; y: number; moved: boolean } | null = null;
-  private lastTap: { t: number; x: number; y: number } | null = null;
-  private lastTouchAt = 0;
-  private replaying = false;
-
-  private cellAt(ll: { lng: number; lat: number }) {
-    return lngLatToCell(ll.lng, ll.lat, this.level);
-  }
-
-  private paintable(cell: Cell | null): cell is Cell {
-    return (
-      !!cell && !!this.reach && !this.replaying && this.tool !== 'pick' && this.map.getZoom() >= PAINT_MIN_ZOOM &&
-      Math.abs(cell.x - this.reach.x) <= this.radius && Math.abs(cell.y - this.reach.y) <= this.radius
-    );
-  }
-
-  private endGesture = () => {
-    this.gesture = null;
-  };
-
-  private bindGestures() {
-    const m = this.map;
-    m.doubleClickZoom.disable(); // replaced by zoomStep(), which stops at "square fills the screen"
-
-    m.on('click', (e) => {
-      const cell = this.cellAt(e.lngLat);
-      if (this.tool === 'pick' && !this.replaying && this.ev.onPickCell) return this.ev.onPickCell(cell);
-      if (this.paintable(cell)) return; // already painted when pressed
-      const area = this.areaAt(e.point);
-      if (area && this.ev.onAreaClick) return this.ev.onAreaClick(area);
-      this.ev.onCellClick(cell, m.getZoom());
-    });
-
-    // Mouse
-    m.on('mousedown', (e) => {
-      // Phones follow a tap with emulated mouse events; the touch handlers below already dealt with it.
-      if (e.originalEvent.button !== 0 || Date.now() - this.lastTouchAt < 800) return;
-      const cell = this.cellAt(e.lngLat);
-      if (!this.paintable(cell)) return;
-      e.preventDefault(); // this drag paints instead of moving the map
-      this.gesture = { last: cell, pending: null };
-      this.ev.onPaintCell(cell, false, ++this.stroke);
-    });
-    m.on('mousemove', (e) => {
-      const cell = this.cellAt(e.lngLat);
-      if (this.gesture) this.dragTo(cell);
-      this.updateHover(cell);
-      // Areas can be clicked (outside your square, where a click paints).
-      const pointer = this.hasAreas && this.tool !== 'pick' && !this.paintable(cell) && !!this.areaAt(e.point);
-      if (pointer) m.getCanvas().style.cursor = 'pointer';
-    });
-    m.on('mouseout', () => this.updateHover(null));
-    window.addEventListener('mouseup', this.endGesture);
-    m.on('dblclick', (e) => {
-      if (Date.now() - this.lastTouchAt < 1000) return; // touch double-taps are handled below
-      if (this.paintable(this.cellAt(e.lngLat))) return;
-      this.zoomStep(e.lngLat);
-    });
-
-    // Touch
-    m.on('touchstart', (e) => {
-      this.lastTouchAt = Date.now();
-      if (e.points.length !== 1) {
-        // A second finger: this is a pinch, not painting (nothing was painted yet on touch-down).
-        this.gesture = null;
-        this.touchStart = null;
-        return;
-      }
-      this.touchStart = { t: Date.now(), x: e.point.x, y: e.point.y, moved: false };
-      const cell = this.cellAt(e.lngLat);
-      if (!this.paintable(cell)) return;
-      e.preventDefault(); // no panning, no double-tap zoom: this touch paints
-      this.gesture = { last: cell, pending: cell };
-      this.stroke++;
-    });
-    m.on('touchmove', (e) => {
-      if (e.points.length !== 1) return;
-      const s = this.touchStart;
-      if (s && Math.hypot(e.point.x - s.x, e.point.y - s.y) > 10) s.moved = true;
-      if (this.gesture) this.dragTo(this.cellAt(e.lngLat));
-    });
-    m.on('touchend', (e) => {
-      this.lastTouchAt = Date.now();
-      const g = this.gesture;
-      this.gesture = null;
-      // No emulated mouse events or click afterwards: the touch already painted. (After a drag the
-      // browser sends none anyway, and marks the event uncancelable.)
-      if (g && e.originalEvent.cancelable) e.originalEvent.preventDefault();
-      if (g?.pending) this.ev.onPaintCell(g.pending, false, this.stroke); // a tap on a pixel
-      const s = this.touchStart;
-      this.touchStart = null;
-      if (g || !s || s.moved || Date.now() - s.t > 300 || e.originalEvent.touches.length > 0) {
-        this.lastTap = null;
-        return;
-      }
-      // A quick tap somewhere you cannot paint: two in a row zoom in.
-      const now = Date.now();
-      const last = this.lastTap;
-      if (last && now - last.t < 350 && Math.hypot(s.x - last.x, s.y - last.y) < 40) {
-        this.lastTap = null;
-        // Skip the emulated mouse events (they would stop the zoom), and start it once the map has
-        // finished handling this touch.
-        if (e.originalEvent.cancelable) e.originalEvent.preventDefault();
-        const around = m.unproject([s.x, s.y]);
-        setTimeout(() => this.zoomStep(around), 0);
-      } else {
-        this.lastTap = { t: now, x: s.x, y: s.y };
-      }
-    });
-    m.on('touchcancel', () => {
-      this.gesture = null;
-      this.touchStart = null;
-    });
-  }
-
-  /** Paints every cell on the straight line from the last painted cell to this one. */
-  private dragTo(cell: Cell) {
-    const g = this.gesture!;
-    if (cell.x === g.last.x && cell.y === g.last.y) return;
-    if (g.pending) {
-      this.ev.onPaintCell(g.pending, true, this.stroke);
-      g.pending = null;
-    }
-    const dx = cell.x - g.last.x;
-    const dy = cell.y - g.last.y;
-    const steps = Math.max(Math.abs(dx), Math.abs(dy));
-    for (let i = 1; i <= steps; i++) {
-      const c = { x: g.last.x + Math.round((dx * i) / steps), y: g.last.y + Math.round((dy * i) / steps) };
-      if (this.paintable(c)) this.ev.onPaintCell(c, true, this.stroke);
-    }
-    g.last = cell;
-  }
-
-  /** Zoom at which your painting square fills most of the screen. */
-  fillZoom() {
-    const rect = this.container.getBoundingClientRect();
-    const fit = (0.85 * Math.min(rect.width, rect.height - 200)) / (2 * this.radius + 1); // px per cell
-    return Math.min(this.level - 1.5, this.level - 9 + Math.log2(Math.max(1, fit)));
-  }
-
-  /** One double-click/double-tap zoom step, stopping once your square fills most of the screen. */
-  private zoomStep(around: { lng: number; lat: number }) {
-    const z = this.map.getZoom();
-    const limit = this.reach ? this.fillZoom() : this.map.getMaxZoom();
-    const target = Math.min(z + 1, limit);
-    if (target <= z + 0.05) return;
-    this.map.easeTo({ zoom: target, around: [around.lng, around.lat], duration: 300 });
-  }
-
-  private pendingFly: [Cell, number] | null = null;
-
-  /** Zoom at which your whole reach area fits comfortably on screen. */
+  /** The zoom the map shows you at. */
   homeZoom() {
-    const rect = this.container.getBoundingClientRect();
-    const fit = (0.62 * Math.min(rect.width, rect.height - 200)) / (2 * this.radius + 1); // px per cell
-    // MapLibre: a level-L cell is 512·2^(z-L) px wide.
-    return Math.max(PAINT_MIN_ZOOM + 0.5, Math.min(this.level - 2.5, this.level - 9 + Math.log2(fit)));
+    return Math.min(this.level - 2.5, HOME_ZOOM);
   }
 
-  flyToCell(cell: Cell, zoom = 19) {
+  flyTo(lng: number, lat: number, zoom = this.homeZoom()) {
     if (!this.ready) {
-      this.pendingFly = [cell, zoom]; // performed once the map has loaded
+      this.pendingFly = [lng, lat, zoom]; // performed once the map has loaded
       return;
     }
     const target = Math.max(zoom, Math.min(this.map.getZoom(), this.level - 1.5));
-    if (target - this.map.getZoom() > 1.5) this.prepareFlyIn(cell);
-    this.map.flyTo({
-      center: gridToLngLat(cell.x + 0.5, cell.y + 0.5, this.level),
-      zoom: target,
-      speed: 1.6,
-      essential: true,
-    });
+    if (target - this.map.getZoom() > 1.5) this.prepareFlyIn(lngLatToCell(lng, lat, this.level));
+    this.map.flyTo({ center: [lng, lat], zoom: target, speed: 1.6, essential: true });
   }
 
   /** Chunks around the destination of a fly-in, shown while flying (null otherwise). */
@@ -912,7 +602,7 @@ export class CanvasMap {
 
   /**
    * While flying in, the map stretches zoomed-out overview tiles until sharper ones load, so one
-   * painted pixel can briefly look kilometres wide. So the overview is hidden during the flight,
+   * drawn pixel can briefly look kilometres wide. So the overview is hidden during the flight,
    * and instead the real pixels around the destination are loaded up front and drawn at their true
    * size as soon as they are big enough to see.
    */
@@ -1004,7 +694,6 @@ export class CanvasMap {
   startReplay(edits: EditTuple[]) {
     if (!this.ready) return;
     this.replayEdits = edits;
-    this.replaying = true;
     this.replayState.clear();
     this.replayShown = 0;
     for (const id of ['pixels', 'overview', 'heat']) this.map.setLayoutProperty(id, 'visibility', 'none');
@@ -1013,7 +702,7 @@ export class CanvasMap {
   }
 
   /**
-   * Show the canvas as it was after the first `count` edits. Redraws are spaced out (about 20 a
+   * Show the map as it was after the first `count` changes. Redraws are spaced out (about 20 a
    * second, fewer for very busy areas) so long replays stay smooth on phones.
    */
   showReplay(count: number) {
@@ -1035,10 +724,6 @@ export class CanvasMap {
     }
     for (let i = this.replayShown; i < count; i++) {
       const [x, y, color] = this.replayEdits[i];
-      if (color === ERASED) {
-        this.replayState.delete(y * 2 ** this.level + x);
-        continue;
-      }
       this.replayState.set(y * 2 ** this.level + x, {
         type: 'Feature',
         properties: { c: colorToHex(color) },
@@ -1058,7 +743,6 @@ export class CanvasMap {
     this.map.setLayoutProperty('replay', 'visibility', 'none');
     (this.map.getSource('replay') as GeoJSONSource).setData(fc());
     this.replayEdits = [];
-    this.replaying = false;
     this.replayState.clear();
   }
 
@@ -1069,7 +753,6 @@ export class CanvasMap {
 
   destroy() {
     this.destroyed = true;
-    window.removeEventListener('mouseup', this.endGesture);
     for (const c of this.loading.values()) c.abort();
     this.map?.remove();
   }

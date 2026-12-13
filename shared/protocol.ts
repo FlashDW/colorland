@@ -1,51 +1,32 @@
 import type { Counts } from './levels.js';
 
-/** The two shared canvases: anything-goes free drawing, and red-vs-blue competition. */
-export type CanvasId = 'free' | 'battle';
-export const CANVASES: CanvasId[] = ['free', 'battle'];
-export const isCanvasId = (v: unknown): v is CanvasId => v === 'free' || v === 'battle';
+/** The four teams. Every player is on one, picked at random when they make their account. */
+export type Team = 'red' | 'blue' | 'green' | 'yellow';
+export const TEAMS: Team[] = ['red', 'blue', 'green', 'yellow'];
+export const isTeam = (v: unknown): v is Team => TEAMS.includes(v as Team);
+export const TEAM_COLORS: Record<Team, number> = { red: 0xe53935, blue: 0x1e6fe5, green: 0x2e9d48, yellow: 0xf2c200 };
+export const TEAM_NAMES: Record<Team, string> = { red: 'Red', blue: 'Blue', green: 'Green', yellow: 'Yellow' };
+/** A count for every team, all 0. */
+export const noTeams = (): Record<Team, number> => ({ red: 0, blue: 0, green: 0, yellow: 0 });
 
-export type Team = 'red' | 'blue';
-export const TEAM_COLORS: Record<Team, number> = { red: 0xe53935, blue: 0x1e6fe5 };
-export const TEAM_NAMES: Record<Team, string> = { red: 'Red', blue: 'Blue' };
-
-/** A pixel's colour in live updates and the time-lapse when it has been erased (unpainted again). */
-export const ERASED = -1;
-/** The "colour" of an eraser stroke in a Free-draw draft. */
-export const ERASE = 'erase';
-
+/**
+ * A pixel on the map: which team holds it, and since when. Who drew it is never sent to anyone
+ * (the leaderboards count it for them).
+ */
 export interface PixelDTO {
   x: number;
   y: number;
-  /** 0xRRGGBB, or ERASED. */
-  color: number;
-  /** Who painted it; null when they hide their name (or it has been erased). */
-  owner: string | null;
-  team?: Team | null;
+  team: Team;
   t: number;
-}
-
-export interface CanvasStats {
-  owned: number;
-  rank: number;
-}
-
-/** Paint charges on one canvas (see shared/charges.ts). */
-export interface Charges {
-  count: number;
-  max: number;
-  /** One comes back this often (ms). */
-  everyMs: number;
-  /** Until the next one comes back (ms, counted from when this was sent); null when full. */
-  nextInMs: number | null;
 }
 
 export interface PlayerStats {
   username: string;
   team: Team;
-  free: CanvasStats;
-  battle: CanvasStats;
-  /** 1 to 6 (see shared/levels.ts): the higher, the bigger the square you can paint in. */
+  /** Pixels this player holds right now, and their place among everyone. */
+  owned: number;
+  rank: number;
+  /** 1 to 6 (see shared/levels.ts): the higher, the wider the trail you draw. */
   level: number;
   /**
    * What you have done, counted for achievements, from which your XP and level follow (see
@@ -54,10 +35,6 @@ export interface PlayerStats {
   progress?: Counts;
   /** Only present for your own account. */
   hasPassword?: boolean;
-  /** Your paint charges on each canvas. Only present for your own account. */
-  charges?: Record<CanvasId, Charges>;
-  /** Other players see your pixels without your name. Only present for your own account. */
-  hideName?: boolean;
 }
 
 export interface LeaderboardEntry {
@@ -69,7 +46,7 @@ export interface LeaderboardEntry {
 /** Leaderboard areas: your neighbourhood, city, country, or the whole world. */
 export type BoardScope = 'hood' | 'city' | 'country' | 'world';
 export const BOARD_SCOPES: BoardScope[] = ['hood', 'city', 'country', 'world'];
-/** Leaderboard time frames: pixels owned now that were painted in the past day, week, … */
+/** Leaderboard time frames: pixels held now that were drawn in the past day, week, … */
 export type Period = 'day' | 'week' | 'month' | 'year' | 'all';
 export const PERIODS: Period[] = ['day', 'week', 'month', 'year', 'all'];
 export const PERIOD_MS: Record<Period, number> = {
@@ -81,10 +58,9 @@ export const PERIOD_MS: Record<Period, number> = {
 };
 
 export interface Leaderboard {
-  canvas: CanvasId;
   scope: BoardScope;
   period: Period;
-  /** The top players: pixels they own right now (painted within the period). */
+  /** The top players: pixels they hold right now (drawn within the period). */
   entries: LeaderboardEntry[];
   teams: Record<Team, number>;
   /** World, all time: registered players. Otherwise: players with pixels on this board. */
@@ -111,7 +87,6 @@ export type AreaScope = Exclude<BoardScope, 'world'>;
 
 /** The areas of one kind in a map view, for drawing their borders (GET /api/areas). */
 export interface AreaMap {
-  canvas: CanvasId;
   scope: AreaScope;
   period: Period;
   /**
@@ -125,7 +100,7 @@ export interface AreaMap {
     bbox: [number, number, number, number];
     geometry?: GeoJSON.Polygon | GeoJSON.MultiPolygon;
   }[];
-  /** Competition canvas: pixels per team in each area (by id), for colouring it by the winner. */
+  /** Pixels per team in each area (by id), for colouring it by the team that holds the most. */
   scores: Record<string, Record<Team, number>>;
   /** Lookups for this view are still running: ask again shortly. */
   pending?: boolean;
@@ -158,42 +133,22 @@ export interface LocationPayload {
   simulated?: boolean;
 }
 
+/** What one location update drew, while drawing is on. */
+export interface DrawnStep {
+  /** Pixels that turned your team's colour. */
+  painted: number;
+  /** Metres of trail added (0 when this fix started a new stretch, or could not be used). */
+  meters: number;
+  /** Why this fix drew nothing (too fast, too imprecise), to show the player. */
+  note?: string;
+}
+
 export type LocationStatus =
-  | { ok: true; x: number; y: number }
+  | { ok: true; x: number; y: number; drawn?: DrawnStep }
   | { ok: false; reason: string };
 
-export interface PaintRequest {
-  canvas: CanvasId;
-  x: number;
-  y: number;
-  color: string | number;
-}
-
-export type PaintResult =
-  | { ok: true; changed: boolean; pixel: PixelDTO; stats: PlayerStats }
-  | { ok: false; error: string; /** Set when you are out of paint. */ charges?: Charges };
-
-/** One pixel of a draft being painted (colour as '#rrggbb', or ERASE to make it unpainted again). */
-export interface DraftPixel {
-  x: number;
-  y: number;
-  color: string;
-}
-
-/**
- * Answer to 'paintMany' (painting a whole draft). Every pixel goes through the same checks as a
- * single paint, in order: `pixels` are the ones now painted (or already yours in that colour),
- * `changed` how many of them used paint, and `failed` the ones left over and why.
- */
-export type PaintManyResult =
-  | {
-      ok: true;
-      pixels: PixelDTO[];
-      changed: number;
-      failed: { x: number; y: number; error: string }[];
-      stats: PlayerStats;
-    }
-  | { ok: false; error: string };
+/** Answer to 'draw' (start or stop drawing). */
+export type DrawStatus = { ok: true; drawing: boolean } | { ok: false; error: string };
 
 /** One historical edit for time-lapse replay: [x, y, color, time]. */
 export type EditTuple = [number, number, number, number];

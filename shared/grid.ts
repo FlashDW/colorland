@@ -56,9 +56,35 @@ export function cellSizeMeters(lat: number, level: number) {
   return (40075016.686 / cellsPerSide(level)) * Math.cos((lat * Math.PI) / 180);
 }
 
-/** True when `target` is in the (2r+1)×(2r+1) block centred on `center` (r = 5 → 11×11). */
-export function isWithinReach(center: Cell, target: Cell, radius: number) {
-  return Math.abs(center.x - target.x) <= radius && Math.abs(center.y - target.y) <= radius;
+/**
+ * The cells a straight walk from `a` to `b` passes through, both included, each sharing a side
+ * with the one before (no corner-to-corner steps, so a trail has no gaps).
+ */
+export function lineCells(a: Cell, b: Cell): Cell[] {
+  const out: Cell[] = [{ x: a.x, y: a.y }];
+  const dx = Math.abs(b.x - a.x), dy = Math.abs(b.y - a.y);
+  const sx = Math.sign(b.x - a.x), sy = Math.sign(b.y - a.y);
+  let x = a.x, y = a.y, ix = 0, iy = 0;
+  while (ix < dx || iy < dy) {
+    // Step along whichever axis the line crosses into next (x first only when strictly sooner).
+    if ((1 + 2 * ix) * dy < (1 + 2 * iy) * dx) {
+      x += sx;
+      ix++;
+    } else {
+      y += sy;
+      iy++;
+    }
+    out.push({ x, y });
+  }
+  return out;
+}
+
+/** The square of `width` × `width` cells drawn around a cell (for an even width, the extra row and column go right and down). */
+export function brushCells(c: Cell, width: number): Cell[] {
+  const lo = -Math.floor((width - 1) / 2);
+  const out: Cell[] = [];
+  for (let dy = lo; dy < lo + width; dy++) for (let dx = lo; dx < lo + width; dx++) out.push({ x: c.x + dx, y: c.y + dy });
+  return out;
 }
 
 /** Chunks group CHUNK_SIZE × CHUNK_SIZE cells; they are the unit of loading and subscription. */
@@ -80,16 +106,6 @@ export function haversine(lat1: number, lng1: number, lat2: number, lng2: number
     Math.sin(dLat / 2) ** 2 +
     Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
   return 2 * R * Math.asin(Math.sqrt(s));
-}
-
-export const WHITE = 0xffffff;
-
-export function parseColor(input: unknown): number | null {
-  if (typeof input === 'number' && Number.isInteger(input) && input >= 0 && input <= 0xffffff) return input;
-  if (typeof input === 'string' && /^#?[0-9a-fA-F]{6}$/.test(input)) {
-    return parseInt(input.replace('#', ''), 16);
-  }
-  return null;
 }
 
 export const colorToHex = (c: number) => '#' + c.toString(16).padStart(6, '0');

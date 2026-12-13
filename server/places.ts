@@ -159,7 +159,7 @@ export class Places {
     };
   }
 
-  /** The city and country ids of the cell's tile, if it has been looked up (for stamping a paint). */
+  /** The city and country ids of the cell's tile, if it has been looked up (for stamping a drawn pixel). */
   cached(x: number, y: number): PlaceIds | null {
     if (!this.provider) return null;
     const row = this.store.placeTile(this.tileOf(x, y).key);

@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'react';
-import type { BoardScope, CanvasId, Leaderboard, Period, PlayerStats, Team } from '../../shared/protocol';
-import { TEAM_NAMES } from '../../shared/protocol';
+import type { BoardScope, Leaderboard, Period, PlayerStats, Team } from '../../shared/protocol';
+import { TEAMS, TEAM_NAMES } from '../../shared/protocol';
+import { formatDistance } from '../../shared/levels';
 import { api } from './api';
 import { IconClose } from './icons';
 import { AchievementList, LevelCard, levelLine } from './Levels';
 
 const fmt = (n: number) => n.toLocaleString();
-export const CANVAS_NAMES: Record<CanvasId, string> = { free: 'Free draw', battle: 'Competition' };
 
 export function Sheet({ title, subtitle, onClose, children }: { title: string; subtitle?: string; onClose: () => void; children: React.ReactNode }) {
   useEffect(() => {
@@ -32,18 +32,21 @@ export function Sheet({ title, subtitle, onClose, children }: { title: string; s
 
 export const TeamDot = ({ team }: { team: Team }) => <span className={`team-dot ${team}`} aria-label={`Team ${TEAM_NAMES[team]}`} />;
 
+/** The four teams' pixels: a bar split between them, and each team's count (leader first). */
 export function TeamScore({ teams }: { teams: Record<Team, number> }) {
-  const total = teams.red + teams.blue;
-  const red = total ? (teams.red / total) * 100 : 50;
+  const total = TEAMS.reduce((n, t) => n + teams[t], 0);
+  const order = [...TEAMS].sort((a, b) => teams[b] - teams[a]);
   return (
     <div className="team-score">
-      <div className="team-score-labels">
-        <span><TeamDot team="red" /> Red <b>{fmt(teams.red)}</b></span>
-        <span><b>{fmt(teams.blue)}</b> Blue <TeamDot team="blue" /></span>
+      <div className="team-score-bar" aria-hidden>
+        {total ? TEAMS.map((t) => <span key={t} className={t} style={{ width: `${(teams[t] / total) * 100}%` }} />) : <span className="none" />}
       </div>
-      <div className="team-score-bar">
-        <span className="red" style={{ width: `${red}%` }} />
-        <span className="blue" style={{ width: `${100 - red}%` }} />
+      <div className="team-score-labels">
+        {order.map((t) => (
+          <span key={t}>
+            <TeamDot team={t} /> {TEAM_NAMES[t]} <b>{fmt(teams[t])}</b>
+          </span>
+        ))}
       </div>
     </div>
   );
@@ -103,7 +106,6 @@ function AreaLine({ scope, board, state }: { scope: Exclude<BoardScope, 'world'>
 export type BoardState = 'loading' | 'ready' | 'error';
 
 export function LeaderboardPanel({
-  canvas,
   scope,
   onScope,
   period,
@@ -119,12 +121,11 @@ export function LeaderboardPanel({
   mapNote,
   mapStatus,
 }: {
-  canvas: CanvasId;
   scope: BoardScope;
   onScope: (s: BoardScope) => void;
   period: Period;
   onPeriod: (p: Period) => void;
-  /** The board for this canvas, scope and time frame, once loaded. */
+  /** The board for this area and time frame, once loaded. */
   board: Leaderboard | null;
   state: BoardState;
   me: PlayerStats | null;
@@ -148,10 +149,10 @@ export function LeaderboardPanel({
   const players = board
     ? scope === 'world' && period === 'all'
       ? `${fmt(board.players)} ${board.players === 1 ? 'player' : 'players'} on Colorland`
-      : [fmt(board.players), board.players === 1 ? 'player' : 'players', 'painted', scope === 'world' ? '' : 'here', when].filter(Boolean).join(' ')
+      : [fmt(board.players), board.players === 1 ? 'player' : 'players', 'drew', scope === 'world' ? '' : 'here', when].filter(Boolean).join(' ')
     : null;
   return (
-    <Sheet title="Leaderboard" subtitle={CANVAS_NAMES[canvas]} onClose={onClose}>
+    <Sheet title="Leaderboard" subtitle="Who holds the most pixels" onClose={onClose}>
       <div className="tabs scopes" role="tablist" aria-label="Area">
         {SCOPE_TABS.map((t) => (
           <button key={t.id} role="tab" aria-selected={scope === t.id} className={scope === t.id ? 'active' : ''} onClick={() => onScope(t.id)}>
@@ -185,23 +186,23 @@ export function LeaderboardPanel({
           )}
         </div>
       )}
-      {canvas === 'battle' && board && <TeamScore teams={board.teams} />}
+      {board && <TeamScore teams={board.teams} />}
       <p className="muted small">
         {period === 'all'
-          ? 'Pixels each player owns right now (their edit is the latest on that pixel).'
-          : `Pixels each player still owns that they painted ${when}.`}
+          ? 'Pixels each player holds right now: ones they drew that no other team has drawn over since.'
+          : `Pixels each player still holds that they drew ${when}.`}
       </p>
       <ol className={`board${state === 'loading' && board ? ' stale' : ''}`}>
         {!board && state === 'loading' && <li className="empty muted">Loading…</li>}
         {board && rows.length === 0 && (
-          <li className="empty muted">{period === 'all' ? 'No pixels here yet. Be the first.' : `Nobody has painted here ${when}. Be the first.`}</li>
+          <li className="empty muted">{period === 'all' ? 'No pixels here yet. Be the first.' : `Nobody has drawn here ${when}. Be the first.`}</li>
         )}
         {rows.map((r, i) => (
           <li key={r.username} className={r.username === me?.username ? 'me' : ''}>
             <button onClick={() => onOpenPlayer(r.username)}>
               <span className="rank">{ranks[i]}</span>
               <span className="name">
-                {canvas === 'battle' && <TeamDot team={r.team} />}
+                <TeamDot team={r.team} />
                 {r.username}
               </span>
               <span className="value">{fmt(r.value)}</span>
@@ -220,7 +221,7 @@ export function LeaderboardPanel({
       {scope !== 'world' && (
         <p className="muted small map-hint">
           {mapNote ?? `Tap any ${AREA_WORD[scope]} on the map to see its leaderboard.`}
-          {canvas === 'battle' && !mapNote && ' Each is coloured by the team with more pixels there.'}
+          {!mapNote && ' Each is coloured by the team with the most pixels there.'}
         </p>
       )}
       {scope !== 'world' && mapStatus && (
@@ -294,43 +295,6 @@ function PasswordForm({
   );
 }
 
-/** Your privacy setting: hide your name from your pixels. */
-function PrivacySetting({ token, me, onSettings }: { token: string; me: PlayerStats; onSettings: (me: PlayerStats) => void }) {
-  const [saving, setSaving] = useState(false);
-  const [err, setErr] = useState('');
-  const hidden = !!me.hideName;
-  const change = (hideName: boolean) => {
-    setSaving(true);
-    setErr('');
-    api.settings(token, { hideName }).then(
-      (m) => {
-        setSaving(false);
-        onSettings(m);
-      },
-      (e: Error) => {
-        setSaving(false);
-        setErr(e.message);
-      },
-    );
-  };
-  return (
-    <div className="privacy">
-      <label className="switch-row">
-        <span className="switch-text">
-          <b>Hide my name on my pixels</b>
-          <span className="small muted">
-            {hidden
-              ? 'Other players see your pixels, but not who painted them. You still see your name on yours. Leaderboards still list you.'
-              : 'Your pixels show your name to everyone who taps them. Turn this on so they can’t tell which pixels are yours (for example, around your home).'}
-          </span>
-        </span>
-        <input type="checkbox" role="switch" className="switch" checked={hidden} disabled={saving} onChange={(e) => change(e.target.checked)} />
-      </label>
-      {err && <p className="small error-note" role="alert">{err}</p>}
-    </div>
-  );
-}
-
 export function ProfilePanel({
   username,
   me,
@@ -339,7 +303,6 @@ export function ProfilePanel({
   onClose,
   onSignOut,
   onPasswordSet,
-  onSettings,
 }: {
   username: string;
   me: PlayerStats | null;
@@ -348,8 +311,6 @@ export function ProfilePanel({
   onClose: () => void;
   onSignOut: () => void;
   onPasswordSet: () => void;
-  /** Your settings changed (the server's answer). */
-  onSettings: (me: PlayerStats) => void;
 }) {
   const isMe = me?.username === username;
   const [other, setOther] = useState<PlayerStats | null>(null);
@@ -378,18 +339,25 @@ export function ProfilePanel({
             typeof s.level === 'number' && <p className="level-line">{levelLine(s.level)}</p>
           )}
           <div className="stats">
-            {(['free', 'battle'] as const).map((c) => (
-              <div className="stat" key={c}>
-                <span className="stat-value">{fmt(s[c].owned)}</span>
-                <span className="stat-label">Owned · {CANVAS_NAMES[c]}</span>
-                <span className="stat-rank">
-                  {s[c].owned > 0 ? `#${fmt(s[c].rank)}${players ? ` of ${fmt(players)}` : ''}` : 'Not ranked yet'}
-                </span>
+            <div className="stat">
+              <span className="stat-value">{fmt(s.owned)}</span>
+              <span className="stat-label">Pixels held</span>
+              <span className="stat-rank">{s.owned > 0 ? `#${fmt(s.rank)}${players ? ` of ${fmt(players)}` : ''}` : 'Not ranked yet'}</span>
+            </div>
+            {isMe && me?.progress && (
+              <div className="stat">
+                <span className="stat-value">{formatDistance(me.progress.distance)}</span>
+                <span className="stat-label">Walked while drawing</span>
+                <span className="stat-rank">{fmt(me.progress.painted)} pixels drawn</span>
               </div>
-            ))}
+            )}
           </div>
           {isMe && me?.progress && <AchievementList counts={me.progress} />}
-          {isMe && token && me && <PrivacySetting token={token} me={me} onSettings={onSettings} />}
+          {isMe && (
+            <p className="small muted privacy-note">
+              Nobody can see which pixels are yours: the map only shows each pixel's team. Leaderboards list how many you hold.
+            </p>
+          )}
           {isMe && token && (
             <div className="account">
               {pwNote && <p className="small ok-note" role="status">{pwNote}</p>}

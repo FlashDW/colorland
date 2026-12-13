@@ -1,21 +1,11 @@
-import {
-  ACHIEVEMENTS,
-  STATS,
-  STAT_KEYS,
-  chargesOfLevel,
-  hasEarned,
-  levelInfo,
-  reachOf,
-  squareSize,
-  type Achievement,
-  type Counts,
-} from '../../shared/levels';
+import { ACHIEVEMENTS, STATS, STAT_KEYS, hasEarned, levelInfo, trailWidth, type Achievement, type Counts } from '../../shared/levels';
 
 const fmt = (n: number) => n.toLocaleString();
-const square = (reach: number) => `${squareSize(reach)}×${squareSize(reach)}`;
+/** "a 3-pixel trail" */
+export const trailText = (width: number) => `a ${width}-pixel trail`;
 
-/** "Level 3 · 9×9 square", for anyone's profile. */
-export const levelLine = (level: number) => `Level ${level} · ${square(reachOf(level))} square`;
+/** "Level 3 · 3-pixel trail", for anyone's profile. */
+export const levelLine = (level: number) => `Level ${level} · ${trailWidth(level)}-pixel trail`;
 
 /** Your level, XP, and how far it is to the next level. */
 export function LevelCard({ counts }: { counts: Counts }) {
@@ -28,9 +18,7 @@ export function LevelCard({ counts }: { counts: Counts }) {
         <span className="level-badge" aria-hidden>{info.level}</span>
         <span className="level-title">
           <b>Level {info.level}</b>
-          <span className="small muted">
-            A {square(info.reach)} square and {info.charges} drops of paint
-          </span>
+          <span className="small muted">You draw {trailText(info.width)}</span>
         </span>
         <span className="level-xp">{fmt(info.xp)} XP</span>
       </div>
@@ -39,8 +27,8 @@ export function LevelCard({ counts }: { counts: Counts }) {
       </div>
       <p className="small muted level-next">
         {info.next
-          ? `${fmt(info.next.xp - info.xp)} XP to level ${info.next.level}: a ${square(info.next.reach)} square and ${info.next.charges} drops. Earn XP with achievements.`
-          : 'Top level: the biggest square and the most paint there is.'}
+          ? `${fmt(info.next.xp - info.xp)} XP to level ${info.next.level} and ${trailText(info.next.width)}. Earn XP with achievements.`
+          : 'Top level: the widest trail there is.'}
       </p>
     </div>
   );
@@ -72,12 +60,14 @@ export function AchievementList({ counts }: { counts: Counts }) {
                     <span key={a.id} className={hasEarned(a, counts) ? 'on' : ''} title={a.name} />
                   ))}
                 </span>
-                <span className="ach-count">{next ? `${fmt(value)} / ${fmt(next.goal)}` : `${fmt(value)} ✓`}</span>
+                <span className="ach-count">
+                  {next ? `${STATS[stat].show(value)} / ${STATS[stat].show(next.goal)}` : `${STATS[stat].show(value)} ✓`}
+                </span>
               </div>
               {next ? (
                 <p className="small ach-next">
                   <span>
-                    <b>{next.name}</b>: {STATS[stat].goal(fmt(next.goal))}
+                    <b>{next.name}</b>: {STATS[stat].goal(STATS[stat].show(next.goal))}
                   </span>
                   <span className="ach-xp">+{next.xp} XP</span>
                 </p>
@@ -104,12 +94,12 @@ export function celebrationText(fresh: Achievement[], newLevel: number | null): 
   if (newLevel) {
     return {
       title: `Level ${newLevel}!`,
-      text: `Your square is now ${square(reachOf(newLevel))} and you hold ${chargesOfLevel(newLevel)} drops of paint.${fresh.length ? ` ${names}: +${fmt(xp)} XP.` : ''}`,
+      text: `You now draw ${trailText(trailWidth(newLevel))}.${fresh.length ? ` ${names}: +${fmt(xp)} XP.` : ''}`,
     };
   }
   if (fresh.length === 1) {
     const a = fresh[0];
-    return { title: `Achievement: ${a.name}`, text: `${STATS[a.stat].goal(fmt(a.goal))}. +${fmt(a.xp)} XP` };
+    return { title: `Achievement: ${a.name}`, text: `${STATS[a.stat].goal(STATS[a.stat].show(a.goal))}. +${fmt(a.xp)} XP` };
   }
   return { title: `${fresh.length} achievements`, text: `${names}. +${fmt(xp)} XP` };
 }

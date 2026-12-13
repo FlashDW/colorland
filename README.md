@@ -2,81 +2,71 @@
 
 > **Disclaimer:** This project was made using AI. The code was written with Claude Code, Anthropic's AI coding assistant.
 
-One persistent pixel canvas covering the whole planet. Every geographic grid cell is a pixel.
-You can paint the square of pixels around where you're standing — nothing else. It starts at 5×5
-and grows as you level up, up to 15×15 (see Levels below). Each pixel
-you paint uses a drop of paint (a paint charge): you hold 20 on each canvas at first, up to 80 as you
-level up, and one comes back every 30 seconds (the counter at the bottom shows how many you have and
-when the next one arrives).
-Anyone can overwrite anyone, and the latest edit wins.
+A real-world territory game. The whole planet is one map of pixels (each about 13 m across), and
+four teams, **Red**, **Blue**, **Green** and **Yellow**, race to colour it. Everyone is put on a team at
+random when they make their account.
+
+**Drawing.** Press **Start drawing** and go for a walk (or a run, or a bike ride): the streets you
+walk turn your team's colour, pixels other teams drew before you included. Your teammates' pixels
+stay as they are. Press **Stop** when you're done. While you draw, the map follows you, the bar at
+the bottom counts the pixels you have coloured and the distance you've walked, and the screen stays
+on (phones stop reporting your location when the screen goes dark, so keep Colorland open). Some
+rules keep it a walking game:
+
+- moving faster than 25 km/h (a car or a train) draws nothing, and drawing carries on from wherever
+  you are once you slow down;
+- a rough location (worse than ±40 m, e.g. indoors) draws nothing until a precise one comes;
+- after more than two minutes without a location, or a jump of more than 300 m, the trail starts
+  again where you are, with no line across.
+
+Other players never see where you are or which pixels are yours: tapping a pixel shows only its
+team. The leaderboards say how many pixels each player holds.
 
 You don't need an account to look around: close the sign-up window (the × or Esc) and the whole map,
-time-lapse and leaderboards are open, with pixels appearing live as people paint and a tap showing
-who painted a pixel. The **Sign up** button at the top, or **Sign up** / **Log in** at the bottom,
-brings the window back when you want to paint. It stays closed for the rest of that visit.
+time-lapse and leaderboards are open, with pixels appearing live as people draw. The **Sign up**
+button at the top, or **Sign up** / **Log in** at the bottom, brings the window back. It stays closed
+for the rest of that visit.
 
-There are two canvases, switched with the toggle at the top:
+**Levels.** Achievements give XP, and XP raises your level, which makes your trail wider:
 
-- **Free draw** — paint anything, in any colour. You make a draft first, then paint it in one go.
-- **Competition** — every player is randomly put on **Team Red** or **Team Blue** when they join and
-  paints only in their team's colour. Teams fight over territory; painting a pixel that is already
-  your team's colour does nothing.
+| Level | XP | Trail width |
+| --- | --- | --- |
+| 1 | 0 | 1 pixel |
+| 2 | 100 | 2 pixels |
+| 3 | 300 | 3 pixels |
+| 4 | 700 | 4 pixels |
+| 5 | 1,400 | 5 pixels |
+| 6 | 2,400 | 6 pixels |
 
-In **Free draw**, tapping or clicking a pixel inside your square, or dragging across it, puts pixels
-into your **draft**: drawn with a dashed outline, seen only by you, costing no paint, and kept on your
-device until you paint or delete it. The bar above the palette has **Undo** (the last tap or drag;
-Ctrl+Z on a computer), **Delete** (tap twice) and **Paint**, which puts the draft on the map using one
-charge per pixel that changes. Pixels it has no paint for yet, or that are outside your square now,
-stay in the draft for later. In **Competition**, a tap or drag paints straight away.
+Achievements come in tiers for: pixels drawn (10 to 50,000), distance walked while drawing (1 to
+200 km), different days you drew on (2 to 100), different places you drew in (~1 km squares of the
+map, 2 to 50), pixels taken from other teams (25 to 2,500) and the most pixels held at once (100 to
+5,000). Only pixels that actually change count. Your profile shows your level, the XP to the next one
+and every achievement with your progress; a message pops up when you earn one. Other players see
+your level on your profile. The list, XP and levels are in `shared/levels.ts`.
 
-Free draw's palette also has an **eraser** (makes pixels unpainted again, so the map shows through;
-it uses paint like painting does, and works on anyone's pixels inside your square) and an
-**eyedropper** (tap any pixel on the map to paint in its colour). On a computer, B, E and I switch
-between brush, eraser and eyedropper.
+The refresh button at the bottom right asks your device for a fresh location, and the target button
+takes the map back to you (and, while drawing, makes it follow you again after you've moved it).
+Zoomed out, a heat map shows where people have been drawing.
 
-Your pixels show your name to anyone who taps them. To keep others from telling which pixels are
-yours (around your home, say), turn on **Hide my name on my pixels** in your profile: other players
-then see your pixels without a name, while you still see yours. Leaderboards still list you.
-
-**Levels.** Achievements give XP, and XP raises your level, which makes your square bigger and lets
-you hold more drops of paint (on each canvas; the extra drops come straight away when you level up):
-
-| Level | XP | Square | Drops |
-| --- | --- | --- | --- |
-| 1 | 0 | 5×5 | 20 |
-| 2 | 100 | 7×7 | 30 |
-| 3 | 300 | 9×9 | 40 |
-| 4 | 700 | 11×11 | 50 |
-| 5 | 1,400 | 13×13 | 65 |
-| 6 | 2,400 | 15×15 | 80 |
-
-Achievements come in tiers for: pixels painted (10 to 50,000), different days you painted on (2 to
-100), different places you painted in (~1 km squares of the map, 2 to 50), colours used in Free draw
-(5 to 18), pixels painted in Competition (10 to 2,000), pixels taken from the other team (25 to
-2,500) and the most pixels owned at once (100 to 5,000). Only pixels that actually change count, and
-erasing doesn't. Your profile shows your level, the XP to the next one and every achievement with
-your progress; a message pops up when you earn one. Other players see your level on your profile.
-The list, XP and levels are in `shared/levels.ts`. Painting done before levels existed is counted
-from the edit history the first time the server starts with them.
-
-To move the map, drag from outside the square (or use two fingers). The refresh button at the bottom
-right asks your device for a fresh location, for when your square hasn't caught up with where you
-are. Zoomed out, a heat map shows where people have been painting.
-
-Leaderboards rank pixels currently owned, for your **neighbourhood**, **city**, **country** and
-the **world**, over the past **day**, **week**, **month** or **year** (pixels you still own that you
-painted in that time) or **all time**. Neighbourhoods are real boundaries from OpenStreetMap; where a
-place has no neighbourhoods, its town, borough or township is used, and where OpenStreetMap has
-neither, the area within about 13 km. Cities come from OpenStreetMap too, and country borders from
-[Natural Earth](https://www.naturalearthdata.com/) (public domain). While the leaderboard is open,
-the map shows the borders of every neighbourhood, city or country (whichever tab is open): tap one
-to see its leaderboard. In **Competition**, each area is filled with the colour of the team that owns
-more of its pixels over the chosen time frame. Neighbourhood borders come from a free, shared map
+Leaderboards rank the pixels each player holds right now, for your **neighbourhood**, **city**,
+**country** and the **world**, over the past **day**, **week**, **month** or **year** (pixels you
+still hold that you drew in that time) or **all time**, with each team's total above. Neighbourhoods
+are real boundaries from OpenStreetMap; where a place has no neighbourhoods, its town, borough or
+township is used, and where OpenStreetMap has neither, the area within about 13 km. Cities come from
+OpenStreetMap too, and country borders from [Natural Earth](https://www.naturalearthdata.com/)
+(public domain). While the leaderboard is open, the map shows the borders of every neighbourhood,
+city or country (whichever tab is open), each filled with the colour of the team holding the most
+pixels there: tap one to see its leaderboard. Neighbourhood borders come from a free, shared map
 server, so the first look at a brand-new place can take a minute or two (the panel says when it is
-still loading); the server looks them up ahead of time wherever players have been or painted, and
-after that they are kept and appear at once. The
-**time-lapse** button replays how the area on screen was painted. Accounts have a username and
-password, so you can log in on several devices.
+still loading); the server looks them up ahead of time wherever players have been or drawn, and
+after that they are kept and appear at once. The **time-lapse** button replays how the area on
+screen was coloured. Accounts have a username and password, so you can log in on several devices.
+
+**Upgrading from the two-canvas version** starts the game afresh: accounts, passwords and signed-in
+devices are kept (everyone is put on one of the four teams at random), while all pixels, history,
+levels and achievements are erased. A copy of the old database is saved first, in the `backups`
+folder next to it (`colorland-before-four-teams.db`).
 
 ## Play
 
@@ -105,9 +95,10 @@ If something goes wrong, the details are in `colorland-computer-log.txt` / `colo
 ### Testing tools
 
 The browser on the computer running the game gets a **Simulate location** panel (top-left, marked
-TEST) to teleport to the map centre and step one pixel at a time, and it accepts the rough Wi-Fi
-locations laptops report. Players coming in through the phone link never get these: they need a
-real, precise (≤ 150 m) location.
+TEST) to teleport to the map centre and step one pixel at a time (with drawing on, each step draws,
+so you can try the game without going outside), and it accepts the rough Wi-Fi locations laptops
+report. Players coming in through the phone link never get these: they need a real, precise
+location (±150 m to be located, ±40 m to draw).
 
 ### Where the game data lives
 
@@ -150,7 +141,7 @@ real IP (Fly.io is recognised automatically), so sign-up and log-in limits apply
 ```bash
 npm install
 npm run dev        # server on :3001 with auto-reload, client on http://localhost:5173
-npm test           # server tests: reach and levels, overwrite, teams, accounts, persistence, realtime, leaderboards
+npm test           # server tests: drawing rules, teams, levels, accounts, upgrades, realtime, leaderboards
 npm run typecheck
 ```
 
@@ -164,30 +155,30 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
   (default 21 ≈ 19 m at the equator, ≈13 m at 45°). Cells are integer `(x, y)` pairs, independent of
   zoom and screen, and render as perfect squares. Change the size with `GRID_LEVEL`; the client reads
   it from `/api/config`.
-- **Server** (`server/`): Express + Socket.IO + SQLite. The client reports its location; the server
-  turns it into a cell and is the only authority on which 121 pixels a player may paint. A Free-draw
-  draft is sent as one `paintMany` message, and each of its pixels is checked and charged exactly like
-  a single paint, in order. It rejects stale
-  (> 2 min), imprecise (`MAX_ACCURACY_M`, 150 m) and implausibly fast-moving fixes. Simulated
-  locations and Wi-Fi-grade precision (`RELAXED_ACCURACY_M`, 5 km) are allowed only in development or,
-  with `--local-tools`, for a browser on the host computer that is not coming through a tunnel or
-  proxy. Locations are kept in memory per connection and never sent to other players.
+- **Server** (`server/`): Express + Socket.IO + SQLite. The client reports its location (`location`)
+  and turns drawing on and off (`draw`); the server is the only authority on what is drawn. With
+  drawing on, each fix colours the 4-connected line of cells from the previous fix (`lineCells`), as
+  wide as the player's level (`brushCells`), in one transaction, skipping cells that are already the
+  player's team's. It rejects imprecise (`MAX_ACCURACY_M`, 150 m) and implausible fixes, draws nothing
+  from fixes worse than `DRAW_ACCURACY_M` (40 m) or faster than `MAX_DRAW_KMH` (25 km/h; moves of
+  30 m or less always count, as fixes wander), and starts a new stretch after a 2-minute or 300 m
+  gap. Simulated locations and Wi-Fi-grade precision (`RELAXED_ACCURACY_M`, 5 km) are allowed only in
+  development or, with `--local-tools`, for a browser on the host computer that is not coming through
+  a tunnel or proxy. Locations are kept in memory per connection and never sent to other players;
+  pixels go out (`pixels`, batched per 256×256 chunk) with their team only, never who drew them.
 - **Accounts**: passwords are hashed with scrypt; each device gets its own session token, stored
   only as a SHA-256 hash. Log-in and sign-up attempts are rate-limited; changing a password signs out
   your other devices.
 - **Launchers** (`scripts/launch.mjs`): rebuild the client only when its files changed, start or
   share the production server (`--local-tools`) on port 5173, and for phones run a Cloudflare quick
   tunnel and print its QR code.
-- **Storage** (`server/db.ts`): `players` (scrypt-hashed passwords, team, whether they hide their name
-  on their pixels), `sessions` (one per
-  device), `pixels` and `edits` per canvas (unpainted pixels are implicitly white; edits are the
-  time-lapse history; an erased pixel is an edit of colour -1), `ownership` (pixels owned per player per canvas, updated in the same transaction
-  as each edit), `charges` (paint charges per player per canvas: the count at a moment, so the ones
-  that came back since are worked out on the next paint; `shared/charges.ts`), `progress` and
-  `progress_marks` (each player's counts for achievements, and the different days, places and
-  colours behind three of them), `meta` (one-off jobs done, such as counting past painting). Older
-  databases are upgraded automatically on start. `CHARGE_SECONDS` (30) sets how often a drop comes
-  back; the square's size and how many drops you hold come from your level.
+- **Storage** (`server/db.ts`, schema version 4): `players` (scrypt-hashed passwords, team),
+  `sessions` (one per device), `pixels` (the team holding each drawn cell, who drew it, when, and its
+  city and country; undrawn cells are simply absent) and `edits` (the time-lapse history),
+  `ownership` (pixels held per player, updated in the same transaction as each change), `progress`
+  and `progress_marks` (each player's counts for achievements, and the different days and places
+  behind two of them), plus the caches of neighbourhood, city and country lookups. Older databases
+  are upgraded automatically on start (see "Upgrading" above).
 - **Neighbourhoods** (`server/neighbourhoods.ts`): boundaries are fetched from the free Overpass API
   the first time an area is asked about (by a player's location, or by looking at it on the map with
   the local leaderboard open), then cached in the database. The public servers take 10–40 s to
@@ -199,7 +190,7 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
   player are looked up in the background as soon as their location arrives, so their own
   surroundings are usually ready before they open the map. Borders are also prepared ahead of time:
   half a minute after the server starts and every six hours, it goes through every lookup area where
-  players have painted or been located (busiest first), then the areas next to those, one lookup at a
+  players have drawn or been located (busiest first), then the areas next to those, one lookup at a
   time and only while nothing else is being looked up (`PREPARE_BORDERS=off` stops this). A city or town is used only where it
   has no neighbourhoods of its own. A failed area waits from one minute up to 30 minutes before it
   is asked about again. Set `NEIGHBOURHOODS=off` to disable lookups; `OVERPASS_URL` (one URL or a
@@ -209,7 +200,7 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
 - **Cities and countries** (`server/places.ts`): the map is cut into tiles of about 1 km; the first
   time a player stands in one (or it holds pixels), its centre is looked up once with OpenStreetMap's
   Nominatim (at most one request a second) and cached in the database. Each pixel records its city
-  and country, so those leaderboards are plain counts; pixels painted before their tile was known are
+  and country, so those leaderboards are plain counts; pixels drawn before their tile was known are
   filled in every couple of minutes. Each new city's outline is fetched once from Nominatim and
   cached (`area_shapes`) for the city borders on the map; looking at the map also looks up a few
   tiles across the view, so nearby cities appear over time. `PLACES=off` turns lookups off;
@@ -218,7 +209,9 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
   with `node scripts/build-countries.mjs ne_50m_admin_0_countries.geojson`. The client draws them;
   the server only sends each country's team counts.
 - **Map** (`client/src/canvasMap.ts`): MapLibre GL with the free OpenFreeMap Positron style (no API key).
-  Zoomed out, the canvas comes from server-rendered PNG tiles (one tile pixel = one cell at z13,
+  Zoomed out, the map comes from server-rendered PNG tiles (one tile pixel = one cell at z13,
   nearest-neighbour overzoom; an edit re-renders only the tiles that contain it). Zoomed in, the client loads 256×256-cell chunks for the viewport only,
   subscribes to them over Socket.IO and renders live vector pixels. Below z15 a heat map, built from
-  painted-pixel counts per block (`/api/heat`, one SQL `GROUP BY`), shows where people paint.
+  drawn-pixel counts per block (`/api/heat`, one SQL `GROUP BY`), shows where people draw. Your
+  own position is a dot in your team's colour with the square your next step will colour around it
+  (dashed while drawing is off).

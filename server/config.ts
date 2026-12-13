@@ -17,21 +17,21 @@ export const config = {
    */
   gridLevel: Number(env.GRID_LEVEL ?? 21),
   /**
-   * Location fixes less precise than this are not accepted for painting. Phones with GPS are
-   * usually within 5–30 m.
+   * Location fixes less precise than this are not accepted at all. Phones with GPS are usually
+   * within 5–30 m.
    */
   maxAccuracyMeters: Number(env.MAX_ACCURACY_M ?? 150),
+  /** Fixes less precise than this (metres) draw nothing: the trail would land on the wrong pixels. */
+  drawAccuracyMeters: Number(env.DRAW_ACCURACY_M ?? 40),
+  /** Moving faster than this (km/h) draws nothing: walking, running and cycling only, no cars. */
+  maxDrawSpeedKmh: Number(env.MAX_DRAW_KMH ?? 25),
   /**
    * The looser limit used with testing tools (development, or the host computer with --local-tools):
    * laptops and desktops locate by Wi-Fi and are often off by hundreds of metres.
    */
   relaxedAccuracyMeters: Number(env.RELAXED_ACCURACY_M ?? 5000),
-  /** A location older than this no longer grants painting rights. */
-  locationTtlMs: Number(env.LOCATION_TTL_MS ?? 2 * 60_000),
-  /** Faster apparent movement than this (m/s) is treated as spoofing and ignored. */
+  /** Faster apparent movement than this (m/s) is treated as a jump and the location refused. */
   maxSpeedMps: Number(env.MAX_SPEED_MPS ?? 120),
-  /** One paint charge (drop) comes back this often; how many you hold depends on your level. */
-  chargeEveryMs: Number(env.CHARGE_SECONDS ?? 30) * 1000,
   /** Fallback "nearby" leaderboard: a square this many cells either side (~13 km at 45°). */
   nearbyRadius: Number(env.NEARBY_RADIUS ?? 1024),
   /** Set NEIGHBOURHOODS=off to skip OpenStreetMap lookups and always use the radius. */

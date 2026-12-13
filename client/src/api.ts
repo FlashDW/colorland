@@ -1,4 +1,4 @@
-import type { AreaMap, AreaScope, AuthResult, BoardScope, CanvasId, EditTuple, Leaderboard, Period, PixelDTO, PlayerStats, ServerConfig } from '../../shared/protocol';
+import type { AreaMap, AreaScope, AuthResult, BoardScope, EditTuple, Leaderboard, Period, PixelDTO, PlayerStats, ServerConfig } from '../../shared/protocol';
 
 const TOKEN_KEY = 'colorland.token';
 
@@ -23,6 +23,9 @@ const post = (path: string, body: object, token?: string | null) =>
     body: JSON.stringify(body),
   });
 
+type Area = { x0: number; y0: number; x1: number; y1: number };
+const box = (a: Area) => `x0=${a.x0}&y0=${a.y0}&x1=${a.x1}&y1=${a.y1}`;
+
 export const api = {
   config: () => fetch('/api/config').then((r) => json<ServerConfig>(r)),
   register: (username: string, password: string) => post('/api/register', { username, password }).then((r) => json<AuthResult>(r)),
@@ -30,8 +33,6 @@ export const api = {
   logout: (token: string) => post('/api/logout', {}, token).catch(() => undefined),
   setPassword: (token: string, password: string, current?: string) =>
     post('/api/password', { password, current }, token).then((r) => json<{ ok: true; signedOutOthers: boolean }>(r)),
-  settings: (token: string, settings: { hideName: boolean }) =>
-    post('/api/settings', settings, token).then((r) => json<PlayerStats>(r)),
   me: (token: string) =>
     fetch('/api/me', { headers: { authorization: `Bearer ${token}` } }).then((r) => json<PlayerStats>(r)),
   player: (username: string) =>
@@ -41,7 +42,6 @@ export const api = {
    * picked on the map (`{ area: id }`). With a token it includes your place.
    */
   leaderboard: (
-    canvas: CanvasId,
     scope: BoardScope,
     period: Period,
     where: { x: number; y: number } | { area: string } | null,
@@ -49,30 +49,21 @@ export const api = {
     signal?: AbortSignal,
   ) => {
     const at = !where ? '' : 'area' in where ? `&area=${encodeURIComponent(where.area)}` : `&x=${where.x}&y=${where.y}`;
-    return fetch(`/api/leaderboard?canvas=${canvas}&scope=${scope}&period=${period}${at}`, {
+    return fetch(`/api/leaderboard?scope=${scope}&period=${period}${at}`, {
       signal,
       headers: token ? { authorization: `Bearer ${token}` } : {},
     }).then((r) => json<Leaderboard>(r));
   },
   /** Neighbourhoods or cities in a view (outlines except for `have`), and team totals per area. */
-  areas: (canvas: CanvasId, scope: AreaScope, period: Period, view: number[], have: string[], signal?: AbortSignal) => {
+  areas: (scope: AreaScope, period: Period, view: number[], have: string[], signal?: AbortSignal) => {
     const [w, s, e, n] = view.map((v) => v.toFixed(5));
-    const q = `canvas=${canvas}&scope=${scope}&period=${period}&w=${w}&s=${s}&e=${e}&n=${n}&have=${have.map(encodeURIComponent).join(',')}`;
+    const q = `scope=${scope}&period=${period}&w=${w}&s=${s}&e=${e}&n=${n}&have=${have.map(encodeURIComponent).join(',')}`;
     return fetch(`/api/areas?${q}`, { signal }).then((r) => json<AreaMap>(r));
   },
-  /** Painted pixels of a chunk. Signed in, your own pixels keep your name even if you hide it. */
-  chunk: (canvas: CanvasId, cx: number, cy: number, signal?: AbortSignal) => {
-    const token = getToken();
-    return fetch(`/api/chunks/${canvas}/${cx}/${cy}`, { signal, headers: token ? { authorization: `Bearer ${token}` } : {} }).then((r) =>
-      json<{ pixels: PixelDTO[] }>(r),
-    );
-  },
-  heat: (canvas: CanvasId, level: number, a: { x0: number; y0: number; x1: number; y1: number }, signal?: AbortSignal) =>
-    fetch(`/api/heat?canvas=${canvas}&level=${level}&x0=${a.x0}&y0=${a.y0}&x1=${a.x1}&y1=${a.y1}`, { signal }).then((r) =>
-      json<{ level: number; cells: number[] }>(r),
-    ),
-  edits: (canvas: CanvasId, a: { x0: number; y0: number; x1: number; y1: number }) =>
-    fetch(`/api/edits?canvas=${canvas}&x0=${a.x0}&y0=${a.y0}&x1=${a.x1}&y1=${a.y1}`).then((r) =>
-      json<{ edits: EditTuple[]; truncated: boolean }>(r),
-    ),
+  /** The drawn pixels of a chunk: each pixel's team only, never who drew it. */
+  chunk: (cx: number, cy: number, signal?: AbortSignal) =>
+    fetch(`/api/chunks/${cx}/${cy}`, { signal }).then((r) => json<{ pixels: PixelDTO[] }>(r)),
+  heat: (level: number, a: Area, signal?: AbortSignal) =>
+    fetch(`/api/heat?level=${level}&${box(a)}`, { signal }).then((r) => json<{ level: number; cells: number[] }>(r)),
+  edits: (a: Area) => fetch(`/api/edits?${box(a)}`).then((r) => json<{ edits: EditTuple[]; truncated: boolean }>(r)),
 };

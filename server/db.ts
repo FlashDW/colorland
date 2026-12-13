@@ -3,21 +3,12 @@
  * PostgreSQL/PostGIS without touching game logic.
  */
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { existsSync, mkdirSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { hashToken, newToken } from './auth.js';
-import { ERASED } from '../shared/protocol.js';
 import { STAT_KEYS, levelOf, xpOf, type Counts, type StatKey } from '../shared/levels.js';
-import type {
-  CanvasId,
-  CanvasStats,
-  EditTuple,
-  LeaderboardEntry,
-  PixelDTO,
-  PlayerStats,
-  Team,
-} from '../shared/protocol.js';
-import type { StoredCharges } from '../shared/charges.js';
+import { TEAMS, TEAM_COLORS, noTeams, type EditTuple, type LeaderboardEntry, type PixelDTO, type PlayerStats, type Team } from '../shared/protocol.js';
+import type { Cell } from '../shared/grid.js';
 
 export interface Player {
   id: number;
@@ -37,66 +28,69 @@ export interface StoredHood {
   rings: string; // JSON: [lng, lat][][]
 }
 
+/** A pixel that changed hands: who held it before (null: nobody), and for which team. */
+export interface Painted {
+  pixel: PixelDTO;
+  prevOwnerId: number | null;
+  prevTeam: Team | null;
+}
+
 /**
  * 1: two canvases, teams, passwords. 2: session tokens stored hashed. 3: each pixel records the city
- * and country it is in (for city and country leaderboards).
+ * and country it is in (for city and country leaderboards). 4: one map, four teams, drawn by walking.
+ * Upgrading to 4 starts the game afresh: accounts and sign-ins are kept (each player is put on a
+ * new random team), everything drawn and earned is erased, after a copy of the old database is
+ * saved in "backups".
  */
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
-const SCHEMA = `
-  CREATE TABLE IF NOT EXISTS players (
+const TEAM_CHECK = `CHECK (team IN (${TEAMS.map((t) => `'${t}'`).join(', ')}))`;
+const PLAYERS = (name: string) => `
+  CREATE TABLE IF NOT EXISTS ${name} (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     username      TEXT NOT NULL UNIQUE COLLATE NOCASE,
     password_hash TEXT,
-    team          TEXT NOT NULL CHECK (team IN ('red', 'blue')),
-    created_at    INTEGER NOT NULL,
-    -- 1: other players see this player's pixels without their name.
-    hide_name     INTEGER NOT NULL DEFAULT 0
-  );
-  -- One row per signed-in device. 'token' holds the SHA-256 of the device's token, never the token.
-  CREATE TABLE IF NOT EXISTS sessions (
+    team          TEXT NOT NULL ${TEAM_CHECK},
+    created_at    INTEGER NOT NULL
+  );`;
+// One row per signed-in device. 'token' holds the SHA-256 of the device's token, never the token.
+const SESSIONS = (name: string) => `
+  CREATE TABLE IF NOT EXISTS ${name} (
     token      TEXT PRIMARY KEY,
     player_id  INTEGER NOT NULL REFERENCES players(id),
     created_at INTEGER NOT NULL
-  );
-  -- Only pixels that have ever been edited are stored; every other pixel is white.
+  );`;
+
+const SCHEMA = `
+  ${PLAYERS('players')}
+  ${SESSIONS('sessions')}
+  -- Only pixels someone has drawn are stored; every other pixel is empty. team: whose colour it
+  -- is; owner_id: who drew it (for leaderboards only, never shown on the map).
   -- city/country: ids in "areas" for where the pixel is, from a lookup of its ~1 km map tile
   -- (NULL: not looked up yet; 0: looked up, none, e.g. at sea).
   CREATE TABLE IF NOT EXISTS pixels (
-    canvas     TEXT NOT NULL,
     x          INTEGER NOT NULL,
     y          INTEGER NOT NULL,
-    color      INTEGER NOT NULL,
+    team       TEXT NOT NULL,
     owner_id   INTEGER NOT NULL REFERENCES players(id),
     updated_at INTEGER NOT NULL,
     city       INTEGER,
     country    INTEGER,
-    PRIMARY KEY (canvas, x, y)
+    PRIMARY KEY (x, y)
   ) WITHOUT ROWID;
-  -- Append-only history of every successful edit (used for time-lapse replay). color -1: erased.
+  -- Append-only history of every pixel that changed team (used for time-lapse replay).
   CREATE TABLE IF NOT EXISTS edits (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    canvas     TEXT NOT NULL,
     x          INTEGER NOT NULL,
     y          INTEGER NOT NULL,
-    color      INTEGER NOT NULL,
+    team       TEXT NOT NULL,
     player_id  INTEGER NOT NULL REFERENCES players(id),
     created_at INTEGER NOT NULL
   );
-  -- Pixels each player currently owns on each canvas.
+  -- Pixels each player holds right now.
   CREATE TABLE IF NOT EXISTS ownership (
-    player_id INTEGER NOT NULL REFERENCES players(id),
-    canvas    TEXT NOT NULL,
-    owned     INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (player_id, canvas)
-  ) WITHOUT ROWID;
-  -- Paint charges per player per canvas: the count they had at time "at" (ms); see shared/charges.ts.
-  CREATE TABLE IF NOT EXISTS charges (
-    player_id INTEGER NOT NULL REFERENCES players(id),
-    canvas    TEXT NOT NULL,
-    count     INTEGER NOT NULL,
-    at        INTEGER NOT NULL,
-    PRIMARY KEY (player_id, canvas)
+    player_id INTEGER PRIMARY KEY REFERENCES players(id),
+    owned     INTEGER NOT NULL DEFAULT 0
   ) WITHOUT ROWID;
   -- Cached neighbourhood boundaries (from OpenStreetMap) for local leaderboards.
   CREATE TABLE IF NOT EXISTS neighbourhoods (
@@ -134,19 +128,14 @@ const SCHEMA = `
     value     INTEGER NOT NULL,
     PRIMARY KEY (player_id, stat)
   ) WITHOUT ROWID;
-  -- The different days, places and colours each player has painted on, in and with (kind: the count
-  -- they add to). A day is a UTC day number; a place a ~1 km map tile; a colour 0xRRGGBB.
+  -- The different days and places each player has drawn on and in (kind: the count they add to).
+  -- A day is a UTC day number; a place a ~1 km map tile.
   CREATE TABLE IF NOT EXISTS progress_marks (
     player_id INTEGER NOT NULL REFERENCES players(id),
     kind      TEXT NOT NULL,
     mark      INTEGER NOT NULL,
     PRIMARY KEY (player_id, kind, mark)
   ) WITHOUT ROWID;
-  -- One-off jobs already done on this database (e.g. 'progress': past painting counted).
-  CREATE TABLE IF NOT EXISTS meta (
-    key   TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-  );
   -- City borders (GeoJSON Polygon/MultiPolygon, from OpenStreetMap) for drawing on the map.
   -- geometry NULL: looked up, but OpenStreetMap has no outline for this city (e.g. a village point).
   CREATE TABLE IF NOT EXISTS area_shapes (
@@ -161,23 +150,27 @@ const SCHEMA = `
 const INDEXES = `
   CREATE INDEX IF NOT EXISTS sessions_player ON sessions (player_id);
   CREATE INDEX IF NOT EXISTS pixels_owner ON pixels (owner_id);
-  CREATE INDEX IF NOT EXISTS edits_area ON edits (canvas, x, y);
-  CREATE INDEX IF NOT EXISTS ownership_rank ON ownership (canvas, owned DESC);
+  CREATE INDEX IF NOT EXISTS edits_area ON edits (x, y);
+  CREATE INDEX IF NOT EXISTS ownership_rank ON ownership (owned DESC);
   CREATE INDEX IF NOT EXISTS hoods_bbox ON neighbourhoods (west, east, south, north);
-  CREATE INDEX IF NOT EXISTS pixels_recent ON pixels (canvas, updated_at);
-  CREATE INDEX IF NOT EXISTS pixels_city ON pixels (canvas, city, updated_at);
-  CREATE INDEX IF NOT EXISTS pixels_country ON pixels (canvas, country, updated_at);
+  CREATE INDEX IF NOT EXISTS pixels_recent ON pixels (updated_at);
+  CREATE INDEX IF NOT EXISTS pixels_city ON pixels (city, updated_at);
+  CREATE INDEX IF NOT EXISTS pixels_country ON pixels (country, updated_at);
   CREATE INDEX IF NOT EXISTS pixels_unplaced ON pixels (x, y) WHERE country IS NULL;
   CREATE INDEX IF NOT EXISTS area_shapes_bbox ON area_shapes (west, east, south, north);
 `;
 
-const randomTeam = (): Team => (Math.random() < 0.5 ? 'red' : 'blue');
+/** Tables of an older game, erased when upgrading to version 4 (the lookup caches are kept). */
+const OLD_GAME_TABLES = ['pixels', 'edits', 'ownership', 'charges', 'progress', 'progress_marks', 'meta'];
+
+const randomTeam = (): Team => TEAMS[Math.floor(Math.random() * TEAMS.length)];
+const RANDOM_TEAM_SQL = `CASE abs(random()) % ${TEAMS.length} ${TEAMS.map((t, i) => `WHEN ${i} THEN '${t}'`).join(' ')} END`;
 
 export class Store {
   private db: DatabaseSync;
   private q: Record<string, ReturnType<DatabaseSync['prepare']>>;
 
-  constructor(path: string) {
+  constructor(private path: string) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
     // busy_timeout: if another process briefly holds the database, wait instead of failing.
@@ -193,43 +186,35 @@ export class Store {
       authRow: p('SELECT id, username, team, password_hash FROM players WHERE username = ?'),
       passwordById: p('SELECT password_hash FROM players WHERE id = ?'),
       setPassword: p('UPDATE players SET password_hash = ? WHERE id = ?'),
+      setTeam: p('UPDATE players SET team = ? WHERE id = ?'),
       playerByName: p('SELECT id, username, team FROM players WHERE username = ?'),
       playerById: p('SELECT id, username, team FROM players WHERE id = ?'),
-      owned: p('SELECT owned FROM ownership WHERE player_id = ? AND canvas = ?'),
-      rank: p('SELECT COUNT(*) + 1 AS r FROM ownership WHERE canvas = ? AND owned > ?'),
+      owned: p('SELECT owned FROM ownership WHERE player_id = ?'),
+      rank: p('SELECT COUNT(*) + 1 AS r FROM ownership WHERE owned > ?'),
       top: p(`SELECT pl.username, pl.team, o.owned AS value FROM ownership o JOIN players pl ON pl.id = o.player_id
-              WHERE o.canvas = ? AND o.owned > 0 ORDER BY o.owned DESC, pl.id ASC LIMIT ?`),
-      teamTotals: p(`SELECT pl.team, SUM(o.owned) AS n FROM ownership o JOIN players pl ON pl.id = o.player_id
-                     WHERE o.canvas = ? GROUP BY pl.team`),
+              WHERE o.owned > 0 ORDER BY o.owned DESC, pl.id ASC LIMIT ?`),
+      teamTotals: p(`SELECT pl.team, SUM(o.owned) AS n FROM ownership o JOIN players pl ON pl.id = o.player_id GROUP BY pl.team`),
       playerCount: p('SELECT COUNT(*) AS n FROM players'),
-      prevPixel: p('SELECT owner_id, color FROM pixels WHERE canvas = ? AND x = ? AND y = ?'),
-      upsertPixel: p(`INSERT INTO pixels (canvas, x, y, color, owner_id, updated_at, city, country) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                      ON CONFLICT (canvas, x, y) DO UPDATE SET color = excluded.color, owner_id = excluded.owner_id,
+      prevPixel: p('SELECT owner_id, team FROM pixels WHERE x = ? AND y = ?'),
+      upsertPixel: p(`INSERT INTO pixels (x, y, team, owner_id, updated_at, city, country) VALUES (?, ?, ?, ?, ?, ?, ?)
+                      ON CONFLICT (x, y) DO UPDATE SET team = excluded.team, owner_id = excluded.owner_id,
                         updated_at = excluded.updated_at, city = COALESCE(excluded.city, pixels.city),
                         country = COALESCE(excluded.country, pixels.country)`),
-      insertEdit: p('INSERT INTO edits (canvas, x, y, color, player_id, created_at) VALUES (?, ?, ?, ?, ?, ?)'),
-      addOwned: p(`INSERT INTO ownership (player_id, canvas, owned) VALUES (?, ?, ?)
-                   ON CONFLICT (player_id, canvas) DO UPDATE SET owned = owned + excluded.owned`),
-      region: p(`SELECT p.x, p.y, p.color, pl.username AS owner, pl.team AS team, p.updated_at AS t
+      insertEdit: p('INSERT INTO edits (x, y, team, player_id, created_at) VALUES (?, ?, ?, ?, ?)'),
+      addOwned: p(`INSERT INTO ownership (player_id, owned) VALUES (?, ?)
+                   ON CONFLICT (player_id) DO UPDATE SET owned = owned + excluded.owned`),
+      // With who drew each pixel: for counting leaderboards, never sent to players.
+      region: p(`SELECT p.x, p.y, p.team, pl.username AS owner, p.updated_at AS t
                  FROM pixels p JOIN players pl ON pl.id = p.owner_id
-                 WHERE p.canvas = ? AND p.x BETWEEN ? AND ? AND p.y BETWEEN ? AND ?`),
-      // The same, as one player sees them: without the names of players who hide them (but their own).
-      regionSeen: p(`SELECT p.x, p.y, p.color, CASE WHEN pl.hide_name = 0 OR pl.id = ? THEN pl.username END AS owner,
-                       pl.team AS team, p.updated_at AS t
-                     FROM pixels p JOIN players pl ON pl.id = p.owner_id
-                     WHERE p.canvas = ? AND p.x BETWEEN ? AND ? AND p.y BETWEEN ? AND ?`),
-      hidesName: p('SELECT hide_name FROM players WHERE id = ?'),
-      setHideName: p('UPDATE players SET hide_name = ? WHERE id = ?'),
-      deletePixel: p('DELETE FROM pixels WHERE canvas = ? AND x = ? AND y = ?'),
-      regionColors: p(`SELECT x, y, color FROM pixels WHERE canvas = ? AND x BETWEEN ? AND ? AND y BETWEEN ? AND ?
-                       ORDER BY updated_at ASC`),
+                 WHERE p.x BETWEEN ? AND ? AND p.y BETWEEN ? AND ?`),
+      chunk: p('SELECT x, y, team, updated_at AS t FROM pixels WHERE x BETWEEN ? AND ? AND y BETWEEN ? AND ?'),
+      regionTeams: p(`SELECT x, y, team FROM pixels WHERE x BETWEEN ? AND ? AND y BETWEEN ? AND ? ORDER BY updated_at ASC`),
       density: p(`SELECT (x >> ?) AS bx, (y >> ?) AS by, COUNT(*) AS n,
                     CAST(ROUND(AVG(x)) AS INTEGER) AS ax, CAST(ROUND(AVG(y)) AS INTEGER) AS ay FROM pixels
-                  WHERE canvas = ? AND x BETWEEN ? AND ? AND y BETWEEN ? AND ?
+                  WHERE x BETWEEN ? AND ? AND y BETWEEN ? AND ?
                   GROUP BY bx, by ORDER BY n DESC LIMIT ?`),
-      pixel: p(`SELECT p.x, p.y, p.color, pl.username AS owner, pl.team AS team, p.updated_at AS t
-                FROM pixels p JOIN players pl ON pl.id = p.owner_id WHERE p.canvas = ? AND p.x = ? AND p.y = ?`),
-      edits: p(`SELECT x, y, color, created_at AS t FROM edits WHERE canvas = ? AND x BETWEEN ? AND ? AND y BETWEEN ? AND ?
+      pixel: p('SELECT x, y, team, updated_at AS t FROM pixels WHERE x = ? AND y = ?'),
+      edits: p(`SELECT x, y, team, created_at AS t FROM edits WHERE x BETWEEN ? AND ? AND y BETWEEN ? AND ?
                 ORDER BY id DESC LIMIT ?`),
       hoodsAt: p(`SELECT * FROM neighbourhoods WHERE west <= ? AND east >= ? AND south <= ? AND north >= ?`),
       hoodsIn: p(`SELECT * FROM neighbourhoods WHERE east >= ? AND west <= ? AND north >= ? AND south <= ?`),
@@ -239,19 +224,17 @@ export class Store {
                        west = excluded.west, south = excluded.south, east = excluded.east, north = excluded.north,
                        rings = excluded.rings, fetched_at = excluded.fetched_at`),
       coverage: p('SELECT fetched_at FROM hood_coverage WHERE tile = ?'),
-      charges: p('SELECT count, at FROM charges WHERE player_id = ? AND canvas = ?'),
-      setCharges: p('INSERT OR REPLACE INTO charges (player_id, canvas, count, at) VALUES (?, ?, ?, ?)'),
       setCoverage: p('INSERT OR REPLACE INTO hood_coverage (tile, fetched_at) VALUES (?, ?)'),
-      // Leaderboards for a time frame and/or a city or country: pixels owned right now, counting
-      // only those painted since a moment (0 = all time).
+      // Leaderboards for a time frame and/or a city or country: pixels held right now, counting
+      // only those drawn since a moment (0 = all time).
       boardWorld: p(`SELECT pl.username, pl.team, c.value FROM (
-                       SELECT owner_id, COUNT(*) AS value FROM pixels WHERE canvas = ? AND updated_at >= ? GROUP BY owner_id
+                       SELECT owner_id, COUNT(*) AS value FROM pixels WHERE updated_at >= ? GROUP BY owner_id
                      ) c JOIN players pl ON pl.id = c.owner_id ORDER BY c.value DESC, pl.username`),
       boardCity: p(`SELECT pl.username, pl.team, c.value FROM (
-                      SELECT owner_id, COUNT(*) AS value FROM pixels WHERE canvas = ? AND city = ? AND updated_at >= ? GROUP BY owner_id
+                      SELECT owner_id, COUNT(*) AS value FROM pixels WHERE city = ? AND updated_at >= ? GROUP BY owner_id
                     ) c JOIN players pl ON pl.id = c.owner_id ORDER BY c.value DESC, pl.username`),
       boardCountry: p(`SELECT pl.username, pl.team, c.value FROM (
-                         SELECT owner_id, COUNT(*) AS value FROM pixels WHERE canvas = ? AND country = ? AND updated_at >= ? GROUP BY owner_id
+                         SELECT owner_id, COUNT(*) AS value FROM pixels WHERE country = ? AND updated_at >= ? GROUP BY owner_id
                        ) c JOIN players pl ON pl.id = c.owner_id ORDER BY c.value DESC, pl.username`),
       areaId: p(`INSERT INTO areas (kind, key, name) VALUES (?, ?, ?)
                  ON CONFLICT (key) DO UPDATE SET name = excluded.name RETURNING id`),
@@ -259,7 +242,7 @@ export class Store {
       placeTile: p('SELECT city, country, fetched_at FROM place_tiles WHERE tile = ?'),
       setPlaceTile: p('INSERT OR REPLACE INTO place_tiles (tile, city, country, fetched_at) VALUES (?, ?, ?, ?)'),
       stampPlaces: p(`UPDATE pixels SET city = ?, country = ?
-                      WHERE canvas = ? AND x BETWEEN ? AND ? AND y BETWEEN ? AND ? AND country IS NULL`),
+                      WHERE x BETWEEN ? AND ? AND y BETWEEN ? AND ? AND country IS NULL`),
       paintedTiles: p('SELECT (x >> ?) AS tx, (y >> ?) AS ty, COUNT(*) AS n FROM pixels GROUP BY tx, ty'),
       placeTileKeys: p('SELECT tile FROM place_tiles'),
       unplacedTiles: p('SELECT DISTINCT (x >> ?) AS tx, (y >> ?) AS ty FROM pixels WHERE country IS NULL LIMIT ?'),
@@ -277,81 +260,44 @@ export class Store {
       progress: p('SELECT stat, value FROM progress WHERE player_id = ?'),
       addStat: p(`INSERT INTO progress (player_id, stat, value) VALUES (?, ?, ?)
                   ON CONFLICT (player_id, stat) DO UPDATE SET value = value + excluded.value`),
-      // The most pixels a player has owned at once (on either canvas).
+      // The most pixels a player has held at once.
       bestOwned: p(`INSERT INTO progress (player_id, stat, value)
                       SELECT ?, 'owned', COALESCE(MAX(owned), 0) FROM ownership WHERE player_id = ?
                     ON CONFLICT (player_id, stat) DO UPDATE SET value = MAX(value, excluded.value)`),
       addMark: p('INSERT OR IGNORE INTO progress_marks (player_id, kind, mark) VALUES (?, ?, ?)'),
       teamOf: p('SELECT team FROM players WHERE id = ?'),
-      metaGet: p('SELECT value FROM meta WHERE key = ?'),
-      metaSet: p('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)'),
-      // Pixels per team in every city / country (for colouring areas by the team that is winning).
-      cityTeams: p(`SELECT p.city AS id, pl.team, COUNT(*) AS n FROM pixels p JOIN players pl ON pl.id = p.owner_id
-                    WHERE p.canvas = ? AND p.city > 0 AND p.updated_at >= ? GROUP BY p.city, pl.team`),
-      countryTeams: p(`SELECT a.key AS id, pl.team, COUNT(*) AS n FROM pixels p JOIN players pl ON pl.id = p.owner_id
-                       JOIN areas a ON a.id = p.country
-                       WHERE p.canvas = ? AND p.country > 0 AND p.updated_at >= ? GROUP BY p.country, pl.team`),
+      // Pixels per team in every city / country (for colouring areas by the team that holds the most).
+      cityTeams: p(`SELECT city AS id, team, COUNT(*) AS n FROM pixels
+                    WHERE city > 0 AND updated_at >= ? GROUP BY city, team`),
+      countryTeams: p(`SELECT a.key AS id, p.team, COUNT(*) AS n FROM pixels p JOIN areas a ON a.id = p.country
+                       WHERE p.country > 0 AND p.updated_at >= ? GROUP BY p.country, p.team`),
     };
   }
 
-  /** Creates the schema, or upgrades an older database in place, step by step. */
+  /** Creates the schema, or upgrades an older database (see SCHEMA_VERSION). */
   private migrate() {
-    // Foreign-key checks are off while tables are renamed, copied and dropped (SQLite's advice for
-    // schema changes; it only works outside a transaction) and back on afterwards.
+    const versionNow = () => (this.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
+    const hasTable = (name: string) => !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name);
+    const before = versionNow();
+    if (before > SCHEMA_VERSION) {
+      throw new Error(`This database was made by a newer version of Colorland (schema ${before}). Update the game.`);
+    }
+    // An older game is about to be erased: keep a copy of it first.
+    if (before < SCHEMA_VERSION && hasTable('players')) this.saveCopyBeforeReset();
+    // Foreign-key checks are off while tables are swapped (SQLite's advice for schema changes; it
+    // only works outside a transaction) and back on afterwards.
     this.db.exec('PRAGMA foreign_keys = OFF');
     // IMMEDIATE takes the write lock before the version is read, so two servers starting at the same
     // moment cannot both run an upgrade: the second waits, then sees the database is up to date.
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const version = (this.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
+      const version = versionNow();
       if (version > SCHEMA_VERSION) {
         throw new Error(`This database was made by a newer version of Colorland (schema ${version}). Update the game.`);
       }
-      if (version === SCHEMA_VERSION) {
-        this.db.exec(SCHEMA + INDEXES);
-      } else {
-        const hasOld = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'players'").get();
-        if (version === 0 && hasOld) {
-          this.db.exec(`
-            ALTER TABLE players RENAME TO players_v0;
-            ALTER TABLE pixels  RENAME TO pixels_v0;
-            ALTER TABLE edits   RENAME TO edits_v0;
-          `);
-          this.db.exec(SCHEMA);
-          this.db.exec(`
-            INSERT INTO players (id, username, password_hash, team, created_at)
-              SELECT id, username, NULL, CASE WHEN abs(random()) % 2 = 0 THEN 'red' ELSE 'blue' END, created_at FROM players_v0;
-            INSERT INTO sessions (token, player_id, created_at) SELECT token, id, created_at FROM players_v0;
-            INSERT INTO pixels (canvas, x, y, color, owner_id, updated_at)
-              SELECT 'free', x, y, color, owner_id, updated_at FROM pixels_v0;
-            INSERT INTO edits (canvas, x, y, color, player_id, created_at)
-              SELECT 'free', x, y, color, player_id, created_at FROM edits_v0 ORDER BY id;
-            INSERT INTO ownership (player_id, canvas, owned)
-              SELECT owner_id, 'free', COUNT(*) FROM pixels GROUP BY owner_id;
-            DROP TABLE pixels_v0;
-            DROP TABLE edits_v0;
-            DROP TABLE players_v0;
-          `);
-        } else {
-          this.db.exec(SCHEMA);
-        }
-        if (version < 2) {
-          // v2: store only a hash of each session token. Existing devices stay signed in.
-          const rows = this.db.prepare('SELECT token FROM sessions').all() as { token: string }[];
-          const update = this.db.prepare('UPDATE sessions SET token = ? WHERE token = ?');
-          for (const { token } of rows) update.run(hashToken(token), token);
-        }
-        // v3: where each pixel is (city, country). Existing pixels are filled in by background lookups.
-        const pixelColumns = (this.db.prepare('PRAGMA table_info(pixels)').all() as { name: string }[]).map((c) => c.name);
-        if (!pixelColumns.includes('city')) this.db.exec('ALTER TABLE pixels ADD COLUMN city INTEGER');
-        if (!pixelColumns.includes('country')) this.db.exec('ALTER TABLE pixels ADD COLUMN country INTEGER');
-        this.db.exec(INDEXES);
-        this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
-      }
-      // Columns added since, which older versions of the game simply ignore (so a database can still
-      // be opened by them, e.g. after a rollback): players.hide_name.
-      const playerColumns = (this.db.prepare('PRAGMA table_info(players)').all() as { name: string }[]).map((c) => c.name);
-      if (!playerColumns.includes('hide_name')) this.db.exec('ALTER TABLE players ADD COLUMN hide_name INTEGER NOT NULL DEFAULT 0');
+      if (version < SCHEMA_VERSION && hasTable('players')) this.resetGame(version);
+      this.db.exec(SCHEMA + INDEXES);
+      this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       this.db.exec('COMMIT');
     } catch (e) {
       this.db.exec('ROLLBACK');
@@ -361,13 +307,61 @@ export class Store {
     }
   }
 
+  /**
+   * Upgrading from an older game (schema 0 to 3): accounts and signed-in devices are kept, each
+   * player on a new random team; everything drawn and earned is erased.
+   */
+  private resetGame(version: number) {
+    const columns = (table: string) => (this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name);
+    const playerCols = columns('players');
+    const hasSessions = !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions'").get();
+    this.db.exec(PLAYERS('players_new') + SESSIONS('sessions_new'));
+    this.db.exec(`
+      INSERT INTO players_new (id, username, password_hash, team, created_at)
+        SELECT id, username, ${playerCols.includes('password_hash') ? 'password_hash' : 'NULL'}, ${RANDOM_TEAM_SQL}, created_at FROM players;
+    `);
+    // Devices stay signed in. Before version 2 tokens were stored as they are (in version 0, one per
+    // player, on the player's row): only their hash is kept.
+    const sessions = (
+      hasSessions
+        ? this.db.prepare('SELECT token, player_id, created_at FROM sessions').all()
+        : playerCols.includes('token')
+          ? this.db.prepare('SELECT token, id AS player_id, created_at FROM players WHERE token IS NOT NULL').all()
+          : []
+    ) as { token: string; player_id: number; created_at: number }[];
+    const keep = this.db.prepare('INSERT OR IGNORE INTO sessions_new (token, player_id, created_at) VALUES (?, ?, ?)');
+    for (const s of sessions) keep.run(version < 2 ? hashToken(s.token) : s.token, s.player_id, s.created_at);
+    for (const t of ['sessions', 'players', ...OLD_GAME_TABLES]) this.db.exec(`DROP TABLE IF EXISTS ${t}`);
+    this.db.exec('ALTER TABLE players_new RENAME TO players; ALTER TABLE sessions_new RENAME TO sessions;');
+  }
+
+  /** Saves a copy of the database as it is, in "backups" next to it (once). */
+  private saveCopyBeforeReset() {
+    if (this.path === ':memory:' || this.path === '') return;
+    const dir = join(dirname(this.path), 'backups');
+    const file = join(dir, `${basename(this.path).replace(/\.db$/, '')}-before-four-teams.db`);
+    if (existsSync(file)) return;
+    try {
+      mkdirSync(dir, { recursive: true });
+      this.db.exec(`VACUUM INTO '${file.replaceAll("'", "''")}'`);
+      console.log(`[upgrade] the game starts afresh with four teams; the old game is saved in ${file}`);
+    } catch (e) {
+      console.warn(`[upgrade] could not save a copy of the old game: ${(e as Error).message}`);
+    }
+  }
+
   // ---------- accounts ----------
-  /** Creates a player (with an already-hashed password) and a session for this device. */
+  /** Creates a player (with an already-hashed password) on a random team, and a session for this device. */
   createPlayer(username: string, passwordHash: string): Player & { token: string } {
     const team = randomTeam();
     const res = this.q.insertPlayer.run(username, passwordHash, team, Date.now());
     const id = Number(res.lastInsertRowid);
     return { id, username, team, token: this.createSession(id) };
+  }
+
+  /** Moves a player to another team (tests and maintenance; their pixels keep the colour they have). */
+  setTeam(playerId: number, team: Team) {
+    this.q.setTeam.run(team, playerId);
   }
 
   /** Returns the new device token; only its hash is stored. */
@@ -411,15 +405,6 @@ export class Store {
     return this.q.playerByToken.get(tokenHash) as Player | undefined;
   }
 
-  /** Whether this player keeps their name off their pixels (for everyone but themselves). */
-  hidesName(playerId: number): boolean {
-    return !!(this.q.hidesName.get(playerId) as { hide_name: number } | undefined)?.hide_name;
-  }
-
-  setHideName(playerId: number, hide: boolean) {
-    this.q.setHideName.run(hide ? 1 : 0, playerId);
-  }
-
   teamOf(playerId: number): Team | undefined {
     return (this.q.teamOf.get(playerId) as { team: Team } | undefined)?.team;
   }
@@ -429,18 +414,14 @@ export class Store {
   }
 
   // ---------- stats & leaderboards ----------
-  private canvasStats(playerId: number, canvas: CanvasId): CanvasStats {
-    const owned = (this.q.owned.get(playerId, canvas) as { owned: number } | undefined)?.owned ?? 0;
-    return { owned, rank: (this.q.rank.get(canvas, owned) as { r: number }).r };
-  }
-
   statsById(id: number): PlayerStats {
     const p = this.q.playerById.get(id) as unknown as Player;
+    const owned = (this.q.owned.get(id) as { owned: number } | undefined)?.owned ?? 0;
     return {
       username: p.username,
       team: p.team,
-      free: this.canvasStats(id, 'free'),
-      battle: this.canvasStats(id, 'battle'),
+      owned,
+      rank: (this.q.rank.get(owned) as { r: number }).r,
       level: levelOf(xpOf(this.progress(id))),
     };
   }
@@ -450,11 +431,11 @@ export class Store {
     return p ? this.statsById(p.id) : undefined;
   }
 
-  worldLeaderboard(canvas: CanvasId, limit = 20) {
-    const teams: Record<Team, number> = { red: 0, blue: 0 };
-    for (const row of this.q.teamTotals.all(canvas) as { team: Team; n: number }[]) teams[row.team] = row.n ?? 0;
+  worldLeaderboard(limit = 20) {
+    const teams = noTeams();
+    for (const row of this.q.teamTotals.all() as { team: Team; n: number }[]) teams[row.team] = row.n ?? 0;
     return {
-      entries: this.q.top.all(canvas, limit) as unknown as LeaderboardEntry[],
+      entries: this.q.top.all(limit) as unknown as LeaderboardEntry[],
       teams,
       players: (this.q.playerCount.get() as { n: number }).n,
     };
@@ -462,69 +443,55 @@ export class Store {
 
   // ---------- pixels ----------
   /**
-   * Applies one edit atomically: last write wins, history and ownership counters stay consistent.
-   * No-ops (`changed: false`): on the free canvas, repainting your own pixel the colour it already is;
-   * on the battle canvas, painting a pixel that is already your team's colour.
+   * Turns these cells `team`'s colour, drawn by `playerId`, in one transaction. Cells that are
+   * already that team's (drawn by you or a teammate) stay as they are. Returns the cells that
+   * changed, with who held them before; history and everyone's counters stay consistent.
    */
-  paint(canvas: CanvasId, x: number, y: number, color: number, playerId: number, place?: PlaceIds | null) {
+  paintCells(cells: Cell[], team: Team, playerId: number, placeOf?: (x: number, y: number) => PlaceIds | null | undefined): Painted[] {
     const now = Date.now();
-    let prev: { owner_id: number; color: number } | undefined;
+    const out: Painted[] = [];
+    const seen = new Set<string>();
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      prev = this.q.prevPixel.get(canvas, x, y) as typeof prev;
-      const noop =
-        prev && prev.color === color && (canvas === 'battle' || prev.owner_id === playerId);
-      if (noop) {
-        this.db.exec('ROLLBACK');
-        return { pixel: this.pixel(canvas, x, y)!, prevOwnerId: prev!.owner_id, changed: false };
-      }
-      this.q.upsertPixel.run(canvas, x, y, color, playerId, now, place?.city ?? null, place?.country ?? null);
-      this.q.insertEdit.run(canvas, x, y, color, playerId, now);
-      if (!prev || prev.owner_id !== playerId) {
-        this.q.addOwned.run(playerId, canvas, 1);
-        if (prev) this.q.addOwned.run(prev.owner_id, canvas, -1);
+      for (const { x, y } of cells) {
+        const key = `${x}:${y}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const prev = this.q.prevPixel.get(x, y) as { owner_id: number; team: Team } | undefined;
+        if (prev?.team === team) continue;
+        const place = placeOf?.(x, y);
+        this.q.upsertPixel.run(x, y, team, playerId, now, place?.city ?? null, place?.country ?? null);
+        this.q.insertEdit.run(x, y, team, playerId, now);
+        this.q.addOwned.run(playerId, 1);
+        if (prev) this.q.addOwned.run(prev.owner_id, -1);
+        out.push({ pixel: { x, y, team, t: now }, prevOwnerId: prev?.owner_id ?? null, prevTeam: prev?.team ?? null });
       }
       this.db.exec('COMMIT');
     } catch (e) {
       this.db.exec('ROLLBACK');
       throw e;
     }
-    return { pixel: this.pixel(canvas, x, y)!, prevOwnerId: prev?.owner_id ?? null, changed: true };
+    return out;
+  }
+
+  /** One cell (see paintCells): what changed, or null if it was already that team's. */
+  paint(x: number, y: number, team: Team, playerId: number, place?: PlaceIds | null): Painted | null {
+    return this.paintCells([{ x, y }], team, playerId, () => place)[0] ?? null;
+  }
+
+  /** Drawn pixels inside an inclusive cell rectangle, with who drew each (for leaderboards only). */
+  region(x0: number, y0: number, x1: number, y1: number): (PixelDTO & { owner: string })[] {
+    return this.q.region.all(x0, x1, y0, y1) as unknown as (PixelDTO & { owner: string })[];
+  }
+
+  /** Drawn pixels inside an inclusive cell rectangle, as players see them: team only. */
+  chunk(x0: number, y0: number, x1: number, y1: number): PixelDTO[] {
+    return this.q.chunk.all(x0, x1, y0, y1) as unknown as PixelDTO[];
   }
 
   /**
-   * Makes a pixel unpainted again (Free draw's eraser): it leaves its owner's count, and the history
-   * records it as colour ERASED. An unpainted pixel stays as it is (`changed: false`).
-   */
-  erase(canvas: CanvasId, x: number, y: number, playerId: number) {
-    const now = Date.now();
-    const gone: PixelDTO = { x, y, color: ERASED, owner: null, t: now };
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const prev = this.q.prevPixel.get(canvas, x, y) as { owner_id: number } | undefined;
-      if (!prev) {
-        this.db.exec('ROLLBACK');
-        return { pixel: gone, prevOwnerId: null, changed: false };
-      }
-      this.q.deletePixel.run(canvas, x, y);
-      this.q.insertEdit.run(canvas, x, y, ERASED, playerId, now);
-      this.q.addOwned.run(prev.owner_id, canvas, -1);
-      this.db.exec('COMMIT');
-      return { pixel: gone, prevOwnerId: prev.owner_id, changed: true };
-    } catch (e) {
-      this.db.exec('ROLLBACK');
-      throw e;
-    }
-  }
-
-  /** Painted pixels inside an inclusive cell rectangle. */
-  region(canvas: CanvasId, x0: number, y0: number, x1: number, y1: number): PixelDTO[] {
-    return this.q.region.all(canvas, x0, x1, y0, y1) as unknown as PixelDTO[];
-  }
-
-  /**
-   * Map tiles at `level` (0–grid level) where something has happened, busiest first: pixels painted
-   * there (either canvas), and ~1 km place tiles looked up there (where players have been located).
+   * Map tiles at `level` (0–grid level) where something has happened, busiest first: pixels drawn
+   * there, and ~1 km place tiles looked up there (where players have been located).
    */
   activeTiles(level: number, gridLevel: number, placeTileLevel: number): { x: number; y: number; n: number }[] {
     const tally = new Map<string, { x: number; y: number; n: number }>();
@@ -544,35 +511,31 @@ export class Store {
     return [...tally.values()].sort((a, b) => b.n - a.n);
   }
 
-  /** The same, as player `viewerId` (0: nobody signed in) may see them: see hidesName. */
-  regionSeenBy(canvas: CanvasId, x0: number, y0: number, x1: number, y1: number, viewerId: number): PixelDTO[] {
-    return this.q.regionSeen.all(viewerId, canvas, x0, x1, y0, y1) as unknown as PixelDTO[];
-  }
-
-  regionColors(canvas: CanvasId, x0: number, y0: number, x1: number, y1: number) {
-    return this.q.regionColors.all(canvas, x0, x1, y0, y1) as unknown as { x: number; y: number; color: number }[];
+  /** Each drawn pixel's team in a rectangle, oldest first (for overview tiles). */
+  regionTeams(x0: number, y0: number, x1: number, y1: number) {
+    return this.q.regionTeams.all(x0, x1, y0, y1) as unknown as { x: number; y: number; team: Team }[];
   }
 
   /**
-   * Painted pixels per block of 2^shift × 2^shift cells, busiest first, as flat [x, y, n, …] where
+   * Drawn pixels per block of 2^shift × 2^shift cells, busiest first, as flat [x, y, n, …] where
    * (x, y) is the cell at the average position of the block's pixels: a heat spot drawn there stays
    * on top of the actual pixels at any zoom.
    */
-  density(canvas: CanvasId, shift: number, x0: number, y0: number, x1: number, y1: number, limit: number): number[] {
-    const rows = this.q.density.all(shift, shift, canvas, x0, x1, y0, y1, limit) as { ax: number; ay: number; n: number }[];
+  density(shift: number, x0: number, y0: number, x1: number, y1: number, limit: number): number[] {
+    const rows = this.q.density.all(shift, shift, x0, x1, y0, y1, limit) as { ax: number; ay: number; n: number }[];
     const out: number[] = [];
     for (const r of rows) out.push(r.ax, r.ay, r.n);
     return out;
   }
 
-  pixel(canvas: CanvasId, x: number, y: number): PixelDTO | undefined {
-    return this.q.pixel.get(canvas, x, y) as unknown as PixelDTO | undefined;
+  pixel(x: number, y: number): PixelDTO | undefined {
+    return this.q.pixel.get(x, y) as unknown as PixelDTO | undefined;
   }
 
-  /** The most recent `limit` edits in a rectangle, oldest first. */
-  edits(canvas: CanvasId, x0: number, y0: number, x1: number, y1: number, limit: number): EditTuple[] {
-    const rows = this.q.edits.all(canvas, x0, x1, y0, y1, limit) as { x: number; y: number; color: number; t: number }[];
-    return rows.reverse().map((r) => [r.x, r.y, r.color, r.t]);
+  /** The most recent `limit` changes in a rectangle, oldest first, each as its team's colour. */
+  edits(x0: number, y0: number, x1: number, y1: number, limit: number): EditTuple[] {
+    const rows = this.q.edits.all(x0, x1, y0, y1, limit) as { x: number; y: number; team: Team; t: number }[];
+    return rows.reverse().map((r) => [r.x, r.y, TEAM_COLORS[r.team], r.t]);
   }
 
   // ---------- achievements and levels ----------
@@ -586,14 +549,14 @@ export class Store {
   }
 
   /**
-   * Adds what a player just did to their counts: `add` to the plain counts, and the days, places and
-   * colours in `marks` (each counted once, the first time). Their best "owned at once" is updated
-   * from their ownership counters.
+   * Adds what a player just did to their counts: `add` to the plain counts, and the days and places
+   * in `marks` (each counted once, the first time). Their best "held at once" is updated from their
+   * ownership counter.
    */
   recordProgress(
     playerId: number,
-    add: Partial<Record<'painted' | 'battle' | 'captured', number>>,
-    marks: { kind: 'days' | 'places' | 'colors'; mark: number }[],
+    add: Partial<Record<'painted' | 'distance' | 'captured', number>>,
+    marks: { kind: 'days' | 'places'; mark: number }[],
   ) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -607,66 +570,6 @@ export class Store {
       this.db.exec('ROLLBACK');
       throw e;
     }
-  }
-
-  /**
-   * Counts what everyone painted before achievements existed, from the edit history (once per
-   * database: true when it did). `placeShift`: cells per place tile, as a shift (see placeMark).
-   */
-  countPastProgress(placeShift: number): boolean {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      if (this.q.metaGet.get('progress')) {
-        this.db.exec('COMMIT');
-        return false;
-      }
-      this.db.exec(`
-        DELETE FROM progress;
-        DELETE FROM progress_marks;
-        INSERT INTO progress (player_id, stat, value)
-          SELECT player_id, 'painted', COUNT(*) FROM edits WHERE color != ${ERASED} GROUP BY player_id;
-        INSERT INTO progress (player_id, stat, value)
-          SELECT player_id, 'battle', COUNT(*) FROM edits WHERE canvas = 'battle' GROUP BY player_id;
-        INSERT INTO progress (player_id, stat, value)
-          SELECT e.player_id, 'captured', COUNT(*) FROM (
-            SELECT player_id, LAG(player_id) OVER (PARTITION BY x, y ORDER BY id) AS prev FROM edits WHERE canvas = 'battle'
-          ) e JOIN players a ON a.id = e.player_id JOIN players b ON b.id = e.prev
-          WHERE a.team != b.team GROUP BY e.player_id;
-        INSERT INTO progress (player_id, stat, value)
-          SELECT player_id, 'owned', MAX(owned) FROM ownership GROUP BY player_id;
-        INSERT OR IGNORE INTO progress_marks (player_id, kind, mark)
-          SELECT DISTINCT player_id, 'days', created_at / 86400000 FROM edits WHERE color != ${ERASED};
-        INSERT OR IGNORE INTO progress_marks (player_id, kind, mark)
-          SELECT DISTINCT player_id, 'colors', color FROM edits WHERE canvas = 'free' AND color != ${ERASED};
-      `);
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO progress_marks (player_id, kind, mark)
-             SELECT DISTINCT player_id, 'places', (x >> ?) * 65536 + (y >> ?) FROM edits WHERE color != ${ERASED}`,
-        )
-        .run(placeShift, placeShift);
-      this.db.exec(`
-        INSERT INTO progress (player_id, stat, value)
-          SELECT player_id, kind, COUNT(*) FROM progress_marks GROUP BY player_id, kind;
-      `);
-      this.q.metaSet.run('progress', String(Date.now()));
-      this.db.exec('COMMIT');
-      return true;
-    } catch (e) {
-      this.db.exec('ROLLBACK');
-      throw e;
-    }
-  }
-
-  // ---------- paint charges ----------
-  /** A player's stored paint charges on a canvas (see shared/charges.ts), or null if never used. */
-  charges(playerId: number, canvas: CanvasId): StoredCharges | null {
-    const row = this.q.charges.get(playerId, canvas) as { count: number; at: number } | undefined;
-    return row ? { count: row.count, at: row.at } : null;
-  }
-
-  setCharges(playerId: number, canvas: CanvasId, c: StoredCharges) {
-    this.q.setCharges.run(playerId, canvas, c.count, c.at);
   }
 
   // ---------- neighbourhood cache ----------
@@ -699,15 +602,15 @@ export class Store {
 
   // ---------- city / country ----------
   /**
-   * Leaderboard rows (pixels owned right now that were painted at or after `since`; 0 = all time),
+   * Leaderboard rows (pixels held right now that were drawn at or after `since`; 0 = all time),
    * worldwide or in one city or country, most first.
    */
-  boardRows(canvas: CanvasId, since: number, area?: { kind: 'city' | 'country'; id: number }): LeaderboardEntry[] {
+  boardRows(since: number, area?: { kind: 'city' | 'country'; id: number }): LeaderboardEntry[] {
     const rows = !area
-      ? this.q.boardWorld.all(canvas, since)
+      ? this.q.boardWorld.all(since)
       : area.kind === 'city'
-        ? this.q.boardCity.all(canvas, area.id, since)
-        : this.q.boardCountry.all(canvas, area.id, since);
+        ? this.q.boardCity.all(area.id, since)
+        : this.q.boardCountry.all(area.id, since);
     return rows as unknown as LeaderboardEntry[];
   }
 
@@ -745,10 +648,10 @@ export class Store {
 
   /**
    * Pixels per team in each city (keyed by area id) or country (keyed by its "country:xx" key),
-   * painted at or after `since`.
+   * drawn at or after `since`.
    */
-  teamsByArea(canvas: CanvasId, kind: 'city' | 'country', since: number): Map<string, Record<Team, number>> {
-    const rows = (kind === 'city' ? this.q.cityTeams : this.q.countryTeams).all(canvas, since) as {
+  teamsByArea(kind: 'city' | 'country', since: number): Map<string, Record<Team, number>> {
+    const rows = (kind === 'city' ? this.q.cityTeams : this.q.countryTeams).all(since) as {
       id: number | string;
       team: Team;
       n: number;
@@ -756,7 +659,7 @@ export class Store {
     const out = new Map<string, Record<Team, number>>();
     for (const r of rows) {
       const key = String(r.id);
-      const t = out.get(key) ?? { red: 0, blue: 0 };
+      const t = out.get(key) ?? noTeams();
       t[r.team] += r.n;
       out.set(key, t);
     }
@@ -791,7 +694,7 @@ export class Store {
 
   /** Fills in the city and country of pixels in a cell rectangle that do not have them yet. */
   stampPlaces(place: PlaceIds, { x0, y0, x1, y1 }: { x0: number; y0: number; x1: number; y1: number }) {
-    for (const canvas of ['free', 'battle'] as const) this.q.stampPlaces.run(place.city, place.country, canvas, x0, x1, y0, y1);
+    this.q.stampPlaces.run(place.city, place.country, x0, x1, y0, y1);
   }
 
   /** Map tiles (of 2^shift cells) holding pixels whose city and country are not known yet. */

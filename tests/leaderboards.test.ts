@@ -12,8 +12,8 @@ import { io as connect, type Socket } from 'socket.io-client';
 import { createApp, type AppOptions } from '../server/app.js';
 import { Store } from '../server/db.js';
 import { Places, parseNominatim, PLACE_TILE_LEVEL, type PlaceInfo } from '../server/places.js';
-import { lngLatToCell } from '../shared/grid.js';
-import type { AreaMap, Leaderboard, LocationStatus, PaintResult } from '../shared/protocol.js';
+import { gridToLngLat, lngLatToCell, type Cell } from '../shared/grid.js';
+import { noTeams, type AreaMap, type DrawStatus, type Leaderboard, type LocationStatus, type Team } from '../shared/protocol.js';
 
 const LEVEL = 21;
 const DAY = 24 * 3600_000;
@@ -66,7 +66,6 @@ const opts: AppOptions = {
   gridLevel: LEVEL,
   maxAccuracyMeters: 150,
   relaxedAccuracyMeters: 5000,
-  locationTtlMs: 120_000,
   maxSpeedMps: 120,
   devLocationAllowed: false,
   localTools: false,
@@ -82,7 +81,8 @@ let app: ReturnType<typeof createApp>;
 let url = '';
 const sockets: Socket[] = [];
 const tokens: Record<string, string> = {};
-const teams: Record<string, 'red' | 'blue'> = {};
+/** Each player's team, set by the test (one per team). */
+const TEAM_OF: Record<string, Team> = { ann: 'red', ben: 'blue', cat: 'green', dan: 'yellow' };
 
 async function register(username: string) {
   const r = await fetch(`${url}/api/register`, {
@@ -90,9 +90,9 @@ async function register(username: string) {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ username, password: 'secret123' }),
   });
-  const body = (await r.json()) as { token: string; team: 'red' | 'blue' };
+  const body = (await r.json()) as { token: string };
   tokens[username] = body.token;
-  teams[username] = body.team;
+  app.store.setTeam(app.store.playerByName(username)!.id, TEAM_OF[username]);
 }
 async function enter(username: string, at: { lat: number; lng: number }) {
   const s = connect(url, { auth: { token: tokens[username] }, transports: ['websocket'], forceNew: true });
@@ -105,12 +105,24 @@ async function enter(username: string, at: { lat: number; lng: number }) {
   assert.ok(loc.ok);
   return s;
 }
-const paint = (s: Socket, x: number, y: number) => s.emitWithAck('paint', { canvas: 'free', x, y, color: '#3366ff' }) as Promise<PaintResult>;
 const cellOf = (p: { lat: number; lng: number }) => lngLatToCell(p.lng, p.lat, LEVEL);
+/** Draws the cells in a row going east from `from` (walking there with drawing on, then off). */
+async function drawRow(s: Socket, from: Cell, n: number) {
+  assert.deepEqual(await s.emitWithAck('draw', { on: true }), { ok: true, drawing: true } satisfies DrawStatus);
+  let painted = 0;
+  for (let i = 0; i < n; i++) {
+    const [lng, lat] = gridToLngLat(from.x + i + 0.5, from.y + 0.5, LEVEL);
+    const r = (await s.emitWithAck('location', { lat, lng, accuracy: 5 })) as LocationStatus;
+    assert.ok(r.ok && r.drawn, JSON.stringify(r));
+    painted += r.drawn.painted;
+  }
+  await s.emitWithAck('draw', { on: false });
+  return painted;
+}
 
 async function board(scope: string, period = 'all', at?: { lat: number; lng: number }, as?: string): Promise<Leaderboard> {
   const c = at ? cellOf(at) : undefined;
-  const q = `canvas=free&scope=${scope}&period=${period}${c ? `&x=${c.x}&y=${c.y}` : ''}`;
+  const q = `scope=${scope}&period=${period}${c ? `&x=${c.x}&y=${c.y}` : ''}`;
   const r = await fetch(`${url}/api/leaderboard?${q}`, { headers: as ? { authorization: `Bearer ${tokens[as]}` } : {} });
   assert.equal(r.status, 200, await r.clone().text());
   return r.json() as Promise<Leaderboard>;
@@ -132,13 +144,13 @@ test('city, country and world leaderboards, over every time frame', async () => 
   const ann = await enter('ann', PARIS);
   const ben = await enter('ben', LYON);
   const cat = await enter('cat', BERLIN);
-  // Asking for your city's board waits for the first lookup, so the paints below are stamped at once.
+  // Asking for your city's board waits for the first lookup, so the pixels below are stamped at once.
   for (const p of [PARIS, LYON, BERLIN]) assert.equal((await board('city', 'all', p)).area?.status, undefined);
 
   const paris = cellOf(PARIS), lyon = cellOf(LYON), berlin = cellOf(BERLIN);
-  for (let i = 0; i < 3; i++) assert.ok((await paint(ann, paris.x + i, paris.y)).ok);
-  for (let i = 0; i < 2; i++) assert.ok((await paint(ben, lyon.x + i, lyon.y)).ok);
-  for (let i = 0; i < 4; i++) assert.ok((await paint(cat, berlin.x + i - 1, berlin.y)).ok); // a new player's 5×5 square
+  assert.equal(await drawRow(ann, paris, 3), 3);
+  assert.equal(await drawRow(ben, lyon, 2), 2);
+  assert.equal(await drawRow(cat, { x: berlin.x - 1, y: berlin.y }, 4), 4);
 
   const parisBoard = await board('city', 'all', PARIS);
   assert.deepEqual(parisBoard.area && [parisBoard.area.name, parisBoard.area.kind], ['Paris', 'city']);
@@ -147,14 +159,15 @@ test('city, country and world leaderboards, over every time frame', async () => 
   const france = await board('country', 'all', LYON);
   assert.equal(france.area?.name, 'France');
   assert.deepEqual(ranking(france), [['ann', 3], ['ben', 2]], 'a country counts all its cities');
-  assert.equal(france.teams.red + france.teams.blue, 5);
+  assert.deepEqual(france.teams, { red: 3, blue: 2, green: 0, yellow: 0 });
+  assert.deepEqual(france.entries.map((e) => e.team), ['red', 'blue']);
   assert.deepEqual(ranking(await board('country', 'all', BERLIN)), [['cat', 4]]);
   assert.deepEqual(ranking(await board('world')), [['cat', 4], ['ann', 3], ['ben', 2]]);
 
-  // Age the pixels: ann painted two of hers 2 days ago, ben one of his 400 days ago, cat all 40 days ago.
+  // Age the pixels: ann drew two of hers 2 days ago, ben one of his 400 days ago, cat all 40 days ago.
   const db = new DatabaseSync(opts.dbPath);
   const age = (x: number, y: number, ms: number) =>
-    db.prepare("UPDATE pixels SET updated_at = ? WHERE canvas = 'free' AND x = ? AND y = ?").run(Date.now() - ms, x, y);
+    db.prepare('UPDATE pixels SET updated_at = ? WHERE x = ? AND y = ?').run(Date.now() - ms, x, y);
   age(paris.x + 1, paris.y, 2 * DAY);
   age(paris.x + 2, paris.y, 2 * DAY);
   age(lyon.x + 1, lyon.y, 400 * DAY);
@@ -171,7 +184,7 @@ test('city, country and world leaderboards, over every time frame', async () => 
   assert.deepEqual(ranking(await board('country', 'month', BERLIN)), [], 'nothing recent in Germany');
   assert.equal((await board('world', 'day')).players, 2);
   const week = await board('world', 'week');
-  assert.equal(week.teams.red + week.teams.blue, 4);
+  assert.deepEqual(week.teams, { red: 3, blue: 1, green: 0, yellow: 0 });
 
   // The neighbourhood board (here the radius around you) has time frames too.
   assert.deepEqual(ranking(await board('hood', 'all', PARIS)), [['ann', 3]]);
@@ -186,13 +199,13 @@ test('city, country and world leaderboards, over every time frame', async () => 
   assert.equal((await board('world', 'day')).you, undefined, 'no place without signing in');
 });
 
-test('pixels painted while their city is still being looked up are counted once it is known', async () => {
+test('pixels drawn while their city is still being looked up are counted once it is known', async () => {
   const dan = await enter('dan', ROME); // starts the (slow) lookup
   const waiting = await board('city', 'all', ROME);
   assert.deepEqual(waiting.area, { id: null, name: 'Your city', kind: 'city', status: 'pending' });
   assert.deepEqual(waiting.entries, []);
   const rome = cellOf(ROME);
-  assert.ok((await paint(dan, rome.x, rome.y)).ok);
+  assert.equal(await drawRow(dan, rome, 1), 1);
   releaseRome();
   const city = await board('city', 'all', ROME);
   assert.equal(city.area?.name, 'Rome');
@@ -213,12 +226,11 @@ test('at sea there is no city or country; failed lookups are explained and not r
 
 test('leaderboard requests are checked; "nearby" still means the neighbourhood board', async () => {
   const status = async (q: string) => (await fetch(`${url}/api/leaderboard?${q}`)).status;
-  assert.equal(await status('canvas=free&scope=galaxy'), 400);
-  assert.equal(await status('canvas=free&period=decade'), 400);
-  assert.equal(await status('canvas=free&scope=city'), 400, 'a city board needs your location');
-  assert.equal(await status('canvas=moon'), 400);
+  assert.equal(await status('scope=galaxy'), 400);
+  assert.equal(await status('period=decade'), 400);
+  assert.equal(await status('scope=city'), 400, 'a city board needs your location');
   const c = cellOf(PARIS);
-  const old = (await (await fetch(`${url}/api/leaderboard?canvas=free&scope=nearby&x=${c.x}&y=${c.y}`)).json()) as Leaderboard;
+  const old = (await (await fetch(`${url}/api/leaderboard?scope=nearby&x=${c.x}&y=${c.y}`)).json()) as Leaderboard;
   assert.equal(old.scope, 'hood');
   assert.equal(old.period, 'all');
   const world = await board('world');
@@ -234,34 +246,30 @@ async function areas(q: string): Promise<AreaMap> {
 }
 const around = (p: { lat: number; lng: number }, d = 0.3) => `w=${p.lng - d}&s=${p.lat - d}&e=${p.lng + d}&n=${p.lat + d}`;
 
-test('city borders on the map, coloured by the winning team on the competition canvas', async () => {
+test('city borders on the map, each with every team\'s pixels there', async () => {
   const paris = (await board('city', 'all', PARIS)).area!;
   // The outline is fetched once when the city is first found.
   let map = await areas(`scope=city&${around(PARIS)}`);
   assert.deepEqual(map.areas.map((a) => [a.id, a.name]), [[paris.id, 'Paris']]);
   assert.equal(map.areas[0].geometry?.type, 'Polygon');
   assert.deepEqual(map.areas[0].bbox.map((v) => Math.round(v * 100) / 100), [2.24, 48.81, 2.34, 48.91]);
-  assert.deepEqual(map.scores, {}, 'no team colours on the free canvas');
+  assert.deepEqual(map.scores[paris.id!], { red: 3, blue: 0, green: 0, yellow: 0 });
   assert.equal((await board('city', 'all', PARIS)).area?.bbox?.length, 4, 'the board knows where the city is');
   map = await areas(`scope=city&${around(PARIS)}&have=${paris.id}`);
   assert.equal(map.areas[0].geometry, undefined, 'outlines the client already has are not sent again');
 
-  // Competition: ann and ben paint in Paris; the colour is whoever has more there.
-  const ann = await enter('ann', PARIS);
+  // Ben (blue) draws two pixels in Paris too; the map colours each area by the team with the most.
   const ben = await enter('ben', { lat: PARIS.lat + 0.0002, lng: PARIS.lng });
   const c = cellOf(PARIS);
-  const battle = (s: Socket, x: number, y: number) => s.emitWithAck('paint', { canvas: 'battle', x, y, color: '#000000' }) as Promise<PaintResult>;
-  for (let i = 0; i < 3; i++) assert.ok((await battle(ann, c.x + i, c.y + 2)).ok);
-  assert.ok((await battle(ben, c.x, c.y - 2)).ok);
-  const expect: Record<'red' | 'blue', number> = { red: 0, blue: 0 };
-  expect[teams.ann] += 3;
-  expect[teams.ben] += 1;
-  map = await areas(`canvas=battle&scope=city&${around(PARIS)}`);
+  assert.equal(await drawRow(ben, { x: c.x, y: c.y - 2 }, 2), 2);
+  const expect = { ...noTeams(), red: 3, blue: 2 };
+  map = await areas(`scope=city&${around(PARIS)}`);
   assert.deepEqual(map.scores[paris.id!], expect);
-  const countries = await areas(`canvas=battle&scope=country&w=-10&s=35&e=20&n=60`);
-  assert.deepEqual(countries.scores.fr, expect, 'countries are scored by their ISO code');
+  const countries = await areas(`scope=country&w=-10&s=35&e=20&n=60`);
+  assert.deepEqual(countries.scores.fr, { ...expect, blue: 4 }, 'countries are scored by their ISO code (Lyon too)');
+  assert.deepEqual(countries.scores.de, { ...noTeams(), green: 4 });
   assert.deepEqual(countries.areas, [], 'country borders ship with the game');
-  assert.deepEqual((await areas('canvas=battle&scope=city&period=day&' + around(LYON))).scores, {});
+  assert.deepEqual((await areas('scope=city&period=day&' + around(LYON))).scores[(await board('city', 'all', LYON)).area!.id!], { ...noTeams(), blue: 1 });
 
   // Views too big for city borders say so.
   assert.equal((await areas('scope=city&w=-20&s=30&e=20&n=60')).zoomIn, true);
@@ -272,18 +280,18 @@ test('city borders on the map, coloured by the winning team on the competition c
 test('any city, country or neighbourhood picked on the map has a leaderboard', async () => {
   const parisId = (await board('city', 'all', PARIS)).area!.id!;
   const picked = async (scope: string, id: string, period = 'all') => {
-    const r = await fetch(`${url}/api/leaderboard?canvas=free&scope=${scope}&period=${period}&area=${encodeURIComponent(id)}`);
+    const r = await fetch(`${url}/api/leaderboard?scope=${scope}&period=${period}&area=${encodeURIComponent(id)}`);
     return { status: r.status, body: (await r.json()) as Leaderboard };
   };
   const city = await picked('city', parisId);
   assert.equal(city.body.area?.name, 'Paris');
-  assert.deepEqual(ranking(city.body), [['ann', 3]]);
+  assert.deepEqual(ranking(city.body), [['ann', 3], ['ben', 2]]);
   const france = await picked('country', 'fr', 'day');
   assert.deepEqual(france.body.area && [france.body.area.id, france.body.area.name], ['fr', 'France']);
-  assert.deepEqual(ranking(france.body), [['ann', 1], ['ben', 1]]);
+  assert.deepEqual(ranking(france.body), [['ben', 3], ['ann', 1]]);
   assert.equal((await board('country', 'all', BERLIN)).area?.id, 'de', 'your own country board uses the same id');
   const japan = await picked('country', 'jp');
-  assert.deepEqual([japan.status, japan.body.area?.name, japan.body.entries.length], [200, 'Japan', 0], 'nobody has painted there yet');
+  assert.deepEqual([japan.status, japan.body.area?.name, japan.body.entries.length], [200, 'Japan', 0], 'nobody has drawn there yet');
   assert.equal((await picked('country', 'zz')).status, 404);
   assert.equal((await picked('city', '999999')).status, 404);
   assert.equal((await picked('city', 'fr')).status, 404);
@@ -325,9 +333,8 @@ test('Places: older pixels get their city and country in the background', async 
   const places = new Places(store, (lng, lat) => (calls++, fakePlaces(lng, lat)), LEVEL, 1000);
   const shift = LEVEL - PLACE_TILE_LEVEL;
   const p = cellOf(PARIS), s = cellOf(SEA);
-  store.paint('free', p.x, p.y, 0xff0000, zed.id);
-  store.paint('battle', p.x, p.y, 0xff0000, zed.id);
-  store.paint('free', s.x, s.y, 0xff0000, zed.id);
+  store.paint(p.x, p.y, 'red', zed.id);
+  store.paint(s.x, s.y, 'red', zed.id);
   assert.equal(store.unplacedTiles(shift, 10).length, 2);
   places.backfill();
   const paris = await places.at(p.x, p.y);
@@ -336,45 +343,16 @@ test('Places: older pixels get their city and country in the background', async 
   assert.equal(paris?.city?.name, 'Paris');
   assert.deepEqual(await places.at(s.x, s.y), { city: null, country: null });
   assert.equal(store.unplacedTiles(shift, 10).length, 0, 'every pixel is placed, the one at sea as "none"');
-  for (const canvas of ['free', 'battle'] as const) {
-    assert.deepEqual(store.boardRows(canvas, 0, { kind: 'city', id: paris!.city!.id }).map((r) => [r.username, r.value]), [['zed', 1]]);
-  }
-  // A pixel painted without a stamp in a tile that is already known is filled in without a lookup.
-  store.paint('free', p.x + 1, p.y, 0xff0000, zed.id);
+  assert.deepEqual(store.boardRows(0, { kind: 'city', id: paris!.city!.id }).map((r) => [r.username, r.value]), [['zed', 1]]);
+  // A pixel drawn without a stamp in a tile that is already known is filled in without a lookup.
+  store.paint(p.x + 1, p.y, 'red', zed.id);
   places.backfill();
   assert.equal(calls, 2);
-  assert.equal(store.boardRows('free', 0, { kind: 'country', id: paris!.country!.id })[0].value, 2);
-  // Repainting a pixel without a stamp keeps the one it has.
-  store.paint('free', p.x, p.y, 0x00ff00, zed.id, null);
-  assert.equal(store.boardRows('free', 0, { kind: 'country', id: paris!.country!.id })[0].value, 2);
+  assert.equal(store.boardRows(0, { kind: 'country', id: paris!.country!.id })[0].value, 2);
+  // Taking a pixel over without a stamp keeps the one it has.
+  store.paint(p.x, p.y, 'blue', zed.id, null);
+  assert.equal(store.boardRows(0, { kind: 'country', id: paris!.country!.id })[0].value, 2);
   store.close();
-});
-
-test('a database from before city and country boards is upgraded in place', () => {
-  const path = join(dir, 'v2.db');
-  const store = new Store(path);
-  const p = store.createPlayer('old', 'x');
-  store.paint('free', 10, 20, 0xff0000, p.id, { city: 1, country: 1 });
-  store.close();
-  // Turn it back into a version-2 database: no city/country columns or tables.
-  const db = new DatabaseSync(path);
-  db.exec(`
-    DROP INDEX pixels_city; DROP INDEX pixels_country; DROP INDEX pixels_unplaced; DROP INDEX pixels_recent;
-    ALTER TABLE pixels DROP COLUMN city; ALTER TABLE pixels DROP COLUMN country;
-    DROP TABLE areas; DROP TABLE place_tiles;
-    PRAGMA user_version = 2;
-  `);
-  db.close();
-  const upgraded = new Store(path);
-  assert.equal(upgraded.region('free', 0, 0, 100, 100).length, 1, 'pixels are kept');
-  assert.equal(upgraded.statsById(p.id).free.owned, 1);
-  assert.deepEqual(upgraded.unplacedTiles(LEVEL - PLACE_TILE_LEVEL, 10).map((t) => ({ ...t })), [{ tx: 0, ty: 0 }], 'and wait for a lookup');
-  assert.deepEqual(upgraded.boardRows('free', 0).map((r) => [r.username, r.value]), [['old', 1]]);
-  upgraded.close();
-  const check = new DatabaseSync(path);
-  assert.equal((check.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 3);
-  check.close();
-  new Store(path).close(); // opening again is a no-op
 });
 
 test('OpenStreetMap (Nominatim) replies are read into a city and a country', () => {

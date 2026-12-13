@@ -5,7 +5,7 @@ import { IconClose, Logo } from './icons';
 
 /**
  * Sign up or log in. `onClose` (the × or Escape) puts it away so the map can be looked around
- * without an account; the game offers it again whenever they want to paint.
+ * without an account; the game offers it again whenever they want to draw.
  */
 export function Onboarding({
   onDone,
@@ -24,7 +24,7 @@ export function Onboarding({
   const [busy, setBusy] = useState(false);
   const [joined, setJoined] = useState<AuthResult | null>(null);
   useEffect(() => {
-    if (joined) return; // the account exists: "Start painting" is the way on
+    if (joined) return; // the account exists: "Let's go" is the way on
     const k = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
     window.addEventListener('keydown', k);
     return () => window.removeEventListener('keydown', k);
@@ -53,12 +53,14 @@ export function Onboarding({
           <div className={`team-swatch ${joined.team}`} />
           <h2>You're on Team {TEAM_NAMES[joined.team]}</h2>
           <p className="lead">
-            On the <b>Competition</b> canvas you paint in {joined.team} and battle the other team for territory.
-            On <b>Free draw</b> you can paint anything, in any colour: draft your picture, then press Paint. Each
-            pixel uses one drop of paint; they come back over time. You start with a 5×5 square around you and
-            20 drops: earn achievements to level up, and both grow, up to a 15×15 square and 80 drops.
+            Four teams, Red, Blue, Green and Yellow, race to colour the world. Press <b>Start drawing</b> and go for
+            a walk: the streets you walk turn {TEAM_NAMES[joined.team]}, including pixels other teams drew before you.
           </p>
-          <button className="primary" onClick={() => onDone(joined)}>Start painting</button>
+          <p className="small muted">
+            Your trail starts 1 pixel wide. Earn achievements to level up and it grows, up to 6 pixels. Other
+            players only see which team drew each pixel, never who.
+          </p>
+          <button className="primary" onClick={() => onDone(joined)}>Let's go</button>
         </div>
       </div>
     );
@@ -81,8 +83,8 @@ export function Onboarding({
           <span>Colorland</span>
         </div>
         <p className="lead">
-          One canvas covering the whole planet. You can paint the pixels around where you're standing —
-          go somewhere new to paint somewhere new.
+          The whole world is the map. Join one of four teams, press Start drawing and go for a walk: everywhere
+          you go turns your team's colour.
         </p>
         <p className="small muted modal-browse">
           Just looking?{' '}
@@ -139,8 +141,8 @@ export function Onboarding({
           {busy ? 'Please wait…' : mode === 'create' ? 'Create account' : 'Log in'}
         </button>
         <ul className="fineprint">
-          <li>Your exact location is never shown to other players. Pixels you paint are public.</li>
-          <li>Only paint where it's safe and legal to be. Never enter private property or unsafe places to reach a pixel.</li>
+          <li>Your location is never shown to other players. They see your team's pixels, not who drew them.</li>
+          <li>Watch where you're going, not your phone. Only draw where it's safe and legal to walk, and never while driving.</li>
         </ul>
       </form>
     </div>

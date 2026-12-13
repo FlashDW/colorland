@@ -83,7 +83,7 @@ export function useLocation(
 
 /**
  * Location fixes wander around inside their accuracy circle even when you stand still (a lot, on
- * computers, which locate by Wi-Fi). Small wanders are ignored so your painting area stays put;
+ * computers, which locate by Wi-Fi). Small wanders are ignored so standing still draws no scribbles;
  * real moves, and clearly more precise fixes, go through.
  */
 function isJitter(prev: GeoState, next: { lat: number; lng: number; accuracy: number }) {

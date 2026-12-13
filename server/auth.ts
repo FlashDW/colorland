@@ -34,7 +34,7 @@ export const validPassword = (p: unknown): p is string =>
 
 /**
  * Counts failures per key inside a sliding window — used to slow down password guessing.
- * (Account security only; painting has no limits.)
+ * (Account security only; drawing has no limits.)
  */
 export class Throttle {
   private hits = new Map<string, number[]>();

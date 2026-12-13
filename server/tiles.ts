@@ -5,7 +5,7 @@
  */
 import { PNG } from 'pngjs';
 import type { Store } from './db.js';
-import type { CanvasId } from '../shared/protocol.js';
+import { TEAM_COLORS } from '../shared/protocol.js';
 
 export class TileRenderer {
   /** Rendered tiles, least recently used first. A tile is dropped when a pixel inside it changes. */
@@ -13,7 +13,7 @@ export class TileRenderer {
   /** Bumped on every change, so clients know to refetch what they show. */
   version = 0;
 
-  constructor(private store: Store, private level: number, private canvas: CanvasId, private maxTiles = 4000) {}
+  constructor(private store: Store, private level: number, private maxTiles = 4000) {}
 
   get maxZoom() {
     return this.level - 8;
@@ -50,13 +50,14 @@ export class TileRenderer {
     const y0 = ty * span;
     const png = new PNG({ width: 256, height: 256 });
     // Ordered oldest → newest so the latest edit wins inside an aggregated tile pixel.
-    for (const p of this.store.regionColors(this.canvas, x0, y0, x0 + span - 1, y0 + span - 1)) {
+    for (const p of this.store.regionTeams(x0, y0, x0 + span - 1, y0 + span - 1)) {
       const px = Math.floor((p.x - x0) / per);
       const py = Math.floor((p.y - y0) / per);
       const i = (py * 256 + px) * 4;
-      png.data[i] = (p.color >> 16) & 255;
-      png.data[i + 1] = (p.color >> 8) & 255;
-      png.data[i + 2] = p.color & 255;
+      const color = TEAM_COLORS[p.team];
+      png.data[i] = (color >> 16) & 255;
+      png.data[i + 1] = (color >> 8) & 255;
+      png.data[i + 2] = color & 255;
       png.data[i + 3] = 255;
     }
     const buf = PNG.sync.write(png);
