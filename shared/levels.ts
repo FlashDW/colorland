@@ -1,7 +1,8 @@
 /**
  * Levels and achievements. Each achievement is a goal for one of a player's counts (pixels painted,
  * days they painted on, …). Reaching it gives XP, and XP sets the player's level. The level sets
- * the size of the square around them that they can paint in: 5×5 at level 1, up to 15×15 at level 6.
+ * the size of the square around them that they can paint in (5×5 at level 1, up to 15×15 at
+ * level 6) and how many drops of paint they can hold on each canvas (20, up to 80).
  * Shared by the server (which enforces the square) and the game (which shows the progress).
  */
 
@@ -48,16 +49,17 @@ export const ACHIEVEMENTS: Achievement[] = [
 ];
 
 /**
- * XP needed for each level (level 1 is the first entry), and the reach it gives: you paint within
- * `reach` cells of your own, a square of 2 × reach + 1 cells across.
+ * XP needed for each level (level 1 is the first entry), and what it gives: you paint within
+ * `reach` cells of your own (a square of 2 × reach + 1 cells across), and hold up to `charges`
+ * drops of paint on each canvas (one comes back every 30 s; see shared/charges.ts).
  */
-export const LEVELS: { xp: number; reach: number }[] = [
-  { xp: 0, reach: 2 }, // 5×5
-  { xp: 100, reach: 3 }, // 7×7
-  { xp: 300, reach: 4 }, // 9×9
-  { xp: 700, reach: 5 }, // 11×11
-  { xp: 1_400, reach: 6 }, // 13×13
-  { xp: 2_400, reach: 7 }, // 15×15
+export const LEVELS: { xp: number; reach: number; charges: number }[] = [
+  { xp: 0, reach: 2, charges: 20 }, // 5×5
+  { xp: 100, reach: 3, charges: 30 }, // 7×7
+  { xp: 300, reach: 4, charges: 40 }, // 9×9
+  { xp: 700, reach: 5, charges: 50 }, // 11×11
+  { xp: 1_400, reach: 6, charges: 65 }, // 13×13
+  { xp: 2_400, reach: 7, charges: 80 }, // 15×15
 ];
 export const MAX_LEVEL = LEVELS.length;
 export const MAX_REACH = LEVELS[MAX_LEVEL - 1].reach;
@@ -79,13 +81,16 @@ export function levelOf(xp: number): number {
   return level;
 }
 
-export const reachOf = (level: number) => LEVELS[Math.min(MAX_LEVEL, Math.max(1, level)) - 1].reach;
+const levelRow = (level: number) => LEVELS[Math.min(MAX_LEVEL, Math.max(1, level)) - 1];
+export const reachOf = (level: number) => levelRow(level).reach;
+/** The most drops of paint a player of this level holds on each canvas. */
+export const chargesOfLevel = (level: number) => levelRow(level).charges;
 
 /** Everything the game shows about a player's level. */
 export function levelInfo(counts: Partial<Counts>) {
   const xp = xpOf(counts);
   const level = levelOf(xp);
   const reach = reachOf(level);
-  const next = level < MAX_LEVEL ? { level: level + 1, xp: LEVELS[level].xp, reach: LEVELS[level].reach } : null;
-  return { xp, level, reach, size: squareSize(reach), levelXp: LEVELS[level - 1].xp, next };
+  const next = level < MAX_LEVEL ? { level: level + 1, ...LEVELS[level] } : null;
+  return { xp, level, reach, size: squareSize(reach), charges: chargesOfLevel(level), levelXp: LEVELS[level - 1].xp, next };
 }

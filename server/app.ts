@@ -9,8 +9,8 @@ import { hashPassword, hashToken, PASSWORD_MIN, Throttle, validPassword, verifyP
 import { readFileSync } from 'node:fs';
 import { hoodOutline, Neighbourhoods, pointInRings, TILE_LEVEL as HOOD_TILE_LEVEL, type Hood, type HoodProvider } from './neighbourhoods.js';
 import { Places, PLACE_TILE_LEVEL, type PlaceProvider, type ShapeProvider } from './places.js';
-import { chargesNow, formatWait, nextChargeIn, type StoredCharges } from '../shared/charges.js';
-import { MAX_REACH, levelOf, reachOf, squareSize, xpOf } from '../shared/levels.js';
+import { chargesNow, formatWait, nextChargeIn, type ChargeRule, type StoredCharges } from '../shared/charges.js';
+import { MAX_REACH, chargesOfLevel, levelOf, reachOf, squareSize, xpOf } from '../shared/levels.js';
 import {
   CHUNK_SIZE,
   cellSizeMeters,
@@ -64,7 +64,10 @@ export interface AppOptions {
   devLocationAllowed: boolean;
   /** Only browsers on the host computer itself (not via tunnel/proxy) get the testing tools. */
   localTools: boolean;
-  /** Paint charges per canvas (default 50): painting a pixel uses one. */
+  /**
+   * The same number of paint charges (drops) at every level, instead of each level's own (see
+   * shared/levels.ts). For tests.
+   */
   paintCharges?: number;
   /** One charge comes back this often (default 30 s). */
   chargeEveryMs?: number;
@@ -167,9 +170,11 @@ export function createApp(opts: AppOptions) {
   const placeShift = Math.max(0, L - PLACE_TILE_LEVEL);
   const placeMark = (x: number, y: number) => (x >> placeShift) * 65536 + (y >> placeShift);
   if (store.countPastProgress(placeShift)) console.log('[levels] counted everyone\'s past painting toward achievements');
-  /** How far from their own cell a player may paint, by their level. */
-  const reachFor = (playerId: number) => reachOf(levelOf(xpOf(store.progress(playerId))));
-  /** Counts newly painted pixels toward the painter's achievements (erasing does not count). */
+  const levelFor = (playerId: number) => levelOf(xpOf(store.progress(playerId)));
+  /**
+   * Counts newly painted pixels toward the painter's achievements (erasing does not count). A level
+   * gained here also fills up the drops it adds, on both canvases.
+   */
   const recordPainting = (playerId: number, team: Team, canvas: CanvasId, painted: { pixel: PixelDTO; prevOwnerId: number | null }[]) => {
     if (!painted.length) return;
     const marks = new Map<string, { kind: 'days' | 'places' | 'colors'; mark: number }>();
@@ -182,24 +187,44 @@ export function createApp(opts: AppOptions) {
       else if (prevOwnerId !== null && prevOwnerId !== playerId && store.teamOf(prevOwnerId) !== team) captured++;
     }
     const battle = canvas === 'battle' ? painted.length : 0;
+    const before = levelFor(playerId);
     store.recordProgress(playerId, { painted: painted.length, battle, captured }, [...marks.values()]);
+    const after = levelFor(playerId);
+    if (after > before) addLevelCharges(playerId, before, after);
   };
 
-  // ---- paint charges ----
-  const chargeRule = { max: Math.max(1, opts.paintCharges ?? 50), everyMs: Math.max(100, opts.chargeEveryMs ?? 30_000) };
-  const chargesOf = (playerId: number, canvas: CanvasId, now = Date.now()) => chargesNow(store.charges(playerId, canvas), chargeRule, now);
-  const chargeView = (c: StoredCharges, now = Date.now()): Charges => ({
+  // ---- paint charges ("drops"): how many you hold depends on your level ----
+  const everyMs = Math.max(100, opts.chargeEveryMs ?? 30_000);
+  const ruleFor = (level: number): ChargeRule => ({ max: Math.max(1, opts.paintCharges ?? chargesOfLevel(level)), everyMs });
+  const chargesOf = (playerId: number, canvas: CanvasId, rule: ChargeRule, now = Date.now()) =>
+    chargesNow(store.charges(playerId, canvas), rule, now);
+  const chargeView = (c: StoredCharges, rule: ChargeRule, now = Date.now()): Charges => ({
     count: c.count,
-    max: chargeRule.max,
-    everyMs: chargeRule.everyMs,
-    nextInMs: nextChargeIn(c, chargeRule, now),
+    max: rule.max,
+    everyMs: rule.everyMs,
+    nextInMs: nextChargeIn(c, rule, now),
   });
+  /** A new level holds more drops: the extra ones are given straight away, on each canvas. */
+  const addLevelCharges = (playerId: number, from: number, to: number) => {
+    const now = Date.now();
+    const old = ruleFor(from);
+    const extra = ruleFor(to).max - old.max;
+    if (extra <= 0) return;
+    for (const canvas of CANVASES) {
+      const c = chargesOf(playerId, canvas, old, now);
+      store.setCharges(playerId, canvas, { count: c.count + extra, at: c.at });
+    }
+  };
   /** A player's own stats: with their paint charges on each canvas. */
   const ownStats = (id: number): PlayerStats => {
     const now = Date.now();
+    const rule = ruleFor(levelFor(id));
     return {
       ...store.statsById(id),
-      charges: { free: chargeView(chargesOf(id, 'free', now), now), battle: chargeView(chargesOf(id, 'battle', now), now) },
+      charges: {
+        free: chargeView(chargesOf(id, 'free', rule, now), rule, now),
+        battle: chargeView(chargesOf(id, 'battle', rule, now), rule, now),
+      },
       hideName: store.hidesName(id),
       progress: store.progress(id),
     };
@@ -904,14 +929,16 @@ export function createApp(opts: AppOptions) {
       // On the competition canvas you always paint in your team's colour.
       const color = canvas === 'battle' ? TEAM_COLORS[player.team] : parseColor(msg?.color);
       if (color === null) return reply({ ok: false, error: 'Invalid color.' });
-      const notHere = reachError(x, y, reachFor(player.id));
+      const level = levelFor(player.id);
+      const notHere = reachError(x, y, reachOf(level));
       if (notHere) return reply({ ok: false, error: notHere });
       // Each pixel that changes uses a paint charge; they come back over time.
       const now = Date.now();
-      const charges = chargesOf(player.id, canvas, now);
+      const rule = ruleFor(level);
+      const charges = chargesOf(player.id, canvas, rule, now);
       if (charges.count < 1) {
-        const wait = formatWait(nextChargeIn(charges, chargeRule, now) ?? 0);
-        return reply({ ok: false, error: `Out of paint. One more in ${wait}.`, charges: chargeView(charges, now) });
+        const wait = formatWait(nextChargeIn(charges, rule, now) ?? 0);
+        return reply({ ok: false, error: `Out of paint. One more in ${wait}.`, charges: chargeView(charges, rule, now) });
       }
       const { pixel, prevOwnerId, changed } = store.paint(canvas, x, y, color, player.id, places.cached(x, y));
       if (changed) {
@@ -948,7 +975,10 @@ export function createApp(opts: AppOptions) {
         wanted.set(key, { x, y, color });
       }
       const now = Date.now();
-      const charges = chargesOf(player.id, canvas, now);
+      // A level gained part-way through counts from the next paint.
+      const level = levelFor(player.id);
+      const rule = ruleFor(level);
+      const charges = chargesOf(player.id, canvas, rule, now);
       let count = charges.count;
       const pixels: PixelDTO[] = [];
       const painted: PixelDTO[] = [];
@@ -956,7 +986,7 @@ export function createApp(opts: AppOptions) {
       const newPaint: { pixel: PixelDTO; prevOwnerId: number | null }[] = []; // not erased
       const failed: { x: number; y: number; error: string }[] = [];
       let outOfPaint = '';
-      const reach = reachFor(player.id); // a level gained part-way through counts from the next paint
+      const reach = reachOf(level);
       for (const { x, y, color } of wanted.values()) {
         const notHere = reachError(x, y, reach);
         if (notHere) {
@@ -964,7 +994,7 @@ export function createApp(opts: AppOptions) {
           continue;
         }
         if (count < 1) {
-          outOfPaint ||= `Out of paint. One more in ${formatWait(nextChargeIn({ count, at: charges.at }, chargeRule, now) ?? 0)}.`;
+          outOfPaint ||= `Out of paint. One more in ${formatWait(nextChargeIn({ count, at: charges.at }, rule, now) ?? 0)}.`;
           failed.push({ x, y, error: outOfPaint });
           continue;
         }

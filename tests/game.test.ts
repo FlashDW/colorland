@@ -659,6 +659,40 @@ test('you start with a 5×5 square; achievements give XP, and levels make it big
   assert.deepEqual(draft.ok && draft.failed.map((f) => f.x - c.x), [-MAX_REACH - 1]);
 });
 
+test('you start with 20 drops of paint; each level holds more, and the extra ones come at once', async () => {
+  sockets.forEach((s) => s.close());
+  await app.close();
+  await start({ ...baseOpts, paintCharges: undefined, chargeEveryMs: 60_000 }); // the levels' own drops
+  try {
+    const { body } = await register('dropper');
+    const s = await joinGame(body.token);
+    const P = { lat: 48.83, lng: 2.24 };
+    const c = lngLatToCell(P.lng, P.lat, LEVEL);
+    await locate(s, P.lat, P.lng);
+    const fresh = (await (await fetch(`${url}/api/me`, { headers: { authorization: `Bearer ${body.token}` } })).json()) as PlayerStats;
+    assert.deepEqual(fresh.charges!.free, { count: 20, max: 20, everyMs: 60_000, nextInMs: null });
+    assert.equal(fresh.charges!.battle.max, 20);
+    assert.ok((await paint(s, c.x, c.y, '#111111')).ok);
+    assert.ok((await paint(s, c.x + 1, c.y, '#111111')).ok);
+    // 99 pixels painted and 10 in Competition (50 XP): the next pixel, the 100th, reaches level 2.
+    app.store.recordProgress(app.store.playerByName('dropper')!.id, { painted: 97, battle: 10 }, []);
+    const up = await paint(s, c.x + 2, c.y, '#111111');
+    assert.ok(up.ok && up.stats.level === 2);
+    if (!up.ok) return;
+    // 18 left, one used, and the 10 that level 2 adds: 27 of 30. Competition was full: 30 of 30.
+    assert.deepEqual([up.stats.charges!.free.count, up.stats.charges!.free.max], [27, 30]);
+    assert.deepEqual([up.stats.charges!.battle.count, up.stats.charges!.battle.max], [30, 30]);
+    assert.equal(up.stats.charges!.battle.nextInMs, null, 'still full');
+    // And it stays that way.
+    const again = (await (await fetch(`${url}/api/me`, { headers: { authorization: `Bearer ${body.token}` } })).json()) as PlayerStats;
+    assert.deepEqual([again.charges!.free.count, again.charges!.free.max], [27, 30]);
+  } finally {
+    sockets.forEach((s) => s.close());
+    await app.close();
+    await start();
+  }
+});
+
 test('what counts toward achievements: changes you paint, in each canvas, and pixels taken from the other team', async () => {
   const players: Partial<Record<'red' | 'blue', { token: string; team: 'red' | 'blue'; username: string }>> = {};
   for (let i = 0; !players.red || !players.blue; i++) {

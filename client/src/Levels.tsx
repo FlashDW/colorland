@@ -2,6 +2,7 @@ import {
   ACHIEVEMENTS,
   STATS,
   STAT_KEYS,
+  chargesOfLevel,
   hasEarned,
   levelInfo,
   reachOf,
@@ -27,7 +28,9 @@ export function LevelCard({ counts }: { counts: Counts }) {
         <span className="level-badge" aria-hidden>{info.level}</span>
         <span className="level-title">
           <b>Level {info.level}</b>
-          <span className="small muted">You can paint a {square(info.reach)} square</span>
+          <span className="small muted">
+            A {square(info.reach)} square and {info.charges} drops of paint
+          </span>
         </span>
         <span className="level-xp">{fmt(info.xp)} XP</span>
       </div>
@@ -36,8 +39,8 @@ export function LevelCard({ counts }: { counts: Counts }) {
       </div>
       <p className="small muted level-next">
         {info.next
-          ? `${fmt(info.next.xp - info.xp)} XP to level ${info.next.level} (a ${square(info.next.reach)} square). Earn XP with achievements.`
-          : 'Top level: the biggest square there is.'}
+          ? `${fmt(info.next.xp - info.xp)} XP to level ${info.next.level}: a ${square(info.next.reach)} square and ${info.next.charges} drops. Earn XP with achievements.`
+          : 'Top level: the biggest square and the most paint there is.'}
       </p>
     </div>
   );
@@ -101,7 +104,7 @@ export function celebrationText(fresh: Achievement[], newLevel: number | null): 
   if (newLevel) {
     return {
       title: `Level ${newLevel}!`,
-      text: `You can now paint a ${square(reachOf(newLevel))} square.${fresh.length ? ` ${names}: +${fmt(xp)} XP.` : ''}`,
+      text: `Your square is now ${square(reachOf(newLevel))} and you hold ${chargesOfLevel(newLevel)} drops of paint.${fresh.length ? ` ${names}: +${fmt(xp)} XP.` : ''}`,
     };
   }
   if (fresh.length === 1) {

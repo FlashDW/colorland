@@ -55,8 +55,8 @@ export function Onboarding({
           <p className="lead">
             On the <b>Competition</b> canvas you paint in {joined.team} and battle the other team for territory.
             On <b>Free draw</b> you can paint anything, in any colour: draft your picture, then press Paint. Each
-            pixel uses one paint charge; they come back over time. You start with a 5×5 square around you:
-            earn achievements to level up and it grows, up to 15×15.
+            pixel uses one drop of paint; they come back over time. You start with a 5×5 square around you and
+            20 drops: earn achievements to level up, and both grow, up to a 15×15 square and 80 drops.
           </p>
           <button className="primary" onClick={() => onDone(joined)}>Start painting</button>
         </div>

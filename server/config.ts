@@ -30,8 +30,7 @@ export const config = {
   locationTtlMs: Number(env.LOCATION_TTL_MS ?? 2 * 60_000),
   /** Faster apparent movement than this (m/s) is treated as spoofing and ignored. */
   maxSpeedMps: Number(env.MAX_SPEED_MPS ?? 120),
-  /** Paint charges per canvas: painting a pixel uses one; one comes back every CHARGE_SECONDS. */
-  paintCharges: Number(env.PAINT_CHARGES ?? 50),
+  /** One paint charge (drop) comes back this often; how many you hold depends on your level. */
   chargeEveryMs: Number(env.CHARGE_SECONDS ?? 30) * 1000,
   /** Fallback "nearby" leaderboard: a square this many cells either side (~13 km at 45°). */
   nearbyRadius: Number(env.NEARBY_RADIUS ?? 1024),

@@ -5,8 +5,9 @@
 One persistent pixel canvas covering the whole planet. Every geographic grid cell is a pixel.
 You can paint the square of pixels around where you're standing — nothing else. It starts at 5×5
 and grows as you level up, up to 15×15 (see Levels below). Each pixel
-you paint uses a paint charge: you hold up to 50 on each canvas, and one comes back every 30
-seconds (the counter at the bottom shows how many you have and when the next one arrives).
+you paint uses a drop of paint (a paint charge): you hold 20 on each canvas at first, up to 80 as you
+level up, and one comes back every 30 seconds (the counter at the bottom shows how many you have and
+when the next one arrives).
 Anyone can overwrite anyone, and the latest edit wins.
 
 You don't need an account to look around: close the sign-up window (the × or Esc) and the whole map,
@@ -37,16 +38,17 @@ Your pixels show your name to anyone who taps them. To keep others from telling 
 yours (around your home, say), turn on **Hide my name on my pixels** in your profile: other players
 then see your pixels without a name, while you still see yours. Leaderboards still list you.
 
-**Levels.** Achievements give XP, and XP raises your level, which makes your square bigger:
+**Levels.** Achievements give XP, and XP raises your level, which makes your square bigger and lets
+you hold more drops of paint (on each canvas; the extra drops come straight away when you level up):
 
-| Level | XP | Square |
-| --- | --- | --- |
-| 1 | 0 | 5×5 |
-| 2 | 100 | 7×7 |
-| 3 | 300 | 9×9 |
-| 4 | 700 | 11×11 |
-| 5 | 1,400 | 13×13 |
-| 6 | 2,400 | 15×15 |
+| Level | XP | Square | Drops |
+| --- | --- | --- | --- |
+| 1 | 0 | 5×5 | 20 |
+| 2 | 100 | 7×7 | 30 |
+| 3 | 300 | 9×9 | 40 |
+| 4 | 700 | 11×11 | 50 |
+| 5 | 1,400 | 13×13 | 65 |
+| 6 | 2,400 | 15×15 | 80 |
 
 Achievements come in tiers for: pixels painted (10 to 50,000), different days you painted on (2 to
 100), different places you painted in (~1 km squares of the map, 2 to 50), colours used in Free draw
@@ -184,8 +186,8 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
   that came back since are worked out on the next paint; `shared/charges.ts`), `progress` and
   `progress_marks` (each player's counts for achievements, and the different days, places and
   colours behind three of them), `meta` (one-off jobs done, such as counting past painting). Older
-  databases are upgraded automatically on start. `PAINT_CHARGES` (50) and `CHARGE_SECONDS` (30)
-  change the painting rules; the square's size comes from your level.
+  databases are upgraded automatically on start. `CHARGE_SECONDS` (30) sets how often a drop comes
+  back; the square's size and how many drops you hold come from your level.
 - **Neighbourhoods** (`server/neighbourhoods.ts`): boundaries are fetched from the free Overpass API
   the first time an area is asked about (by a player's location, or by looking at it on the map with
   the local leaderboard open), then cached in the database. The public servers take 10–40 s to
