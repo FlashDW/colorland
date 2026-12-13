@@ -11,7 +11,7 @@ import {
   type RasterTileSource,
   type StyleSpecification,
 } from 'maplibre-gl';
-import { CHUNK_SIZE, brushCells, cellRing, chunkKey, colorToHex, gridToLngLat, lngLatToCell, type Cell } from '../../shared/grid';
+import { CHUNK_SIZE, cellRing, chunkKey, colorToHex, gridToLngLat, lngLatToCell, type Cell } from '../../shared/grid';
 import { TEAMS, TEAM_COLORS, type EditTuple, type PixelDTO, type ServerConfig, type Team } from '../../shared/protocol';
 import { api } from './api';
 // MapLibre 6 ships its worker as a separate ES module; let Vite bundle it.
@@ -77,9 +77,42 @@ export interface MePosition {
   /** Metres (0: exact, e.g. a simulated location). */
   accuracy: number;
   team: Team;
-  /** Your trail's width in pixels: the square around you that your next step colours. */
-  width: number;
   drawing: boolean;
+  /** Which way you are facing, in degrees clockwise from north (null: not known). */
+  heading: number | null;
+}
+
+/**
+ * The picture that shows which way you face, pointing up (north) before it is turned: a soft dark
+ * beam (it shows on every team's colour, your own included), and an arrowhead just outside your dot.
+ */
+function headingImage() {
+  const size = 160, c = size / 2;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = size;
+  const g = canvas.getContext('2d')!;
+  const beam = g.createRadialGradient(c, c, 10, c, c, 78);
+  beam.addColorStop(0, 'rgba(17,17,24,0.55)');
+  beam.addColorStop(0.55, 'rgba(17,17,24,0.25)');
+  beam.addColorStop(1, 'rgba(17,17,24,0)');
+  g.fillStyle = beam;
+  g.beginPath();
+  g.moveTo(c, c);
+  g.arc(c, c, 78, -Math.PI / 2 - 0.55, -Math.PI / 2 + 0.55);
+  g.closePath();
+  g.fill();
+  g.beginPath();
+  g.moveTo(c, c - 48);
+  g.lineTo(c + 12, c - 29);
+  g.lineTo(c - 12, c - 29);
+  g.closePath();
+  g.lineJoin = 'round';
+  g.lineWidth = 4;
+  g.strokeStyle = 'rgba(17,17,17,0.75)';
+  g.stroke();
+  g.fillStyle = '#ffffff';
+  g.fill();
+  return g.getImageData(0, 0, size, size);
 }
 
 async function loadStyle(): Promise<string | StyleSpecification> {
@@ -303,8 +336,9 @@ export class CanvasMap {
       layout: { visibility: 'none' },
       paint: { 'fill-color': ['get', 'c'], 'fill-antialias': false },
     });
-    // You: how precise your location is, the square your next step colours, and a dot.
+    // You: how precise your location is, the pixel you are on, which way you face, and a dot.
     m.addSource('me', { type: 'geojson', data: fc() });
+    if (!m.hasImage('heading')) m.addImage('heading', headingImage(), { pixelRatio: 2 });
     m.addLayer({
       id: 'me-accuracy',
       type: 'fill',
@@ -327,6 +361,19 @@ export class CanvasMap {
       filter: ['==', ['get', 'k'], 'brush'],
       minzoom: BRUSH_MIN_ZOOM,
       paint: { 'line-color': '#111111', 'line-width': 2, 'line-dasharray': ['case', ['get', 'drawing'], ['literal', [1, 0]], ['literal', [2, 1.5]]] },
+    });
+    m.addLayer({
+      id: 'me-heading',
+      type: 'symbol',
+      source: 'me',
+      filter: ['==', ['get', 'k'], 'heading'],
+      layout: {
+        'icon-image': 'heading',
+        'icon-rotate': ['get', 'heading'],
+        'icon-rotation-alignment': 'map',
+        'icon-allow-overlap': true,
+        'icon-ignore-placement': true,
+      },
     });
     // A dark ring around the dot, so it stands out on your own team's colour too.
     m.addLayer({
@@ -563,13 +610,10 @@ export class CanvasMap {
       const props = { c, drawing: me.drawing };
       if (me.accuracy > 8) features.push({ type: 'Feature', properties: { ...props, k: 'accuracy' }, geometry: circle(me.lng, me.lat, me.accuracy) });
       const cell = lngLatToCell(me.lng, me.lat, this.level);
-      const corner = brushCells(cell, me.width)[0];
-      features.push({
-        type: 'Feature',
-        properties: { ...props, k: 'brush' },
-        geometry: { type: 'Polygon', coordinates: [cellRing(corner.x, corner.y, this.level, me.width, me.width)] },
-      });
-      features.push({ type: 'Feature', properties: { ...props, k: 'dot' }, geometry: { type: 'Point', coordinates: [me.lng, me.lat] } });
+      features.push({ type: 'Feature', properties: { ...props, k: 'brush' }, geometry: { type: 'Polygon', coordinates: [cellRing(cell.x, cell.y, this.level)] } });
+      const at: GeoJSON.Point = { type: 'Point', coordinates: [me.lng, me.lat] };
+      if (me.heading !== null) features.push({ type: 'Feature', properties: { ...props, k: 'heading', heading: me.heading }, geometry: at });
+      features.push({ type: 'Feature', properties: { ...props, k: 'dot' }, geometry: at });
     }
     (this.map.getSource('me') as GeoJSONSource).setData(fc(features));
   }

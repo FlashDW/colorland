@@ -53,12 +53,13 @@ export function Onboarding({
           <div className={`team-swatch ${joined.team}`} />
           <h2>You're on Team {TEAM_NAMES[joined.team]}</h2>
           <p className="lead">
-            Four teams, Red, Blue, Green and Yellow, race to colour the world. Press <b>Start drawing</b> and go for
-            a walk: the streets you walk turn {TEAM_NAMES[joined.team]}, including pixels other teams drew before you.
+            Four teams, Red, Blue, Green and Yellow, race to colour the world. Press <b>Start drawing</b> and get
+            moving, on foot, by bike or as a passenger: your trail turns {TEAM_NAMES[joined.team]}, including pixels other
+            teams drew before you. Close a loop and everything inside it turns {TEAM_NAMES[joined.team]} too.
           </p>
           <p className="small muted">
-            Your trail starts 1 pixel wide. Earn achievements to level up and it grows, up to 6 pixels. Other
-            players only see which team drew each pixel, never who.
+            New players join the team with the fewest players. Other players only see which team drew each pixel,
+            never who.
           </p>
           <button className="primary" onClick={() => onDone(joined)}>Let's go</button>
         </div>
@@ -83,8 +84,8 @@ export function Onboarding({
           <span>Colorland</span>
         </div>
         <p className="lead">
-          The whole world is the map. Join one of four teams, press Start drawing and go for a walk: everywhere
-          you go turns your team's colour.
+          The whole world is the map. Join one of four teams, press Start drawing and get moving: everywhere you
+          go turns your team's colour, and loops you close fill in.
         </p>
         <p className="small muted modal-browse">
           Just looking?{' '}
@@ -142,7 +143,7 @@ export function Onboarding({
         </button>
         <ul className="fineprint">
           <li>Your location is never shown to other players. They see your team's pixels, not who drew them.</li>
-          <li>Watch where you're going, not your phone. Only draw where it's safe and legal to walk, and never while driving.</li>
+          <li>Watch where you're going, not your phone. In a car, let a passenger hold the phone: never use it while driving.</li>
         </ul>
       </form>
     </div>

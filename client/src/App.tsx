@@ -24,12 +24,13 @@ import { api, clearToken, getToken, setToken } from './api';
 import { CanvasMap, LIVE_MIN_ZOOM, type AreaProps } from './canvasMap';
 import countriesUrl from '../../shared/countries.json?url';
 import { DevPanel } from './DevPanel';
-import { ACHIEVEMENTS, earned, formatDistance, trailWidth } from '../../shared/levels';
+import { ACHIEVEMENTS, earned, formatDistance } from '../../shared/levels';
 import { celebrationText } from './Levels';
-import { IconBoard, IconClose, IconLocate, IconPause, IconPlay, IconRefresh, IconReplay, IconStop, IconWalk, Logo } from './icons';
+import { IconAlert, IconBoard, IconClose, IconLocate, IconPause, IconPlay, IconRefresh, IconReplay, IconStop, IconWalk, Logo } from './icons';
 import { Onboarding } from './Onboarding';
 import { LeaderboardPanel, ProfilePanel, TeamScore, type BoardState } from './Panels';
 import { useLocation, type GeoState } from './useLocation';
+import { askForCompass, useHeading } from './useHeading';
 
 type Panel = null | { kind: 'leaderboard' } | { kind: 'profile'; username: string };
 type Toast = { id: number; text: string; tone: 'ok' | 'info' | 'error' };
@@ -37,7 +38,8 @@ type Toast = { id: number; text: string; tone: 'ok' | 'info' | 'error' };
 type Celebration = { id: number; title: string; text: string };
 type Replay = { edits: EditTuple[]; truncated: boolean; pos: number; playing: boolean };
 /** What you have drawn since pressing Start drawing. */
-type Walk = { painted: number; meters: number };
+type Walk = { painted: number; meters: number; loops: number };
+const NO_WALK: Walk = { painted: 0, meters: 0, loops: 0 };
 
 const SIM_KEY = 'colorland.sim';
 const SCOPE_KEY = 'colorland.scope';
@@ -109,6 +111,13 @@ function leaderFill(scores: Record<Team, number> | undefined): string {
   return top > 0 && leaders.length === 1 ? TEAM_FILL[leaders[0]] : '';
 }
 const plural = (n: number, word: string) => `${n.toLocaleString()} ${word}${n === 1 ? '' : 's'}`;
+/** "40 seconds", "3 minutes", "1 hour 5 minutes" */
+function awayText(seconds: number) {
+  if (seconds < 60) return plural(seconds, 'second');
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return plural(minutes, 'minute');
+  return `${plural(Math.floor(minutes / 60), 'hour')}${minutes % 60 ? ` ${plural(minutes % 60, 'minute')}` : ''}`;
+}
 
 /** Replays take 0.15 s per edit, between 3 and 8 seconds in total. */
 const replayMs = (edits: number) => Math.max(3000, Math.min(8000, edits * 150));
@@ -145,8 +154,10 @@ export function App() {
   const [hereError, setHereError] = useState('');
   /** Drawing is on: every move you make colours your trail. */
   const [drawing, setDrawing] = useState(false);
-  const [walk, setWalk] = useState<Walk>({ painted: 0, meters: 0 });
-  /** Why the last move drew nothing (too fast, location too rough), while drawing. */
+  const [walk, setWalk] = useState<Walk>(NO_WALK);
+  /** Set when you come back to Colorland after it was in the background while drawing. */
+  const [paused, setPaused] = useState<{ id: number; seconds: number } | null>(null);
+  /** Why the last move drew nothing (location too rough), while drawing. */
   const [note, setNote] = useState('');
   /** While drawing, the map keeps you in the middle (until you move the map yourself). */
   const [follow, setFollow] = useState(true);
@@ -162,6 +173,7 @@ export function App() {
   // Testing tools: the server offers them in development, or to the browser on the host computer.
   const devEnabled = !!config?.devLocationAllowed;
   const [geo, refreshGeo] = useLocation(!!token, devEnabled ? sim : null);
+  const heading = useHeading(geo, !!token);
 
   const mapEl = useRef<HTMLDivElement>(null);
   const cm = useRef<CanvasMap | null>(null);
@@ -324,9 +336,12 @@ export function App() {
               setHere((prev) => (prev && prev.x === r.x && prev.y === r.y ? prev : { x: r.x, y: r.y }));
               setHereError('');
               if (r.drawn) {
-                const { painted, meters } = r.drawn;
-                if (painted || meters) setWalk((w) => ({ painted: w.painted + painted, meters: w.meters + meters }));
+                const { painted, meters, loops = 0, filled = 0 } = r.drawn;
+                if (painted || meters) setWalk((w) => ({ painted: w.painted + painted, meters: w.meters + meters, loops: w.loops + (filled ? loops : 0) }));
                 setNote(r.drawn.note ?? '');
+                if (filled) say(`Loop closed! ${plural(filled, 'pixel')} filled in.`, 'ok');
+                else if (loops) say('Loop closed. Everything inside was already your team’s.');
+                else if (r.drawn.loopTooBig) say('That loop is too big to fill in. Smaller loops fill in.');
               }
             } else {
               setHere(null);
@@ -360,7 +375,7 @@ export function App() {
     const g = await refreshGeo();
     if (g.status !== 'ok') {
       setRefreshing(false);
-      if (g.status === 'denied') say('Allow location access to draw where you walk.', 'error');
+      if (g.status === 'denied') say('Allow location access to draw where you go.', 'error');
       else if (g.status === 'locating') say("Couldn't get a fresh location yet. Try again in a moment (it is quicker outdoors).", 'error');
       else say('Location is unavailable on this device.', 'error');
       return;
@@ -383,15 +398,14 @@ export function App() {
     }
   }, [here]);
 
-  // You, on the map: your position and the square your trail covers.
-  const myWidth = trailWidth(me?.level ?? 1);
+  // You, on the map: your position, the pixel you are on, and which way you are facing.
   useEffect(() => {
     cm.current?.setMe(
       token && me && geo.status === 'ok' && !replay
-        ? { lat: geo.lat, lng: geo.lng, accuracy: geo.accuracy, team: me.team, width: myWidth, drawing }
+        ? { lat: geo.lat, lng: geo.lng, accuracy: geo.accuracy, team: me.team, drawing, heading }
         : null,
     );
-  }, [geoKey, me?.team, myWidth, drawing, token, !!replay, config]);
+  }, [geoKey, me?.team, drawing, heading, token, !!replay, config]);
 
   // While drawing, the map keeps you in the middle.
   useEffect(() => {
@@ -423,15 +437,48 @@ export function App() {
     };
   }, [drawing]);
 
+  // Phones stop running a page that is in the background (another app, or the screen locked), so
+  // drawing pauses there. Coming back, say so, and how long it was away.
+  useEffect(() => {
+    if (!drawing) return;
+    let hiddenAt = 0;
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') hiddenAt = Date.now();
+      else if (hiddenAt) {
+        const seconds = Math.round((Date.now() - hiddenAt) / 1000);
+        hiddenAt = 0;
+        if (seconds >= 3) setPaused({ id: Date.now(), seconds });
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    // Closing or leaving the page while drawing asks first (where the browser allows it).
+    const onLeave = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onLeave);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('beforeunload', onLeave);
+    };
+  }, [drawing]);
+  useEffect(() => {
+    if (!paused) return;
+    const t = setTimeout(() => setPaused(null), 15_000);
+    return () => clearTimeout(t);
+  }, [paused]);
+
   // ---- drawing ----
   const startDrawing = () => {
+    askForCompass(); // iPhones ask first, and only from a tap
     if (!token) return setJoin('create');
     const s = socket.current;
     if (!s?.connected) return say('Reconnecting… try again in a moment.', 'error');
-    if (geo.status === 'denied') return say('Allow location access to draw where you walk.', 'error');
+    if (geo.status === 'denied') return say('Allow location access to draw where you go.', 'error');
     if (geo.status === 'unavailable') return say('Location is unavailable on this device.', 'error');
     setDrawing(true);
-    setWalk({ painted: 0, meters: 0 });
+    setWalk(NO_WALK);
+    setPaused(null);
     setNote('');
     setFollow(true);
     s.timeout(10_000).emit('draw', { on: true }, (err: Error | null, r: DrawStatus) => {
@@ -451,10 +498,11 @@ export function App() {
   const stopDrawing = () => {
     setDrawing(false);
     setNote('');
+    setPaused(null);
     socket.current?.emit('draw', { on: false });
     say(
       walk.painted || walk.meters
-        ? `Stopped drawing. This walk: ${plural(walk.painted, 'pixel')} · ${formatDistance(walk.meters)}.`
+        ? `Stopped drawing. This trip: ${plural(walk.painted, 'pixel')} · ${formatDistance(walk.meters)}${walk.loops ? ` · ${plural(walk.loops, 'loop')}` : ''}.`
         : 'Stopped drawing.',
       'ok',
     );
@@ -665,12 +713,13 @@ export function App() {
     const m = cm.current;
     if (!m || replay || z < LIVE_MIN_ZOOM) return;
     const p = m.getPixel(cell.x, cell.y);
-    if (!getToken()) return say(p ? `Team ${TEAM_NAMES[p.team]}` : 'Not drawn yet. Sign up to draw it by walking here.');
-    if (!p) return say('Not drawn yet. Walk here while drawing to make it yours.');
+    if (!getToken()) return say(p ? `Team ${TEAM_NAMES[p.team]}` : 'Not drawn yet. Sign up to draw it by going there.');
+    if (!p) return say('Not drawn yet. Go here while drawing to make it yours.');
     say(p.team === me?.team ? `Team ${TEAM_NAMES[p.team]} (your team)` : `Team ${TEAM_NAMES[p.team]}`);
   }
 
   const goHome = () => {
+    askForCompass();
     if (geo.status === 'ok' && cm.current) {
       setFollow(true);
       cm.current.flyTo(geo.lng, geo.lat);
@@ -850,7 +899,7 @@ export function App() {
           <div className="guest-bar">
             <div className="guest-text">
               <b>You're looking around</b>
-              <span className="muted">Make a free account to join a team and colour the map by walking.</span>
+              <span className="muted">Make a free account to join a team and colour the map wherever you go.</span>
               {world && <TeamScore teams={world.teams} />}
             </div>
             <div className="guest-actions">
@@ -863,45 +912,70 @@ export function App() {
             </div>
           </div>
         ) : (
-          <div className={`draw-bar${drawing ? ' on' : ''}`}>
-            <div className="draw-info">
-              {me ? (
-                <span className="draw-team">
-                  <span className={`team-chip ${me.team}`} aria-hidden />
-                  {drawing ? (
-                    <span>
-                      <b>Drawing</b> · Team {TEAM_NAMES[me.team]}
-                    </span>
-                  ) : (
-                    <b>Team {TEAM_NAMES[me.team]}</b>
-                  )}
-                </span>
+          <>
+            {drawing &&
+              (paused ? (
+                <div key={paused.id} className="keep-open paused" role="alert">
+                  <IconAlert />
+                  <span>
+                    <b>Drawing paused</b> for {awayText(paused.seconds)} while Colorland was in the background. Keep it
+                    open to draw your whole route.
+                  </span>
+                  <button className="keep-open-close" onClick={() => setPaused(null)} aria-label="Dismiss">
+                    <IconClose />
+                  </button>
+                </div>
               ) : (
-                <span className="muted">Loading…</span>
-              )}
-              {drawing ? (
-                <>
+                <div className="keep-open" role="note">
+                  <IconAlert />
+                  <span>
+                    <b>Keep Colorland open</b> with the screen on. Drawing pauses if you switch apps or lock your phone.
+                  </span>
+                </div>
+              ))}
+            <div className={`draw-bar${drawing ? ' on' : ''}`}>
+              <div className="draw-info">
+                {me ? (
+                  <span className="draw-team">
+                    <span className={`team-chip ${me.team}`} aria-hidden />
+                    {drawing ? (
+                      <span>
+                        <b>Drawing</b> · Team {TEAM_NAMES[me.team]}
+                      </span>
+                    ) : (
+                      <b>Team {TEAM_NAMES[me.team]}</b>
+                    )}
+                  </span>
+                ) : (
+                  <span className="muted">Loading…</span>
+                )}
+                {drawing ? (
                   <span className="draw-stats" aria-live="polite">
                     <b>{plural(walk.painted, 'pixel')}</b> · <b>{formatDistance(walk.meters)}</b>
+                    {walk.loops > 0 && (
+                      <>
+                        {' '}
+                        · <b>{plural(walk.loops, 'loop')}</b>
+                      </>
+                    )}
                   </span>
-                  <span className="draw-hint muted">Keep Colorland open as you walk</span>
-                </>
+                ) : (
+                  world && <TeamScore teams={world.teams} />
+                )}
+              </div>
+              {drawing ? (
+                <button className="draw-btn stop" onClick={stopDrawing}>
+                  <IconStop />
+                  Stop
+                </button>
               ) : (
-                world && <TeamScore teams={world.teams} />
+                <button className={`draw-btn start ${me?.team ?? ''}`} onClick={startDrawing} disabled={!me}>
+                  <IconWalk />
+                  Start drawing
+                </button>
               )}
             </div>
-            {drawing ? (
-              <button className="draw-btn stop" onClick={stopDrawing}>
-                <IconStop />
-                Stop
-              </button>
-            ) : (
-              <button className={`draw-btn start ${me?.team ?? ''}`} onClick={startDrawing} disabled={!me}>
-                <IconWalk />
-                Start drawing
-              </button>
-            )}
-          </div>
+          </>
         )}
       </div>
 

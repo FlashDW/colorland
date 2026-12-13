@@ -1,11 +1,9 @@
-import { ACHIEVEMENTS, STATS, STAT_KEYS, hasEarned, levelInfo, trailWidth, type Achievement, type Counts } from '../../shared/levels';
+import { ACHIEVEMENTS, STATS, STAT_KEYS, hasEarned, levelInfo, type Achievement, type Counts } from '../../shared/levels';
 
 const fmt = (n: number) => n.toLocaleString();
-/** "a 3-pixel trail" */
-export const trailText = (width: number) => `a ${width}-pixel trail`;
 
-/** "Level 3 · 3-pixel trail", for anyone's profile. */
-export const levelLine = (level: number) => `Level ${level} · ${trailWidth(level)}-pixel trail`;
+/** "Level 3", for anyone's profile. */
+export const levelLine = (level: number) => `Level ${level}`;
 
 /** Your level, XP, and how far it is to the next level. */
 export function LevelCard({ counts }: { counts: Counts }) {
@@ -18,7 +16,7 @@ export function LevelCard({ counts }: { counts: Counts }) {
         <span className="level-badge" aria-hidden>{info.level}</span>
         <span className="level-title">
           <b>Level {info.level}</b>
-          <span className="small muted">You draw {trailText(info.width)}</span>
+          <span className="small muted">Earn XP with achievements to level up</span>
         </span>
         <span className="level-xp">{fmt(info.xp)} XP</span>
       </div>
@@ -27,8 +25,8 @@ export function LevelCard({ counts }: { counts: Counts }) {
       </div>
       <p className="small muted level-next">
         {info.next
-          ? `${fmt(info.next.xp - info.xp)} XP to level ${info.next.level} and ${trailText(info.next.width)}. Earn XP with achievements.`
-          : 'Top level: the widest trail there is.'}
+          ? `${fmt(info.next.xp - info.xp)} XP to level ${info.next.level}.`
+          : 'Top level. Well done!'}
       </p>
     </div>
   );
@@ -94,7 +92,7 @@ export function celebrationText(fresh: Achievement[], newLevel: number | null): 
   if (newLevel) {
     return {
       title: `Level ${newLevel}!`,
-      text: `You now draw ${trailText(trailWidth(newLevel))}.${fresh.length ? ` ${names}: +${fmt(xp)} XP.` : ''}`,
+      text: fresh.length ? `${names}: +${fmt(xp)} XP.` : 'Keep drawing to reach the next one.',
     };
   }
   if (fresh.length === 1) {

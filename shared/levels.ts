@@ -1,13 +1,13 @@
 /**
  * Levels and achievements. Each achievement is a goal for one of a player's counts (pixels drawn,
- * distance walked while drawing, …). Reaching it gives XP, and XP sets the player's level. The
- * level sets how wide a trail they draw: 1 pixel at level 1, up to 6 pixels at level 6.
- * Shared by the server (which draws the trail) and the game (which shows the progress).
+ * distance travelled while drawing, loops closed, …). Reaching it gives XP, and XP sets the
+ * player's level, a badge that shows how much they have done. Everyone draws the same 1-pixel trail.
+ * Shared by the server (which counts) and the game (which shows the progress).
  */
 
 /** What a player has done, as counted by the server (see Store.recordProgress). */
-export type StatKey = 'painted' | 'distance' | 'days' | 'places' | 'captured' | 'owned';
-export const STAT_KEYS: StatKey[] = ['painted', 'distance', 'days', 'places', 'captured', 'owned'];
+export type StatKey = 'painted' | 'distance' | 'loops' | 'days' | 'places' | 'captured' | 'owned';
+export const STAT_KEYS: StatKey[] = ['painted', 'distance', 'loops', 'days', 'places', 'captured', 'owned'];
 export type Counts = Record<StatKey, number>;
 
 const plain = (n: number) => n.toLocaleString('en');
@@ -18,7 +18,13 @@ export const formatDistance = (m: number) =>
 /** Each count, as the achievement list describes it. `show` writes a value of it. */
 export const STATS: Record<StatKey, { title: string; goal: (n: string) => string; show: (n: number) => string; hint?: string }> = {
   painted: { title: 'Drawing', goal: (n) => `Draw ${n} pixels`, show: plain },
-  distance: { title: 'Walking', goal: (n) => `Walk ${n} while drawing`, show: formatDistance },
+  distance: { title: 'Distance', goal: (n) => `Travel ${n} while drawing`, show: formatDistance },
+  loops: {
+    title: 'Loops',
+    goal: (n) => (n === '1' ? 'Close a loop' : `Close ${n} loops`),
+    show: plain,
+    hint: 'Get back to your own trail and everything inside the loop turns your colour.',
+  },
   days: { title: 'Days', goal: (n) => `Draw on ${n} different days`, show: plain },
   places: {
     title: 'Places',
@@ -44,25 +50,16 @@ const tiers = (stat: StatKey, list: [goal: number, name: string, xp: number][]):
 /** Every achievement, each count's goals from easiest to hardest. */
 export const ACHIEVEMENTS: Achievement[] = [
   ...tiers('painted', [[10, 'First strokes', 25], [100, 'Painter', 50], [500, 'Artist', 100], [2_000, 'Muralist', 200], [10_000, 'Master painter', 400], [50_000, 'Legend', 600]]),
-  ...tiers('distance', [[1_000, 'Stroller', 25], [10_000, 'Walker', 100], [50_000, 'Hiker', 250], [200_000, 'Trekker', 500]]),
+  ...tiers('distance', [[1_000, 'Stroller', 25], [10_000, 'Rover', 100], [100_000, 'Voyager', 250], [1_000_000, 'Odyssey', 500]]),
+  ...tiers('loops', [[1, 'Lasso', 25], [10, 'Fencer', 100], [50, 'Enclosure master', 250]]),
   ...tiers('days', [[2, 'Back again', 25], [7, 'Regular', 100], [30, 'Devoted', 250], [100, 'Fixture', 500]]),
   ...tiers('places', [[2, 'Wanderer', 25], [5, 'Explorer', 75], [20, 'Traveller', 200], [50, 'Globetrotter', 400]]),
   ...tiers('captured', [[25, 'Raider', 50], [250, 'Conqueror', 150], [2_500, 'Warlord', 300]]),
   ...tiers('owned', [[100, 'Landowner', 50], [1_000, 'Landlord', 150], [5_000, 'Tycoon', 300]]),
 ];
 
-/**
- * XP needed for each level (level 1 is the first entry), and the width of the trail it draws, in
- * pixels: everything within that many pixels of your path turns your team's colour.
- */
-export const LEVELS: { xp: number; width: number }[] = [
-  { xp: 0, width: 1 },
-  { xp: 100, width: 2 },
-  { xp: 300, width: 3 },
-  { xp: 700, width: 4 },
-  { xp: 1_400, width: 5 },
-  { xp: 2_400, width: 6 },
-];
+/** XP needed for each level (level 1 is the first entry). */
+export const LEVELS: { xp: number }[] = [{ xp: 0 }, { xp: 100 }, { xp: 300 }, { xp: 700 }, { xp: 1_400 }, { xp: 2_400 }];
 export const MAX_LEVEL = LEVELS.length;
 
 export const hasEarned = (a: Achievement, counts: Partial<Counts>) => (counts[a.stat] ?? 0) >= a.goal;
@@ -79,13 +76,10 @@ export function levelOf(xp: number): number {
   return level;
 }
 
-/** How many pixels wide a player of this level draws. */
-export const trailWidth = (level: number) => LEVELS[Math.min(MAX_LEVEL, Math.max(1, level)) - 1].width;
-
 /** Everything the game shows about a player's level. */
 export function levelInfo(counts: Partial<Counts>) {
   const xp = xpOf(counts);
   const level = levelOf(xp);
   const next = level < MAX_LEVEL ? { level: level + 1, ...LEVELS[level] } : null;
-  return { xp, level, width: trailWidth(level), levelXp: LEVELS[level - 1].xp, next };
+  return { xp, level, levelXp: LEVELS[level - 1].xp, next };
 }

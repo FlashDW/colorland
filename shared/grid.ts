@@ -79,12 +79,51 @@ export function lineCells(a: Cell, b: Cell): Cell[] {
   return out;
 }
 
-/** The square of `width` × `width` cells drawn around a cell (for an even width, the extra row and column go right and down). */
-export function brushCells(c: Cell, width: number): Cell[] {
-  const lo = -Math.floor((width - 1) / 2);
-  const out: Cell[] = [];
-  for (let dy = lo; dy < lo + width; dy++) for (let dx = lo; dx < lo + width; dx++) out.push({ x: c.x + dx, y: c.y + dy });
-  return out;
+/**
+ * The cells a closed trail surrounds: every cell that cannot reach the outside of the trail's
+ * bounding box by side-to-side steps without crossing the trail. The trail's own cells are not
+ * included. Returns [] when the trail encloses nothing (it went out and came back the same way)
+ * and null when its bounding box holds more than `maxBox` cells (too big to work out).
+ */
+export function loopInterior(loop: Cell[], maxBox = 4_000_000): Cell[] | null {
+  if (loop.length < 4) return [];
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const c of loop) {
+    if (c.x < x0) x0 = c.x;
+    if (c.x > x1) x1 = c.x;
+    if (c.y < y0) y0 = c.y;
+    if (c.y > y1) y1 = c.y;
+  }
+  // One spare cell on every side, so the outside is connected all the way round.
+  x0--, y0--, x1++, y1++;
+  const w = x1 - x0 + 1, h = y1 - y0 + 1;
+  if (w * h > maxBox) return null;
+  if (w < 5 || h < 5) return [];
+  const OPEN = 0, TRAIL = 1, OUTSIDE = 2;
+  const grid = new Uint8Array(w * h);
+  for (const c of loop) grid[(c.y - y0) * w + (c.x - x0)] = TRAIL;
+  // Flood the outside from a corner (always outside: it's in the spare border).
+  const stack = new Int32Array(w * h);
+  let top = 0;
+  grid[0] = OUTSIDE;
+  stack[top++] = 0;
+  const reach = (j: number) => {
+    if (grid[j] === OPEN) {
+      grid[j] = OUTSIDE;
+      stack[top++] = j;
+    }
+  };
+  while (top > 0) {
+    const i = stack[--top];
+    const x = i % w;
+    if (x > 0) reach(i - 1);
+    if (x < w - 1) reach(i + 1);
+    if (i >= w) reach(i - w);
+    if (i + w < grid.length) reach(i + w);
+  }
+  const inside: Cell[] = [];
+  for (let i = 0; i < grid.length; i++) if (grid[i] === OPEN) inside.push({ x: x0 + (i % w), y: y0 + Math.floor(i / w) });
+  return inside;
 }
 
 /** Chunks group CHUNK_SIZE × CHUNK_SIZE cells; they are the unit of loading and subscription. */

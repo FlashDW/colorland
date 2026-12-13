@@ -12,8 +12,7 @@ import { backupDatabase, copyDatabaseOnce, defaultDbPath } from '../server/stora
 import { TileRenderer } from '../server/tiles.js';
 import { assembleRings, hoodOutline, makeHood, Neighbourhoods, overpassProvider, parseOverpass, pointInRings, TooBigError, type Hood } from '../server/neighbourhoods.js';
 import { createServer, get } from 'node:http';
-import { brushCells, gridToLngLat, lineCells, lngLatToCell, type Cell } from '../shared/grid.js';
-import { LEVELS, trailWidth } from '../shared/levels.js';
+import { gridToLngLat, lineCells, lngLatToCell, loopInterior, type Cell } from '../shared/grid.js';
 import {
   TEAMS,
   TEAM_COLORS,
@@ -126,6 +125,22 @@ const chunkOfCell = async (c: Cell) => (await (await fetch(`${url}/api/chunks/${
 const pixelAt = async (c: Cell) => (await chunkOfCell(c)).find((p) => p.x === c.x && p.y === c.y);
 /** Pixels drawn in a rectangle of cells (straight from the database). */
 const drawnIn = (x0: number, y0: number, x1: number, y1: number) => app.store.chunk(x0, y0, x1, y1);
+/** The ring of pixels just outside a w × h rectangle whose top-left pixel is `c`, clockwise from its top-left corner. */
+function ringAround(c: Cell, w: number, h: number): Cell[] {
+  const x0 = c.x - 1, y0 = c.y - 1, x1 = c.x + w, y1 = c.y + h;
+  return [
+    ...lineCells({ x: x0, y: y0 }, { x: x1, y: y0 }),
+    ...lineCells({ x: x1, y: y0 + 1 }, { x: x1, y: y1 }),
+    ...lineCells({ x: x1 - 1, y: y1 }, { x: x0, y: y1 }),
+    ...lineCells({ x: x0, y: y1 - 1 }, { x: x0, y: y0 + 1 }),
+  ];
+}
+/** How many players each team has. */
+const teamSizes = (store: Store) => {
+  const db = (store as unknown as { db: DatabaseSync }).db;
+  const rows = db.prepare('SELECT team, COUNT(*) AS n FROM players GROUP BY team').all() as { team: string; n: number }[];
+  return TEAMS.map((t) => rows.find((r) => r.team === t)?.n ?? 0);
+};
 
 // Alice and Bob are on the red team, Carol on blue.
 let alice = '', bob = '', carol = '';
@@ -144,7 +159,7 @@ after(async () => {
   await app.close();
 });
 
-test('grid is stable and round-trips; a trail is a joined line, as wide as asked', () => {
+test('grid is stable and round-trips; a trail is a joined line; a closed loop has an inside', () => {
   const c = lngLatToCell(LNG, LAT, LEVEL);
   const [lng, lat] = gridToLngLat(c.x + 0.5, c.y + 0.5, LEVEL);
   assert.deepEqual(lngLatToCell(lng, lat, LEVEL), c);
@@ -158,28 +173,45 @@ test('grid is stable and round-trips; a trail is a joined line, as wide as asked
   assert.deepEqual(lineCells({ x: 5, y: 5 }, { x: 5, y: 5 }), [{ x: 5, y: 5 }]);
   assert.deepEqual(lineCells({ x: 0, y: 0 }, { x: 0, y: 3 }).map((p) => p.y), [0, 1, 2, 3]);
 
-  for (let w = 1; w <= 6; w++) {
-    const b = brushCells({ x: 10, y: 10 }, w);
-    assert.equal(b.length, w * w);
-    assert.ok(b.some((p) => p.x === 10 && p.y === 10), 'the trail covers where you are');
-  }
-  const three = brushCells({ x: 10, y: 10 }, 3);
-  assert.deepEqual([Math.min(...three.map((p) => p.x)), Math.max(...three.map((p) => p.x))], [9, 11], 'odd widths are centred');
-  assert.deepEqual(LEVELS.map((_, i) => trailWidth(i + 1)), [1, 2, 3, 4, 5, 6]);
+
+  // A ring of 16 pixels around a 3×3 square.
+  const ring = ringAround({ x: 11, y: 21 }, 3, 3);
+  assert.equal(ring.length, 16);
+  const inside = loopInterior(ring)!;
+  assert.deepEqual(inside.map((c) => `${c.x}:${c.y}`).sort(), ['11:21', '11:22', '11:23', '12:21', '12:22', '12:23', '13:21', '13:22', '13:23']);
+  // An L-shaped loop: only what it really surrounds.
+  const ell = [
+    ...lineCells({ x: 0, y: 0 }, { x: 6, y: 0 }),
+    ...lineCells({ x: 6, y: 1 }, { x: 6, y: 3 }),
+    ...lineCells({ x: 5, y: 3 }, { x: 3, y: 3 }),
+    ...lineCells({ x: 3, y: 4 }, { x: 3, y: 6 }),
+    ...lineCells({ x: 2, y: 6 }, { x: 0, y: 6 }),
+    ...lineCells({ x: 0, y: 5 }, { x: 0, y: 1 }),
+  ];
+  const ellInside = loopInterior(ell)!;
+  assert.equal(ellInside.length, 5 * 2 + 2 * 3);
+  assert.ok(!ellInside.some((c) => c.x >= 3 && c.y >= 3), 'not the corner it goes round');
+  // Out and back along the same line surrounds nothing; a loop too big to work out gives null.
+  assert.deepEqual(loopInterior([...lineCells({ x: 0, y: 0 }, { x: 9, y: 0 }), ...lineCells({ x: 8, y: 0 }, { x: 1, y: 0 })]), []);
+  assert.equal(loopInterior(ringAround({ x: 0, y: 0 }, 50, 50), 1000), null);
 });
 
-test('registration: validated, unique, and every player is put on one of four teams at random', async () => {
+test('registration: validated, unique, and every new player joins the team with the fewest players', async () => {
   assert.equal((await register('alice')).status, 409);
   assert.equal((await register('ALICE')).status, 409);
   assert.equal((await register('x')).status, 400);
   assert.equal((await register('dora', '123')).status, 400, 'short password');
-  const teams = new Set<string>();
-  for (let i = 0; i < 40; i++) {
+  // So far: red 2 (Alice, Bob), blue 1 (Carol), green and yellow none.
+  const first = await register('p0xx');
+  assert.ok(['green', 'yellow'].includes(first.body.team), first.body.team);
+  const second = await register('p1xx');
+  assert.ok(['green', 'yellow'].includes(second.body.team) && second.body.team !== first.body.team, 'then the other empty team');
+  for (let i = 2; i < 40; i++) {
     const r = await register(`p${i}xx`);
     assert.ok(TEAMS.includes(r.body.team));
-    teams.add(r.body.team);
+    const sizes = teamSizes(app.store);
+    assert.ok(Math.max(...sizes) - Math.min(...sizes) <= 1, `teams stay even: ${sizes}`);
   }
-  assert.deepEqual([...teams].sort(), ['blue', 'green', 'red', 'yellow']);
   assert.equal((await me(alice)).team, 'red');
 });
 
@@ -375,17 +407,21 @@ test('a rough location draws nothing until a precise one comes', async () => {
   assert.equal((await step(s, c, { accuracy: 8 })).painted, 1);
 });
 
-test('moving too fast (in a car or a train) draws nothing; drawing carries on from there once slower', async () => {
+test('any speed draws: in a car or on a train the trail is drawn all the way', async () => {
   const s = await joinGame(alice);
   const c = at(0, 40);
   await startAt(s, c);
   assert.equal((await step(s, c)).painted, 1);
-  const far = at(10, 40); // ~130 m in a moment
-  const fast = await step(s, far);
-  assert.equal(fast.painted, 0);
-  assert.match(fast.note ?? '', /Too fast/);
-  assert.equal((await step(s, at(11, 40))).painted, 2, 'from where the fast stretch ended');
-  assert.equal(drawnIn(c.x + 1, c.y, c.x + 9, c.y).length, 0, 'nothing along the stretch driven');
+  // ~190 m in a moment, then on down the road.
+  let painted = 0;
+  for (const x of [15, 30, 45]) {
+    const fast = await step(s, at(x, 40));
+    assert.equal(fast.note, undefined);
+    assert.ok(fast.meters > 170 && fast.meters < 210, `${fast.meters} m`);
+    painted += fast.painted;
+  }
+  assert.equal(painted, 45);
+  assert.equal(drawnIn(c.x, c.y, c.x + 45, c.y).length, 46, 'every pixel along the road');
 });
 
 test('Stop drawing stops colouring; starting again does not join up with where you stopped', async () => {
@@ -403,7 +439,7 @@ test('Stop drawing stops colouring; starting again does not join up with where y
   assert.equal(app.store.pixel(c.x + 2, c.y), undefined);
 });
 
-test('after a long pause or a jump of over 300 m a new stretch starts, with no line across', async () => {
+test('after a long pause or a jump of over 1 km a new stretch starts, with no line across', async () => {
   let later = 0;
   const dev = createApp({ ...baseOpts, dbPath: join(dir, 'gap.db'), devLocationAllowed: true, now: () => Date.now() + later });
   const base = `http://localhost:${await dev.listen()}`;
@@ -424,38 +460,122 @@ test('after a long pause or a jump of over 300 m a new stretch starts, with no l
     await setDrawing(s, true);
     const a = at(0, 60);
     assert.deepEqual(await sim(a), { painted: 1, meters: 0 });
-    // ~380 m away at once (simulated locations are not checked for jumps).
-    assert.deepEqual(await sim(at(30, 60)), { painted: 1, meters: 0 });
-    assert.equal(dev.store.chunk(a.x, a.y, a.x + 30, a.y).length, 2);
+    // ~1.3 km away at once (simulated locations are not checked for jumps).
+    assert.deepEqual(await sim(at(100, 60)), { painted: 1, meters: 0 });
+    assert.equal(dev.store.chunk(a.x, a.y, a.x + 100, a.y).length, 2);
     // A step after more than two minutes without a location: no line, no distance.
     later = 121_000;
-    assert.deepEqual(await sim(at(32, 60)), { painted: 1, meters: 0 });
-    assert.equal(dev.store.pixel(a.x + 31, a.y), undefined);
-    const next = await sim(at(33, 60));
+    assert.deepEqual(await sim(at(102, 60)), { painted: 1, meters: 0 });
+    assert.equal(dev.store.pixel(a.x + 101, a.y), undefined);
+    const next = await sim(at(103, 60));
     assert.ok(next.painted === 1 && next.meters > 0, 'and joined up again after that');
   } finally {
     await dev.close();
   }
 });
 
-test('your trail gets wider as you level up, up to 6 pixels at the top level', async () => {
-  const { body } = await register('widepath');
-  const id = app.store.playerByName('widepath')!.id;
+test('the trail stays 1 pixel wide at every level', async () => {
+  const { body } = await register('thinpath');
+  const id = app.store.playerByName('thinpath')!.id;
   const s = await joinGame(body.token);
   const c = at(100, 0);
   await startAt(s, c);
   assert.equal((await step(s, c)).painted, 1);
-  // Draw 2,000 pixels' worth of achievements: 375 XP, level 3.
-  app.store.recordProgress(id, { painted: 2000 }, []);
-  assert.equal((await me(body.token)).level, 3);
-  assert.equal((await step(s, c)).painted, 8, 'a 3×3 square around you (your own pixel was already yours)');
-  assert.equal(drawnIn(c.x - 1, c.y - 1, c.x + 1, c.y + 1).length, 9);
-  app.store.recordProgress(id, { painted: 48_000, distance: 200_000, captured: 250 }, []);
+  app.store.recordProgress(id, { painted: 50_000, distance: 1_000_000, captured: 2_500, loops: 50 }, []);
   assert.equal((await me(body.token)).level, 6);
-  assert.equal((await step(s, c)).painted, 36 - 9);
-  assert.equal(drawnIn(c.x - 2, c.y - 2, c.x + 3, c.y + 3).length, 36);
-  // Walking one pixel east adds a 6-pixel-tall column.
-  assert.equal((await step(s, at(101, 0))).painted, 6);
+  assert.equal((await step(s, at(101, 0))).painted, 1);
+  assert.equal(drawnIn(c.x - 3, c.y - 3, c.x + 4, c.y + 3).length, 2);
+});
+
+test('closing a loop fills in what it surrounds: other teams\' pixels are taken, teammates\' kept', async () => {
+  const a = await joinGame(alice), b = await joinGame(bob), c = await joinGame(carol);
+  const corner = at(200, 0);
+  const middle = { x: corner.x + 2, y: corner.y + 2 };
+  // Carol (blue) and Bob (Alice's teammate) each have a pixel inside.
+  await startAt(c, middle);
+  await step(c, middle);
+  const bobs = { x: corner.x + 1, y: corner.y + 3 };
+  await startAt(b, bobs);
+  await step(b, bobs);
+  for (const s of [b, c]) await setDrawing(s, false);
+  const before = { alice: await me(alice), carol: await me(carol) };
+
+  // Alice walks a ring round the 3×3 square in the middle, back to where she started.
+  const ring = ringAround({ x: corner.x + 1, y: corner.y + 1 }, 3, 3);
+  await startAt(a, ring[0]);
+  let painted = 0, loops = 0, filled = 0;
+  for (const p of [...ring, ring[0]]) {
+    const d = await step(a, p);
+    painted += d.painted;
+    loops += d.loops ?? 0;
+    filled += d.filled ?? 0;
+  }
+  assert.equal(loops, 1);
+  assert.equal(filled, 8, 'seven empty pixels and Carol\'s; Bob\'s was already red');
+  assert.equal(painted, 16 + 8);
+  const square = drawnIn(corner.x, corner.y, corner.x + 4, corner.y + 4);
+  assert.equal(square.length, 25);
+  assert.ok(square.every((p) => p.team === 'red'));
+  assert.equal(app.store.region(bobs.x, bobs.y, bobs.x, bobs.y)[0].owner, 'bob', 'Bob keeps his');
+  const after = { alice: await me(alice), carol: await me(carol) };
+  assert.equal(after.alice.owned - before.alice.owned, 24);
+  assert.equal(after.carol.owned - before.carol.owned, -1);
+  assert.equal(after.alice.progress!.loops - before.alice.progress!.loops, 1);
+  assert.equal(after.alice.progress!.captured - before.alice.progress!.captured, 1);
+  await setDrawing(a, false);
+});
+
+test('going out and back the same way fills nothing; a loop closed near the trail (not on it) still fills', async () => {
+  const s = await joinGame(alice);
+  const p = at(200, 20);
+  await startAt(s, p);
+  let r = await walk(s, [...row(p, 6), ...row(p, 5).reverse()]);
+  assert.equal(r.painted, 6);
+  assert.equal(drawnIn(p.x - 2, p.y - 2, p.x + 8, p.y + 2).length, 6, 'just the line');
+  // From the start, round a 2×2 square to the north, ending a pixel short of the line.
+  const up = [
+    ...lineCells({ x: p.x, y: p.y - 1 }, { x: p.x, y: p.y - 3 }),
+    ...lineCells({ x: p.x + 1, y: p.y - 3 }, { x: p.x + 3, y: p.y - 3 }),
+    { x: p.x + 3, y: p.y - 2 },
+  ];
+  let loops = 0, filled = 0;
+  for (const c of up) {
+    const d = await step(s, c);
+    loops += d.loops ?? 0;
+    filled += d.filled ?? 0;
+  }
+  assert.deepEqual([loops, filled], [1, 4], 'within 2 pixels of the trail closes the loop');
+  assert.equal(drawnIn(p.x + 1, p.y - 2, p.x + 2, p.y - 1).length, 4);
+  assert.equal(app.store.pixel(p.x + 3, p.y - 1)?.team, 'red', 'with a short line to the trail');
+  await setDrawing(s, false);
+});
+
+test('a loop around more than the game fills at once is drawn, but its inside is not filled', async () => {
+  const dev = createApp({ ...baseOpts, dbPath: join(dir, 'bigloop.db'), maxLoopCells: 8 });
+  const base = `http://localhost:${await dev.listen()}`;
+  try {
+    const { token } = await (
+      await fetch(`${base}/api/register`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username: 'lasso', password: 'secret123' }),
+      })
+    ).json();
+    const s = await connected(connect(base, { auth: { token }, transports: ['websocket'], forceNew: true }));
+    const ring = ringAround(at(1, 1), 3, 3);
+    await startAt(s, ring[0]);
+    let tooBig = false;
+    for (const c of [...ring, ring[0]]) {
+      const r = await goTo(s, c);
+      assert.ok(r.ok && r.drawn);
+      if (r.drawn.loopTooBig) tooBig = true;
+      assert.equal(r.drawn.loops, undefined);
+    }
+    assert.ok(tooBig, 'the player is told');
+    assert.equal(dev.store.chunk(field.x, field.y, field.x + 4, field.y + 4).length, 16, 'the ring only');
+  } finally {
+    await dev.close();
+  }
 });
 
 test('visitors watch the map live but cannot draw; nobody is told who drew a pixel, only its team', async () => {
@@ -877,9 +997,9 @@ test('a two-team database starts afresh with four teams: accounts, passwords, si
   const ann = store.playerByToken('tok-ann');
   assert.equal(ann?.username, 'ann', 'signed-in devices stay signed in');
   assert.equal(store.passwordHash(ann!.id), 'scrypt$a$b', 'and passwords still work');
-  const teams = new Set<string>();
-  for (let i = 0; i < 40; i++) teams.add(store.playerByName(`player${i}`)!.team);
-  assert.deepEqual([...teams].sort(), ['blue', 'green', 'red', 'yellow'], 'everyone is put on one of the four teams at random');
+  const sizes = teamSizes(store);
+  assert.equal(sizes.reduce((a, b) => a + b, 0), 41);
+  assert.ok(Math.max(...sizes) - Math.min(...sizes) <= 1, `players are dealt out evenly to the four teams: ${sizes}`);
   // Everything drawn and earned is gone.
   assert.deepEqual(store.statsById(ann!.id), { username: 'ann', team: ann!.team, owned: 0, rank: 1, level: 1 });
   assert.equal(store.chunk(0, 0, 10, 10).length, 0);

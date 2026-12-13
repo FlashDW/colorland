@@ -163,8 +163,8 @@ const INDEXES = `
 /** Tables of an older game, erased when upgrading to version 4 (the lookup caches are kept). */
 const OLD_GAME_TABLES = ['pixels', 'edits', 'ownership', 'charges', 'progress', 'progress_marks', 'meta'];
 
-const randomTeam = (): Team => TEAMS[Math.floor(Math.random() * TEAMS.length)];
-const RANDOM_TEAM_SQL = `CASE abs(random()) % ${TEAMS.length} ${TEAMS.map((t, i) => `WHEN ${i} THEN '${t}'`).join(' ')} END`;
+/** Deals players out to the teams in turn, in a random order (so the teams differ by at most one). */
+const DEAL_TEAMS_SQL = `CASE (ROW_NUMBER() OVER (ORDER BY random()) - 1) % ${TEAMS.length} ${TEAMS.map((t, i) => `WHEN ${i} THEN '${t}'`).join(' ')} END`;
 
 export class Store {
   private db: DatabaseSync;
@@ -187,6 +187,7 @@ export class Store {
       passwordById: p('SELECT password_hash FROM players WHERE id = ?'),
       setPassword: p('UPDATE players SET password_hash = ? WHERE id = ?'),
       setTeam: p('UPDATE players SET team = ? WHERE id = ?'),
+      teamSizes: p('SELECT team, COUNT(*) AS n FROM players GROUP BY team'),
       playerByName: p('SELECT id, username, team FROM players WHERE username = ?'),
       playerById: p('SELECT id, username, team FROM players WHERE id = ?'),
       owned: p('SELECT owned FROM ownership WHERE player_id = ?'),
@@ -308,8 +309,8 @@ export class Store {
   }
 
   /**
-   * Upgrading from an older game (schema 0 to 3): accounts and signed-in devices are kept, each
-   * player on a new random team; everything drawn and earned is erased.
+   * Upgrading from an older game (schema 0 to 3): accounts and signed-in devices are kept, the
+   * players dealt out evenly to the four teams at random; everything drawn and earned is erased.
    */
   private resetGame(version: number) {
     const columns = (table: string) => (this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name);
@@ -318,7 +319,7 @@ export class Store {
     this.db.exec(PLAYERS('players_new') + SESSIONS('sessions_new'));
     this.db.exec(`
       INSERT INTO players_new (id, username, password_hash, team, created_at)
-        SELECT id, username, ${playerCols.includes('password_hash') ? 'password_hash' : 'NULL'}, ${RANDOM_TEAM_SQL}, created_at FROM players;
+        SELECT id, username, ${playerCols.includes('password_hash') ? 'password_hash' : 'NULL'}, ${DEAL_TEAMS_SQL}, created_at FROM players;
     `);
     // Devices stay signed in. Before version 2 tokens were stored as they are (in version 0, one per
     // player, on the player's row): only their hash is kept.
@@ -351,9 +352,18 @@ export class Store {
   }
 
   // ---------- accounts ----------
-  /** Creates a player (with an already-hashed password) on a random team, and a session for this device. */
+  /** The team a new player joins: the one with the fewest players (a random one of those if several tie). */
+  smallestTeam(): Team {
+    const sizes = new Map<Team, number>(TEAMS.map((t) => [t, 0]));
+    for (const r of this.q.teamSizes.all() as { team: Team; n: number }[]) if (sizes.has(r.team)) sizes.set(r.team, r.n);
+    const fewest = Math.min(...sizes.values());
+    const smallest = TEAMS.filter((t) => sizes.get(t) === fewest);
+    return smallest[Math.floor(Math.random() * smallest.length)];
+  }
+
+  /** Creates a player (with an already-hashed password) on the smallest team, and a session for this device. */
   createPlayer(username: string, passwordHash: string): Player & { token: string } {
-    const team = randomTeam();
+    const team = this.smallestTeam();
     const res = this.q.insertPlayer.run(username, passwordHash, team, Date.now());
     const id = Number(res.lastInsertRowid);
     return { id, username, team, token: this.createSession(id) };
@@ -555,7 +565,7 @@ export class Store {
    */
   recordProgress(
     playerId: number,
-    add: Partial<Record<'painted' | 'distance' | 'captured', number>>,
+    add: Partial<Record<'painted' | 'distance' | 'captured' | 'loops', number>>,
     marks: { kind: 'days' | 'places'; mark: number }[],
   ) {
     this.db.exec('BEGIN IMMEDIATE');

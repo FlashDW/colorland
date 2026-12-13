@@ -37,3 +37,6 @@ export const IconWalk = () => (
 export const IconStop = () => (
   <svg {...base}><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" /></svg>
 );
+export const IconAlert = () => (
+  <svg {...base} aria-hidden><path d="M12 3l9.5 17h-19z" /><path d="M12 10v4" /><circle cx="12" cy="17.2" r="0.6" fill="currentColor" /></svg>
+);

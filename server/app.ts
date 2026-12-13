@@ -9,10 +9,8 @@ import { hashPassword, hashToken, PASSWORD_MIN, Throttle, validPassword, verifyP
 import { readFileSync } from 'node:fs';
 import { hoodOutline, Neighbourhoods, pointInRings, TILE_LEVEL as HOOD_TILE_LEVEL, type Hood, type HoodProvider } from './neighbourhoods.js';
 import { Places, PLACE_TILE_LEVEL, type PlaceProvider, type ShapeProvider } from './places.js';
-import { levelOf, trailWidth, xpOf } from '../shared/levels.js';
 import {
   CHUNK_SIZE,
-  brushCells,
   cellSizeMeters,
   chunkKey,
   chunkOf,
@@ -20,6 +18,7 @@ import {
   haversine,
   lineCells,
   lngLatToCell,
+  loopInterior,
   type Cell,
 } from '../shared/grid.js';
 import {
@@ -56,8 +55,8 @@ export interface AppOptions {
   maxSpeedMps: number;
   /** Location fixes less precise than this (metres) draw nothing (default 40). */
   drawAccuracyMeters?: number;
-  /** Moving faster than this (km/h) draws nothing: walking, running and cycling only (default 25). */
-  maxDrawSpeedKmh?: number;
+  /** A closed loop with more pixels inside than this is not filled in (default 40 000, about 6 km²). */
+  maxLoopCells?: number;
   /** Everyone gets testing tools (simulated location, relaxed accuracy): development only. */
   devLocationAllowed: boolean;
   /** Only browsers on the host computer itself (not via tunnel/proxy) get the testing tools. */
@@ -146,11 +145,30 @@ const CITY_VIEW_MAX = 8;
 const CITY_SAMPLE_MAX = 1.5;
 
 // ---- drawing ----
-/** Two fixes further apart than this in time or distance are not joined by a line: a new stretch starts. */
+/**
+ * Two fixes further apart than this in time or distance are not joined by a line: a new stretch
+ * starts (any speed draws, so a car's fixes a few seconds apart still join up).
+ */
 const DRAW_GAP_MS = 120_000;
-const DRAW_GAP_M = 300;
-/** Moves this short are never "too fast": fixes can arrive bunched up, and wander a little. */
-const DRAW_JITTER_M = 30;
+const DRAW_GAP_M = 1_000;
+/** Getting back within this many pixels of your trail (not only onto it) closes a loop. */
+const LOOP_REACH = 2;
+/** How many pixels walked (repeats included) a stretch remembers for closing loops, about 250 km: older ones are forgotten. */
+const LOOP_PATH_MAX = 20_000;
+/** Loops whose bounding box holds more pixels than this are not worked out (about 25 km across). */
+const LOOP_MAX_BOX = 4_000_000;
+
+/** What closing loops on one move added up to. */
+interface Loops {
+  /** Pixels inside the loops, filled in. */
+  inside: Cell[];
+  /** Pixels of the short lines that closed loops ended near the trail rather than on it. */
+  links: Cell[];
+  /** Loops that surrounded something. */
+  count: number;
+  /** A loop was too big to fill. */
+  tooBig: boolean;
+}
 
 /** Country names by ISO code, from the country borders that ship with the game. */
 const COUNTRY_NAMES = new Map<string, string>(
@@ -166,22 +184,21 @@ export function createApp(opts: AppOptions) {
   const places = new Places(store, opts.placeProvider ?? null, L, opts.placeWaitMs, opts.shapeProvider ?? null);
   const drawAccuracy = opts.drawAccuracyMeters ?? 40;
   const clock = opts.now ?? Date.now;
-  const maxDrawMps = (opts.maxDrawSpeedKmh ?? 25) / 3.6;
+  const maxLoopCells = opts.maxLoopCells ?? 40_000;
 
   // ---- achievements and levels (see shared/levels.ts) ----
   // A "place" is a ~1 km map tile (the same tiles as city and country lookups).
   const placeShift = Math.max(0, L - PLACE_TILE_LEVEL);
   const placeMark = (x: number, y: number) => (x >> placeShift) * 65536 + (y >> placeShift);
-  const levelFor = (playerId: number) => levelOf(xpOf(store.progress(playerId)));
   /** Counts a stretch of drawing toward the player's achievements. */
-  const recordDrawing = (playerId: number, team: Team, painted: Painted[], meters: number) => {
+  const recordDrawing = (playerId: number, team: Team, painted: Painted[], meters: number, loops: number) => {
     // Days and places count where something turned your colour (not walks over your own team's).
     const marks = new Map<string, { kind: 'days' | 'places'; mark: number }>();
     const mark = (kind: 'days' | 'places', value: number) => marks.set(`${kind}:${value}`, { kind, mark: value });
     if (painted.length) mark('days', Math.floor(Date.now() / 86_400_000));
     for (const { pixel } of painted) mark('places', placeMark(pixel.x, pixel.y));
     const captured = painted.filter((p) => p.prevTeam !== null && p.prevTeam !== team).length;
-    store.recordProgress(playerId, { painted: painted.length, distance: Math.round(meters), captured }, [...marks.values()]);
+    store.recordProgress(playerId, { painted: painted.length, distance: Math.round(meters), captured, loops }, [...marks.values()]);
   };
   /** A player's own stats: with their progress toward achievements. */
   const ownStats = (id: number): PlayerStats => ({ ...store.statsById(id), progress: store.progress(id) });
@@ -777,11 +794,122 @@ export function createApp(opts: AppOptions) {
     let drawing = false;
     let trail: PlayerLocation | null = null;
 
+    /**
+     * The current stretch of trail, for closing loops: every pixel walked, in order (with repeats),
+     * and when each was last walked on (its position in the walk, counted from the stretch's start).
+     */
+    let walk: Cell[] = [];
+    /** How many of the oldest pixels walked have been forgotten (very long stretches only). */
+    let walkStart = 0;
+    let lastWalked = new Map<number, number>();
+    const keyOf = (c: Cell) => c.x * n + c.y;
+    const onTrail = (x: number, y: number) => lastWalked.has(x * n + y);
+    const restartTrail = () => {
+      walk = [];
+      walkStart = 0;
+      lastWalked = new Map();
+    };
+    const tread = (c: Cell) => {
+      if (walk.length >= LOOP_PATH_MAX) {
+        const drop = LOOP_PATH_MAX / 2;
+        walk = walk.slice(drop);
+        walkStart += drop;
+        lastWalked = new Map();
+        walk.forEach((p, k) => lastWalked.set(keyOf(p), walkStart + k));
+      }
+      lastWalked.set(keyOf(c), walkStart + walk.length);
+      walk.push(c);
+    };
+    /** Takes back the last pixels trodden (only ones that were new to the trail). */
+    const untread = (count: number) => {
+      for (let k = 0; k < count; k++) lastWalked.delete(keyOf(walk.pop()!));
+    };
+
     socket.on('draw', (msg: { on?: unknown }, ack?: (r: DrawStatus) => void) => {
       drawing = msg?.on === true;
       trail = null;
+      restartTrail();
       if (typeof ack === 'function') ack({ ok: true, drawing });
     });
+
+    /**
+     * Whether making pixel `c` part of the trail could cut some of the map off from the rest: its
+     * side neighbours that are off the trail can't all reach each other round it. (If they can,
+     * adding it can't surround anything new: a cheap check, so a full one runs only when needed.)
+     */
+    const splits = (c: Cell) => {
+      const off = (dx: number, dy: number) => !onTrail(c.x + dx, c.y + dy);
+      // The sides N, E, S, W, and the corners after each of them going round: NE, SE, SW, NW.
+      const side = [off(0, -1), off(1, 0), off(0, 1), off(-1, 0)];
+      const corner = [off(1, -1), off(1, 1), off(-1, 1), off(-1, -1)];
+      let groups = 0;
+      for (let k = 0; k < 4; k++) {
+        const before = (k + 3) % 4;
+        // An open side starts a new group unless the side before it and the corner between are open.
+        if (side[k] && !(side[before] && corner[before])) groups++;
+      }
+      return groups >= 2;
+    };
+
+    /** Fills what the trail walked since `from` (a position in the walk) surrounds. */
+    const enclose = (from: number, out: Loops) => {
+      const inside = loopInterior(walk.slice(Math.max(0, from - walkStart)), LOOP_MAX_BOX);
+      if (inside === null || inside.length > maxLoopCells) {
+        out.tooBig = true;
+        return;
+      }
+      if (!inside.length) return;
+      for (const c of inside) out.inside.push(c);
+      out.count++;
+    };
+
+    /**
+     * The trail moves on to pixel `c` (next to the last one). Touching an older part of the trail,
+     * or getting within LOOP_REACH pixels of it, closes a loop: what it surrounds is filled in.
+     */
+    const walkOnto = (c: Cell, out: Loops) => {
+      const last = walk[walk.length - 1];
+      if (last && last.x === c.x && last.y === c.y) return;
+      const known = onTrail(c.x, c.y);
+      const now = walkStart + walk.length;
+      tread(c);
+      if (known) return; // no new ground, so nothing new can be surrounded
+      if (splits(c)) {
+        // The loop runs from the oldest pixel touched.
+        let from = Infinity;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            const k = dx || dy ? lastWalked.get(keyOf({ x: c.x + dx, y: c.y + dy })) : undefined;
+            if (k !== undefined && k < from) from = k;
+          }
+        }
+        enclose(from, out);
+        return;
+      }
+      // Close to an older part of the trail (not the last few pixels, always close by): a short
+      // line to it closes a loop, if that would surround anything.
+      let to: Cell | null = null, toAt = 0, toDist = Infinity;
+      for (let dy = -LOOP_REACH; dy <= LOOP_REACH; dy++) {
+        for (let dx = -LOOP_REACH; dx <= LOOP_REACH; dx++) {
+          if (Math.max(Math.abs(dx), Math.abs(dy)) < 2) continue; // touching: handled above
+          const p = { x: c.x + dx, y: c.y + dy };
+          const k = lastWalked.get(keyOf(p));
+          if (k === undefined || now - k <= 4) continue;
+          const d = dx * dx + dy * dy;
+          if (d < toDist || (d === toDist && k < toAt)) [to, toAt, toDist] = [p, k, d];
+        }
+      }
+      if (!to) return;
+      const link = lineCells(c, to).slice(1, -1).filter((l) => !onTrail(l.x, l.y));
+      let closes = false;
+      for (const l of link) {
+        tread(l);
+        if (splits(l)) closes = true;
+      }
+      if (!closes) return untread(link.length);
+      for (const l of link) out.links.push(l);
+      enclose(toAt, out);
+    };
 
     /** After pixels changed hands: live updates, tiles, boards, and the counters of everyone involved. */
     const announce = (painted: Painted[]) => {
@@ -790,7 +918,9 @@ export function createApp(opts: AppOptions) {
         tiles.invalidate(pixel.x, pixel.y);
         const { cx, cy } = chunkOf(pixel);
         const room = `c:${chunkKey(cx, cy)}`;
-        rooms.set(room, [...(rooms.get(room) ?? []), pixel]);
+        const list = rooms.get(room);
+        if (list) list.push(pixel);
+        else rooms.set(room, [pixel]);
       }
       for (const [room, pixels] of rooms) io.to(room).emit('pixels', pixels);
       scheduleLeaderboard();
@@ -801,10 +931,10 @@ export function createApp(opts: AppOptions) {
     };
 
     /**
-     * Drawing: the pixels on the straight line from the last point to this one (the trail as wide
-     * as the player's level) turn their team's colour. Fixes that are too imprecise are skipped;
-     * moving too fast (in a car or on a train) draws nothing; after a long gap a new stretch starts
-     * where the player is, without a line across.
+     * Drawing: the pixels on the straight line from the last point to this one turn the player's
+     * team's colour, at any speed (on foot, by bike, in a car or on a train), and so does anything
+     * inside a loop they close. Fixes that are too imprecise are skipped; after a long gap a new
+     * stretch starts where the player is, without a line across.
      */
     const drawTo = (here: PlayerLocation, accuracy: number): DrawnStep => {
       if (!here.simulated && accuracy > perks.drawAccuracy) {
@@ -816,23 +946,34 @@ export function createApp(opts: AppOptions) {
       if (prev) {
         const dist = haversine(prev.lat, prev.lng, here.lat, here.lng);
         const ms = here.at - prev.at;
-        if (ms <= DRAW_GAP_MS && dist <= DRAW_GAP_M) {
-          if (dist > DRAW_JITTER_M && dist / Math.max(1, ms / 1000) > maxDrawMps) {
-            trail = here; // carry on from here once slower
-            return { painted: 0, meters: 0, note: 'Too fast to draw. Drawing works when walking, running or cycling.' };
-          }
+        // (A move across the date line is a gap too: on the grid, its ends are a world apart.)
+        if (ms <= DRAW_GAP_MS && dist <= DRAW_GAP_M && Math.abs(prev.cell.x - here.cell.x) < n / 2) {
           walked = lineCells(prev.cell, here.cell);
           meters = dist;
+        } else {
+          restartTrail();
         }
       }
       trail = here;
-      const width = trailWidth(levelFor(player.id));
-      const cells = walked.flatMap((c) => brushCells(c, width)).filter((c) => isCellInt(c.x) && isCellInt(c.y));
+      const loops: Loops = { inside: [], links: [], count: 0, tooBig: false };
+      for (const c of walked) walkOnto(c, loops);
+      const cells = [...walked, ...loops.links, ...loops.inside].filter((c) => isCellInt(c.x) && isCellInt(c.y));
       const painted = store.paintCells(cells, player.team, player.id, (x, y) => places.cached(x, y));
-      recordDrawing(player.id, player.team, painted, meters);
+      let filled = 0;
+      if (loops.inside.length) {
+        const inside = new Set(loops.inside.map(keyOf));
+        filled = painted.filter((p) => inside.has(keyOf(p.pixel))).length;
+      }
+      // Loops count toward achievements when they took something (not walks round your own land).
+      recordDrawing(player.id, player.team, painted, meters, filled ? loops.count : 0);
       if (painted.length) announce(painted);
       io.to(`p:${player.id}`).emit('me', ownStats(player.id));
-      return { painted: painted.length, meters: Math.round(meters) };
+      return {
+        painted: painted.length,
+        meters: Math.round(meters),
+        ...(loops.count && { loops: loops.count, filled }),
+        ...(loops.tooBig && { loopTooBig: true }),
+      };
     };
 
     socket.on('location', (loc: LocationPayload, ack?: (s: LocationStatus) => void) => {

@@ -347,7 +347,7 @@ export function ProfilePanel({
             {isMe && me?.progress && (
               <div className="stat">
                 <span className="stat-value">{formatDistance(me.progress.distance)}</span>
-                <span className="stat-label">Walked while drawing</span>
+                <span className="stat-label">Travelled while drawing</span>
                 <span className="stat-rank">{fmt(me.progress.painted)} pixels drawn</span>
               </div>
             )}

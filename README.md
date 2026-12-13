@@ -3,21 +3,30 @@
 > **Disclaimer:** This project was made using AI. The code was written with Claude Code, Anthropic's AI coding assistant.
 
 A real-world territory game. The whole planet is one map of pixels (each about 13 m across), and
-four teams, **Red**, **Blue**, **Green** and **Yellow**, race to colour it. Everyone is put on a team at
-random when they make their account.
+four teams, **Red**, **Blue**, **Green** and **Yellow**, race to colour it. Each new player joins the
+team with the fewest players (a random one of those, if several tie), so the teams stay even.
 
-**Drawing.** Press **Start drawing** and go for a walk (or a run, or a bike ride): the streets you
-walk turn your team's colour, pixels other teams drew before you included. Your teammates' pixels
-stay as they are. Press **Stop** when you're done. While you draw, the map follows you, the bar at
-the bottom counts the pixels you have coloured and the distance you've walked, and the screen stays
-on (phones stop reporting your location when the screen goes dark, so keep Colorland open). Some
-rules keep it a walking game:
+**Drawing.** Press **Start drawing** and get moving, at any speed: on foot, by bike, or as a passenger
+in a car, bus or train. Your trail, 1 pixel wide, turns your team's colour, pixels other teams drew
+before you included. Your teammates' pixels stay as they are. Press **Stop** when you're done.
 
-- moving faster than 25 km/h (a car or a train) draws nothing, and drawing carries on from wherever
-  you are once you slow down;
+**Loops.** Get back to your own trail (onto it, or within 2 pixels of it) and you close a loop:
+everything inside turns your team's colour too, other teams' pixels included. Going out and back the
+same way surrounds nothing. A loop with more than about 40,000 pixels inside (`MAX_LOOP_PIXELS`,
+roughly a 2.5 km square) is too big to fill in; the game says so.
+
+While you draw, the map follows you and an arrow on your dot shows which way you're facing (the
+phone's compass; when you're moving faster than a walk, or there's no compass, the way you're going).
+On iPhone the compass needs permission, asked the first time you press Start drawing or the target
+button. The bar at the bottom counts the pixels you have coloured, the distance and the loops, and the
+screen stays on. **Keep Colorland open while you draw:** phones pause web pages that are in the
+background or behind a locked screen, so drawing pauses too. A notice above the bar says so the whole
+time you draw; coming back after the page was in the background, it says for how long drawing was
+paused, and closing the page while drawing asks first. A few rules keep trails honest:
+
 - a rough location (worse than ±40 m, e.g. indoors) draws nothing until a precise one comes;
-- after more than two minutes without a location, or a jump of more than 300 m, the trail starts
-  again where you are, with no line across.
+- after more than two minutes without a location, or a jump of more than 1 km, the trail starts
+  again where you are, with no line across (and no loop through the gap).
 
 Other players never see where you are or which pixels are yours: tapping a pixel shows only its
 team. The leaderboards say how many pixels each player holds.
@@ -27,21 +36,13 @@ time-lapse and leaderboards are open, with pixels appearing live as people draw.
 button at the top, or **Sign up** / **Log in** at the bottom, brings the window back. It stays closed
 for the rest of that visit.
 
-**Levels.** Achievements give XP, and XP raises your level, which makes your trail wider:
+**Levels.** Achievements give XP, and XP raises your level (1 to 6, at 0, 100, 300, 700, 1,400 and
+2,400 XP), a badge on your profile. Everyone draws the same 1-pixel trail whatever their level.
 
-| Level | XP | Trail width |
-| --- | --- | --- |
-| 1 | 0 | 1 pixel |
-| 2 | 100 | 2 pixels |
-| 3 | 300 | 3 pixels |
-| 4 | 700 | 4 pixels |
-| 5 | 1,400 | 5 pixels |
-| 6 | 2,400 | 6 pixels |
-
-Achievements come in tiers for: pixels drawn (10 to 50,000), distance walked while drawing (1 to
-200 km), different days you drew on (2 to 100), different places you drew in (~1 km squares of the
-map, 2 to 50), pixels taken from other teams (25 to 2,500) and the most pixels held at once (100 to
-5,000). Only pixels that actually change count. Your profile shows your level, the XP to the next one
+Achievements come in tiers for: pixels drawn (10 to 50,000), distance travelled while drawing (1 to
+1,000 km), loops closed that took pixels (1 to 50), different days you drew on (2 to 100), different
+places you drew in (~1 km squares of the map, 2 to 50), pixels taken from other teams (25 to 2,500)
+and the most pixels held at once (100 to 5,000). Only pixels that actually change count. Your profile shows your level, the XP to the next one
 and every achievement with your progress; a message pops up when you earn one. Other players see
 your level on your profile. The list, XP and levels are in `shared/levels.ts`.
 
@@ -64,7 +65,7 @@ after that they are kept and appear at once. The **time-lapse** button replays h
 screen was coloured. Accounts have a username and password, so you can log in on several devices.
 
 **Upgrading from the two-canvas version** starts the game afresh: accounts, passwords and signed-in
-devices are kept (everyone is put on one of the four teams at random), while all pixels, history,
+devices are kept (everyone is dealt out evenly to the four teams, at random), while all pixels, history,
 levels and achievements are erased. A copy of the old database is saved first, in the `backups`
 folder next to it (`colorland-before-four-teams.db`).
 
@@ -157,12 +158,14 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
   it from `/api/config`.
 - **Server** (`server/`): Express + Socket.IO + SQLite. The client reports its location (`location`)
   and turns drawing on and off (`draw`); the server is the only authority on what is drawn. With
-  drawing on, each fix colours the 4-connected line of cells from the previous fix (`lineCells`), as
-  wide as the player's level (`brushCells`), in one transaction, skipping cells that are already the
-  player's team's. It rejects imprecise (`MAX_ACCURACY_M`, 150 m) and implausible fixes, draws nothing
-  from fixes worse than `DRAW_ACCURACY_M` (40 m) or faster than `MAX_DRAW_KMH` (25 km/h; moves of
-  30 m or less always count, as fixes wander), and starts a new stretch after a 2-minute or 300 m
-  gap. Simulated locations and Wi-Fi-grade precision (`RELAXED_ACCURACY_M`, 5 km) are allowed only in
+  drawing on, each fix colours the 4-connected line of cells from the previous fix (`lineCells`), in
+  one transaction, skipping cells that are already the player's team's. Each connection remembers the
+  stretch walked so far; when a new cell would cut part of the map off (a cheap check of its eight
+  neighbours), or comes within 2 cells of an older part of the stretch, the cells walked since then
+  are flood-filled from outside their bounding box (`loopInterior`) and whatever the outside can't
+  reach is painted too, in the same transaction. It rejects imprecise (`MAX_ACCURACY_M`, 150 m) and
+  implausible fixes (faster than `MAX_SPEED_MPS`, 120 m/s, over more than 250 m), draws nothing from
+  fixes worse than `DRAW_ACCURACY_M` (40 m), and starts a new stretch after a 2-minute or 1 km gap. Simulated locations and Wi-Fi-grade precision (`RELAXED_ACCURACY_M`, 5 km) are allowed only in
   development or, with `--local-tools`, for a browser on the host computer that is not coming through
   a tunnel or proxy. Locations are kept in memory per connection and never sent to other players;
   pixels go out (`pixels`, batched per 256×256 chunk) with their team only, never who drew them.
@@ -213,5 +216,5 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
   nearest-neighbour overzoom; an edit re-renders only the tiles that contain it). Zoomed in, the client loads 256×256-cell chunks for the viewport only,
   subscribes to them over Socket.IO and renders live vector pixels. Below z15 a heat map, built from
   drawn-pixel counts per block (`/api/heat`, one SQL `GROUP BY`), shows where people draw. Your
-  own position is a dot in your team's colour with the square your next step will colour around it
-  (dashed while drawing is off).
+  own position is a dot in your team's colour with the pixel you're on outlined (dashed while drawing
+  is off) and a beam and arrowhead turned to your heading (`client/src/useHeading.ts`).

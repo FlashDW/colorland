@@ -1,6 +1,6 @@
 import type { Counts } from './levels.js';
 
-/** The four teams. Every player is on one, picked at random when they make their account. */
+/** The four teams. Every player is on one: the team with the fewest players when they make their account. */
 export type Team = 'red' | 'blue' | 'green' | 'yellow';
 export const TEAMS: Team[] = ['red', 'blue', 'green', 'yellow'];
 export const isTeam = (v: unknown): v is Team => TEAMS.includes(v as Team);
@@ -26,7 +26,7 @@ export interface PlayerStats {
   /** Pixels this player holds right now, and their place among everyone. */
   owned: number;
   rank: number;
-  /** 1 to 6 (see shared/levels.ts): the higher, the wider the trail you draw. */
+  /** 1 to 6 (see shared/levels.ts), from the XP of the achievements earned. */
   level: number;
   /**
    * What you have done, counted for achievements, from which your XP and level follow (see
@@ -135,11 +135,17 @@ export interface LocationPayload {
 
 /** What one location update drew, while drawing is on. */
 export interface DrawnStep {
-  /** Pixels that turned your team's colour. */
+  /** Pixels that turned your team's colour (the trail and any loop filled in). */
   painted: number;
   /** Metres of trail added (0 when this fix started a new stretch, or could not be used). */
   meters: number;
-  /** Why this fix drew nothing (too fast, too imprecise), to show the player. */
+  /** Loops closed by this move that surrounded something. */
+  loops?: number;
+  /** Of `painted`, the pixels inside closed loops. */
+  filled?: number;
+  /** A loop closed around more than the game fills in at once: its inside stayed as it was. */
+  loopTooBig?: boolean;
+  /** Why this fix drew nothing (too imprecise), to show the player. */
   note?: string;
 }
 
