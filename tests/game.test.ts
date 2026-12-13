@@ -619,6 +619,100 @@ test('loops of any size fill in: big ones in the background, while the game carr
   }
 });
 
+test('a ring of the team\'s color fills however it was drawn: over several trips, or with teammates', async () => {
+  const a = await joinGame(alice), b = await joinGame(bob), c = await joinGame(carol);
+  /** Walks through cells, adding up the loops closed and the pixels they filled. */
+  const tally = async (s: Socket, cells: Cell[]) => {
+    let loops = 0, filled = 0;
+    for (const p of cells) {
+      const d = await step(s, p);
+      loops += d.loops ?? 0;
+      filled += d.filled ?? 0;
+    }
+    return { loops, filled };
+  };
+  const path = (...corners: Cell[]) => corners.slice(1).flatMap((p, k) => lineCells(corners[k], p).slice(k ? 1 : 0));
+
+  // Trip 1: Alice draws a U and stops. Trip 2: she starts again at the gap and closes it.
+  const u = (x: number, y: number) => at(300 + x, y);
+  await startAt(a, u(0, 0));
+  assert.deepEqual(await tally(a, path(u(0, 0), u(0, 6), u(6, 6), u(6, 0))), { loops: 0, filled: 0 });
+  await setDrawing(a, false);
+  await startAt(a, u(1, 0));
+  assert.deepEqual(await tally(a, row(u(1, 0), 5)), { loops: 1, filled: 25 }, 'the inside, 5 × 5');
+  const box = drawnIn(u(0, 0).x, u(0, 0).y, u(6, 6).x, u(6, 6).y);
+  assert.equal(box.length, 49);
+  assert.ok(box.every((p) => p.team === 'red'));
+  await setDrawing(a, false);
+
+  // Alice draws a U; Carol (blue) closes its top with her own pixels: no wall for red, nor a ring
+  // for blue. Then Bob, Alice's teammate, walks along the top and closes it red: he takes it all.
+  const t = (x: number, y: number) => at(320 + x, y);
+  await startAt(a, t(0, 0));
+  await tally(a, path(t(0, 0), t(0, 4), t(4, 4), t(4, 0)));
+  await setDrawing(a, false);
+  await startAt(c, t(1, 0));
+  assert.deepEqual(await tally(c, row(t(1, 0), 3)), { loops: 0, filled: 0 });
+  await setDrawing(c, false);
+  assert.equal(drawnIn(t(1, 1).x, t(1, 1).y, t(3, 3).x, t(3, 3).y).length, 0, 'nothing filled');
+  const carolBefore = (await me(carol)).owned;
+  await startAt(b, t(0, -1));
+  assert.deepEqual(await tally(b, row(t(0, -1), 5)), { loops: 1, filled: 12 }, '3 × 3 empty and Carol\'s 3');
+  const inside = app.store.region(t(1, 0).x, t(1, 0).y, t(3, 3).x, t(3, 3).y);
+  assert.equal(inside.length, 12);
+  assert.ok(inside.every((p) => p.team === 'red' && p.owner === 'bob'));
+  assert.equal((await me(carol)).owned, carolBefore - 3);
+  await setDrawing(b, false);
+
+  // Walking about on land that is already red closes nothing new.
+  await startAt(a, t(4, 0));
+  assert.deepEqual(await tally(a, path(t(4, 0), t(2, 0), t(2, 3), t(3, 3), t(3, -1))), { loops: 0, filled: 0 });
+  await setDrawing(a, false);
+});
+
+test('a big ring closed on a later trip fills in the background', async () => {
+  const dev = createApp({ ...baseOpts, dbPath: join(dir, 'bigring.db'), devLocationAllowed: true });
+  const base = `http://localhost:${await dev.listen()}`;
+  try {
+    const { token } = await (
+      await fetch(`${base}/api/register`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username: 'ringer', password: 'secret123' }),
+      })
+    ).json();
+    const s = await connected(connect(base, { auth: { token }, transports: ['websocket'], forceNew: true }));
+    const done = new Promise<{ filled: number }>((res) => s.on('loopFilled', res));
+    const sim = async (c: Cell) => {
+      const r = (await s.emitWithAck('location', { ...spot(c), accuracy: 0, simulated: true })) as LocationStatus;
+      assert.ok(r.ok && r.drawn, JSON.stringify(r));
+      return r.drawn;
+    };
+    const side = 300;
+    // Trip 1: three sides, 50 pixels a step. Trip 2, a day's worth of trips later: the fourth.
+    await setDrawing(s, true);
+    const three: [number, number][] = [];
+    for (let i = 0; i <= side; i += 50) three.push([0, i]);
+    for (let i = 50; i <= side; i += 50) three.push([i, side]);
+    for (let i = side - 50; i >= 0; i -= 50) three.push([side, i]);
+    for (const [dx, dy] of three) assert.equal((await sim(at(dx, dy))).loops, undefined);
+    await setDrawing(s, false);
+    await setDrawing(s, true);
+    let loops = 0, filling = 0;
+    for (const dx of [side - 1, 250, 200, 150, 100, 50, 1]) {
+      const d = await sim(at(dx, 0));
+      loops += d.loops ?? 0;
+      filling += d.filling ?? 0;
+    }
+    assert.equal(loops, 1);
+    assert.equal(filling, (side - 1) ** 2);
+    assert.equal((await done).filled, (side - 1) ** 2);
+    assert.equal(dev.store.chunk(field.x, field.y, field.x + side, field.y + side).length, (side + 1) ** 2);
+  } finally {
+    await dev.close();
+  }
+});
+
 test('visitors watch the map live but cannot draw; nobody is told who drew a pixel, only its team', async () => {
   const v = connect(url, { transports: ['websocket'], forceNew: true });
   const boards = new Promise<Leaderboard>((res) => v.on('leaderboard', res));

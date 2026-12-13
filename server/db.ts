@@ -23,6 +23,7 @@ import { CHUNK_SIZE, type Cell, type Span } from '../shared/grid.js';
 import { CHUNK_PIXELS, teamRuns } from '../shared/runs.js';
 import {
   BLOCK,
+  BLOCK_PIXELS,
   BLOCK_ROW,
   BLOCK_SHIFT,
   Reader,
@@ -692,6 +693,28 @@ export class Store {
       throw e;
     }
     return out;
+  }
+
+  /**
+   * A quick reader of cells' team codes (0: undrawn) for following the edges of loops: each block
+   * is read once. It shows the map as it is now: make a new one after changes.
+   */
+  teamReader(): (x: number, y: number) => number {
+    const cache = new Map<number, Uint8Array | null>();
+    return (x, y) => {
+      const id = blockId(x >> BLOCK_SHIFT, y >> BLOCK_SHIFT);
+      let teams = cache.get(id);
+      if (teams === undefined) {
+        if (cache.size >= 4096) cache.clear(); // at most 16 MB
+        const row = this.q.block.get(id) as { data: Uint8Array } | undefined;
+        if (row) {
+          const t = (teams = new Uint8Array(BLOCK_PIXELS));
+          eachRun(row.data, (start, length, team) => t.fill(team, start, start + length));
+        } else teams = null;
+        cache.set(id, teams);
+      }
+      return teams ? teams[pixelIndex(x, y)] : 0;
+    };
   }
 
   /** One cell (see paintCells): what changed, or null if it was already that team's. */

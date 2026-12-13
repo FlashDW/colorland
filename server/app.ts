@@ -18,7 +18,6 @@ import {
   haversine,
   lineCells,
   lngLatToCell,
-  loopSpans,
   type Cell,
   type Span,
 } from '../shared/grid.js';
@@ -45,6 +44,7 @@ import {
   type Team,
 } from '../shared/protocol.js';
 import { runsOf } from '../shared/runs.js';
+import { holesAt, inSpans, spanIndex, type SpanIndex } from './enclose.js';
 
 export interface AppOptions {
   port: number;
@@ -154,11 +154,14 @@ const CITY_SAMPLE_MAX = 1.5;
  */
 const DRAW_GAP_MS = 120_000;
 const DRAW_GAP_M = 1_000;
-/** Getting back within this many pixels of your trail (not only onto it) closes a loop. */
+/**
+ * Getting back within this many pixels of the trail drawn on this trip (not only onto it) closes a
+ * loop too, for GPS that doesn't quite meet up.
+ */
 const LOOP_REACH = 2;
 /**
- * How many pixels walked (repeats included) a stretch remembers for closing loops, about 2,500 km:
- * older ones are forgotten.
+ * How many pixels walked (repeats included) a stretch remembers for getting back near it, about
+ * 2,500 km: older ones are forgotten.
  */
 const LOOP_PATH_MAX = 200_000;
 /** Loops with up to this many pixels inside are filled in at once; bigger ones in the background. */
@@ -172,7 +175,7 @@ interface Loops {
   inside: Cell[];
   /** What big loops surround, to fill in the background. */
   later: Span[][];
-  /** Pixels of the short lines that closed loops ended near the trail rather than on it. */
+  /** Pixels of the short lines that closed loops ending near this trip's trail rather than on it. */
   links: Cell[];
   /** Loops that surrounded something. */
   count: number;
@@ -190,6 +193,8 @@ interface FillJob {
   lastUpdate: number;
   /** When the loop was closed (its time in the history). */
   closedAt: number;
+  /** Its cells, for looking up: they count as the team's while waiting (more loops can close on them). */
+  rows: SpanIndex;
 }
 
 /** Country names by ISO code, from the country borders that ship with the game. */
@@ -824,7 +829,17 @@ export function createApp(opts: AppOptions) {
   };
   const fillLater = (playerId: number, team: Team, spans: Span[]) => {
     if (!spans.length) return;
-    fills.push({ playerId, team, spans, span: 0, x: spans[0][1], filled: 0, lastUpdate: Date.now(), closedAt: Date.now() });
+    fills.push({
+      playerId,
+      team,
+      spans,
+      span: 0,
+      x: spans[0][1],
+      filled: 0,
+      lastUpdate: Date.now(),
+      closedAt: Date.now(),
+      rows: spanIndex(spans),
+    });
     fillTimer ??= setImmediate(fillTurn);
   };
 
@@ -880,15 +895,15 @@ export function createApp(opts: AppOptions) {
     let trail: PlayerLocation | null = null;
 
     /**
-     * The current stretch of trail, for closing loops: every pixel walked, in order (with repeats),
-     * and when each was last walked on (its position in the walk, counted from the stretch's start).
+     * The current stretch of trail, for getting back near it (GPS that doesn't quite meet up): every
+     * pixel walked, in order (with repeats), and when each was last walked on (its position in the
+     * walk, counted from the stretch's start).
      */
     let walk: Cell[] = [];
     /** How many of the oldest pixels walked have been forgotten (very long stretches only). */
     let walkStart = 0;
     let lastWalked = new Map<number, number>();
     const keyOf = (c: Cell) => c.x * n + c.y;
-    const onTrail = (x: number, y: number) => lastWalked.has(x * n + y);
     const restartTrail = () => {
       walk = [];
       walkStart = 0;
@@ -918,95 +933,94 @@ export function createApp(opts: AppOptions) {
     });
 
     /**
-     * Whether making pixel `c` part of the trail could cut some of the map off from the rest: its
-     * side neighbours that are off the trail can't all reach each other round it. (If they can,
-     * adding it can't surround anything new: a cheap check, so a full one runs only when needed.)
+     * Which cells are the player's team's during one move: the map, the pixels this move has
+     * colored so far (not saved yet), and big loops still filling in.
      */
-    const splits = (c: Cell) => {
-      const off = (dx: number, dy: number) => !onTrail(c.x + dx, c.y + dy);
-      // The sides N, E, S, W, and the corners after each of them going round: NE, SE, SW, NW.
-      const side = [off(0, -1), off(1, 0), off(0, 1), off(-1, 0)];
-      const corner = [off(1, -1), off(1, 1), off(-1, 1), off(-1, -1)];
-      let groups = 0;
-      for (let k = 0; k < 4; k++) {
-        const before = (k + 3) % 4;
-        // An open side starts a new group unless the side before it and the corner between are open.
-        if (side[k] && !(side[before] && corner[before])) groups++;
-      }
-      return groups >= 2;
+    const teamView = (team: Team) => {
+      const code = TEAM_CODE[team];
+      const read = store.teamReader();
+      const added = new Set<number>();
+      const waiting = fills.filter((j) => j.team === team).map((j) => j.rows);
+      const isTeam = (x: number, y: number) => {
+        if (x < 0 || y < 0 || x >= n || y >= n) return false;
+        if (added.has(x * n + y)) return true;
+        for (const rows of waiting) if (inSpans(rows, x, y)) return true;
+        return read(x, y) === code;
+      };
+      return { isTeam, added, waiting };
     };
+    type TeamView = ReturnType<typeof teamView>;
 
     /**
-     * Fills what the trail walked since `from` (a position in the walk) surrounds, whatever its
-     * size: at once if it is small, otherwise in the background.
+     * Cell `c` has just turned the team's color: fills in whatever it cuts off from the rest of the
+     * map (at once if small, otherwise in the background). Whether it closed anything.
      */
-    const enclose = (from: number, out: Loops) => {
-      const spans = loopSpans(walk.slice(Math.max(0, from - walkStart)));
-      let size = 0;
-      for (const [, x0, x1] of spans) size += x1 - x0 + 1;
-      if (size > FILL_NOW) {
-        out.later.push(spans);
+    const closeLoops = (c: Cell, view: TeamView, out: Loops) => {
+      const holes = holesAt(c.x, c.y, view.isTeam);
+      for (const { spans, size } of holes) {
         out.count++;
-        return;
-      }
-      // (The runs can include pixels of the trail itself: those are not "inside".)
-      let found = 0;
-      for (const [y, x0, x1] of spans) {
-        for (let x = x0; x <= x1; x++) {
-          if (onTrail(x, y)) continue;
-          out.inside.push({ x, y });
-          found++;
+        if (size > FILL_NOW) {
+          out.later.push(spans);
+          view.waiting.push(spanIndex(spans));
+          continue;
         }
-      }
-      if (found) out.count++;
-    };
-
-    /**
-     * The trail moves on to pixel `c` (next to the last one). Touching an older part of the trail,
-     * or getting within LOOP_REACH pixels of it, closes a loop: what it surrounds is filled in.
-     */
-    const walkOnto = (c: Cell, out: Loops) => {
-      const last = walk[walk.length - 1];
-      if (last && last.x === c.x && last.y === c.y) return;
-      const known = onTrail(c.x, c.y);
-      const now = walkStart + walk.length;
-      tread(c);
-      if (known) return; // no new ground, so nothing new can be surrounded
-      if (splits(c)) {
-        // The loop runs from the oldest pixel touched.
-        let from = Infinity;
-        for (let dy = -1; dy <= 1; dy++) {
-          for (let dx = -1; dx <= 1; dx++) {
-            const k = dx || dy ? lastWalked.get(keyOf({ x: c.x + dx, y: c.y + dy })) : undefined;
-            if (k !== undefined && k < from) from = k;
+        // (The runs include any of the team's pixels inside: those stay as they are.)
+        for (const [y, x0, x1] of spans) {
+          for (let x = x0; x <= x1; x++) {
+            if (view.isTeam(x, y)) continue;
+            out.inside.push({ x, y });
+            view.added.add(x * n + y);
           }
         }
-        enclose(from, out);
-        return;
       }
-      // Close to an older part of the trail (not the last few pixels, always close by): a short
-      // line to it closes a loop, if that would surround anything.
+      return holes.length > 0;
+    };
+
+    /**
+     * The trail moves on to pixel `c` (next to the last one), which turns the team's color. If that
+     * closes a ring of the team's pixels (this trail, earlier ones, teammates' or filled land: touching,
+     * corner to corner too), what it surrounds is filled in. Getting within LOOP_REACH pixels of an
+     * older part of this trip's trail closes one too.
+     */
+    const stepOnto = (c: Cell, view: TeamView, out: Loops) => {
+      const last = walk[walk.length - 1];
+      if (last && last.x === c.x && last.y === c.y) return;
+      if (!isCellInt(c.x) || !isCellInt(c.y)) return;
+      const now = walkStart + walk.length;
+      const known = view.isTeam(c.x, c.y);
+      tread(c);
+      if (known) return; // already the team's: nothing new can be surrounded
+      view.added.add(keyOf(c));
+      if (closeLoops(c, view, out)) return;
+      // Close to an older part of this trip's trail (not the last few pixels, always close by): a
+      // short line to it closes a loop, if that would surround anything.
       let to: Cell | null = null, toAt = 0, toDist = Infinity;
       for (let dy = -LOOP_REACH; dy <= LOOP_REACH; dy++) {
         for (let dx = -LOOP_REACH; dx <= LOOP_REACH; dx++) {
           if (Math.max(Math.abs(dx), Math.abs(dy)) < 2) continue; // touching: handled above
           const p = { x: c.x + dx, y: c.y + dy };
           const k = lastWalked.get(keyOf(p));
-          if (k === undefined || now - k <= 4) continue;
+          if (k === undefined || now - k <= 4 || !view.isTeam(p.x, p.y)) continue;
           const d = dx * dx + dy * dy;
           if (d < toDist || (d === toDist && k < toAt)) [to, toAt, toDist] = [p, k, d];
         }
       }
       if (!to) return;
-      const link = lineCells(c, to).slice(1, -1).filter((l) => !onTrail(l.x, l.y));
-      let closes = false;
+      const link = lineCells(c, to)
+        .slice(1, -1)
+        .filter((l) => isCellInt(l.x) && isCellInt(l.y) && !view.isTeam(l.x, l.y));
+      const before = out.count;
       for (const l of link) {
         tread(l);
-        if (splits(l)) closes = true;
+        view.added.add(keyOf(l));
+        closeLoops(l, view, out);
       }
-      if (!closes) return untread(link.length);
-      for (const l of link) out.links.push(l);
-      enclose(toAt, out);
+      if (out.count > before) {
+        for (const l of link) out.links.push(l);
+        return;
+      }
+      for (const l of link) view.added.delete(keyOf(l));
+      untread(link.length);
     };
 
     /**
@@ -1035,7 +1049,8 @@ export function createApp(opts: AppOptions) {
       }
       trail = here;
       const loops: Loops = { inside: [], later: [], links: [], count: 0 };
-      for (const c of walked) walkOnto(c, loops);
+      const view = teamView(player.team);
+      for (const c of walked) stepOnto(c, view, loops);
       const cells = [...walked, ...loops.links, ...loops.inside].filter((c) => isCellInt(c.x) && isCellInt(c.y));
       const painted = store.paintCells(cells, player.team, player.id);
       let filled = 0;

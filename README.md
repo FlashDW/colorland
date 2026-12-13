@@ -10,9 +10,13 @@ team with the fewest players (a random one of those, if several tie), so the tea
 in a car, bus or train. Your trail, 1 pixel wide, turns your team's color, pixels other teams drew
 before you included. Your teammates' pixels stay as they are. Press **Stop** when you're done.
 
-**Loops.** Get back to your own trail (onto it, or within 2 pixels of it) and you close a loop:
-everything inside turns your team's color too, other teams' pixels included. Going out and back the
-same way surrounds nothing. Loops can be any size: small ones fill in at once, big ones (more than
+**Loops.** Whenever your trail closes a ring of your team's color, everything inside turns your
+team's color too, other teams' pixels included. The ring can be made of any of your team's pixels,
+touching side by side or corner to corner: your trail on this trip or earlier ones, your teammates'
+trails and land. Draw half a loop today and close it tomorrow, or finish a teammate's. Other teams'
+pixels never count as part of your ring. On the trip you're on, getting back within 2 pixels of your
+own trail closes the loop too (GPS doesn't always meet up exactly). Going out and back the same way
+surrounds nothing. Loops can be any size: small ones fill in at once, big ones (more than
 20,000 pixels inside) fill in the background, and the game tells you when yours is done. Filled
 areas cost the server almost nothing to keep: a loop round a 50 km square (16 million pixels) fills
 in about 5 seconds and takes about 1 MB on disk, history included.
@@ -170,12 +174,15 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
 - **Server** (`server/`): Express + Socket.IO + SQLite. The client reports its location (`location`)
   and turns drawing on and off (`draw`); the server is the only authority on what is drawn. With
   drawing on, each fix colors the 4-connected line of cells from the previous fix (`lineCells`), in
-  one transaction, skipping cells that are already the player's team's. Each connection remembers the
-  stretch walked so far; when a new cell would cut part of the map off (a cheap check of its eight
-  neighbours), or comes within 2 cells of an older part of the stretch, the cells walked since then
-  make a loop. What it surrounds is worked out row by row from the loop's steps up and down the grid
-  and the way each goes (the winding number; `loopSpans`), so the work grows with the loop's length,
-  not its area. Up to 20,000 cells are painted in the same transaction; more are painted in the
+  one transaction, skipping cells that are already the player's team's. Each cell that turns the
+  team's color may close a ring of the team's cells, however and whenever they were drawn
+  (`server/enclose.ts`): if the open ground round it falls into separate groups (a cheap check of its
+  eight neighbours), the edge between the team's cells and each group is followed from there, all
+  groups in turn, until each comes back round; the way an edge goes round says whether the ground
+  beside it is surrounded. Following edges costs their length, not the area inside, so any size of
+  loop is found at once (a 50 km loop in a few milliseconds), and what it surrounds comes out row by
+  row from the edge. Each connection also remembers the stretch walked on this trip, so coming within
+  2 cells of an older part of it closes a loop with a short line. Up to 20,000 cells are painted in the same transaction; more are painted in the
   background, 16,000 cells a turn, taking turns between loops, and the player is sent `loopFilled`. It rejects imprecise (`MAX_ACCURACY_M`, 150 m) and
   implausible fixes (faster than `MAX_SPEED_MPS`, 120 m/s, over more than 250 m), draws nothing from
   fixes worse than `DRAW_ACCURACY_M` (40 m), and starts a new stretch after a 2-minute or 1 km gap. Simulated locations and Wi-Fi-grade precision (`RELAXED_ACCURACY_M`, 5 km) are allowed only in

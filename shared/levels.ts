@@ -23,7 +23,7 @@ export const STATS: Record<StatKey, { title: string; goal: (n: string) => string
     title: 'Loops',
     goal: (n) => (n === '1' ? 'Close a loop' : `Close ${n} loops`),
     show: plain,
-    hint: 'Get back to your own trail and everything inside the loop turns your color.',
+    hint: 'Close a ring of your team\'s color (your trail, an earlier one or a teammate\'s) and everything inside turns your color.',
   },
   days: { title: 'Days', goal: (n) => `Draw on ${n} different days`, show: plain },
   captured: { title: 'Takeovers', goal: (n) => `Take ${n} pixels from other teams`, show: plain },
