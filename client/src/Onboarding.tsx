@@ -53,7 +53,7 @@ export function Onboarding({
           <div className={`team-swatch ${joined.team}`} />
           <h2>You're on Team {TEAM_NAMES[joined.team]}</h2>
           <p className="lead">
-            Four teams, Red, Blue, Green and Yellow, race to colour the world. Press <b>Start drawing</b> and get
+            Four teams, Red, Blue, Green and Yellow, race to color the world. Press <b>Start drawing</b> and get
             moving, on foot, by bike or as a passenger: your trail turns {TEAM_NAMES[joined.team]}, including pixels other
             teams drew before you. Close a loop and everything inside it turns {TEAM_NAMES[joined.team]} too.
           </p>
@@ -85,7 +85,7 @@ export function Onboarding({
         </div>
         <p className="lead">
           The whole world is the map. Join one of four teams, press Start drawing and get moving: everywhere you
-          go turns your team's colour, and loops you close fill in.
+          go turns your team's color, and loops you close fill in.
         </p>
         <p className="small muted modal-browse">
           Just looking?{' '}

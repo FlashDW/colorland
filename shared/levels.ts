@@ -6,8 +6,8 @@
  */
 
 /** What a player has done, as counted by the server (see Store.recordProgress). */
-export type StatKey = 'painted' | 'distance' | 'loops' | 'days' | 'places' | 'captured' | 'owned';
-export const STAT_KEYS: StatKey[] = ['painted', 'distance', 'loops', 'days', 'places', 'captured', 'owned'];
+export type StatKey = 'painted' | 'distance' | 'loops' | 'days' | 'captured' | 'owned';
+export const STAT_KEYS: StatKey[] = ['painted', 'distance', 'loops', 'days', 'captured', 'owned'];
 export type Counts = Record<StatKey, number>;
 
 const plain = (n: number) => n.toLocaleString('en');
@@ -23,15 +23,9 @@ export const STATS: Record<StatKey, { title: string; goal: (n: string) => string
     title: 'Loops',
     goal: (n) => (n === '1' ? 'Close a loop' : `Close ${n} loops`),
     show: plain,
-    hint: 'Get back to your own trail and everything inside the loop turns your colour.',
+    hint: 'Get back to your own trail and everything inside the loop turns your color.',
   },
   days: { title: 'Days', goal: (n) => `Draw on ${n} different days`, show: plain },
-  places: {
-    title: 'Places',
-    goal: (n) => `Draw in ${n} different places`,
-    show: plain,
-    hint: 'A place is a square of the map about 1 km across.',
-  },
   captured: { title: 'Takeovers', goal: (n) => `Take ${n} pixels from other teams`, show: plain },
   owned: { title: 'Land', goal: (n) => `Hold ${n} pixels at once`, show: plain },
 };
@@ -53,7 +47,6 @@ export const ACHIEVEMENTS: Achievement[] = [
   ...tiers('distance', [[1_000, 'Stroller', 25], [10_000, 'Rover', 100], [100_000, 'Voyager', 250], [1_000_000, 'Odyssey', 500]]),
   ...tiers('loops', [[1, 'Lasso', 25], [10, 'Fencer', 100], [50, 'Enclosure master', 250]]),
   ...tiers('days', [[2, 'Back again', 25], [7, 'Regular', 100], [30, 'Devoted', 250], [100, 'Fixture', 500]]),
-  ...tiers('places', [[2, 'Wanderer', 25], [5, 'Explorer', 75], [20, 'Traveller', 200], [50, 'Globetrotter', 400]]),
   ...tiers('captured', [[25, 'Raider', 50], [250, 'Conqueror', 150], [2_500, 'Warlord', 300]]),
   ...tiers('owned', [[100, 'Landowner', 50], [1_000, 'Landlord', 150], [5_000, 'Tycoon', 300]]),
 ];

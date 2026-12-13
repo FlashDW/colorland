@@ -103,7 +103,7 @@ function countryBox(countries: Country[], id: string, near: [number, number] | n
 }
 const FIT_MAX_ZOOM: Record<AreaScope, number> = { hood: 16, city: 13, country: 9 };
 const TEAM_FILL = Object.fromEntries(TEAMS.map((t) => [t, colorToHex(TEAM_COLORS[t])])) as Record<Team, string>;
-/** The colour of the team holding the most pixels in an area ('' for none, or a tie at the top). */
+/** The color of the team holding the most pixels in an area ('' for none, or a tie at the top). */
 function leaderFill(scores: Record<Team, number> | undefined): string {
   if (!scores) return '';
   const top = Math.max(...TEAMS.map((t) => scores[t]));
@@ -152,7 +152,7 @@ export function App() {
   /** The cell you are in, as the server last confirmed it (null: not known, or refused: see hereError). */
   const [here, setHere] = useState<Cell | null>(null);
   const [hereError, setHereError] = useState('');
-  /** Drawing is on: every move you make colours your trail. */
+  /** Drawing is on: every move you make colors your trail. */
   const [drawing, setDrawing] = useState(false);
   const [walk, setWalk] = useState<Walk>(NO_WALK);
   /** Set when you come back to Colorland after it was in the background while drawing. */
@@ -173,7 +173,7 @@ export function App() {
   // Testing tools: the server offers them in development, or to the browser on the host computer.
   const devEnabled = !!config?.devLocationAllowed;
   const [geo, refreshGeo] = useLocation(!!token, devEnabled ? sim : null);
-  const heading = useHeading(geo, !!token);
+  const heading = useHeading(!!token);
 
   const mapEl = useRef<HTMLDivElement>(null);
   const cm = useRef<CanvasMap | null>(null);
@@ -314,6 +314,11 @@ export function App() {
     s.on('me', (m: PlayerStats) => setMe((prev) => ({ ...m, hasPassword: m.hasPassword ?? prev?.hasPassword })));
     s.on('leaderboard', (l: Leaderboard) => setWorld(l));
     s.on('overview', () => cm.current?.refreshOverview());
+    s.on('loopFilled', ({ filled }: { filled: number }) => {
+      if (!filled) return say('Your big loop is filled in. Everything inside was already your team’s.');
+      setWalk((w) => ({ ...w, painted: w.painted + filled, loops: w.loops + 1 }));
+      say(`Your big loop is filled in: ${plural(filled, 'pixel')}!`, 'ok');
+    });
     return () => {
       s.close();
       socket.current = null;
@@ -321,7 +326,7 @@ export function App() {
     };
   }, [token, config]);
 
-  // Report our position to the server. While drawing is on, it colours the trail from the last one.
+  // Report our position to the server. While drawing is on, it colors the trail from the last one.
   const sendLocation = useCallback(
     (g: GeoState) =>
       new Promise<LocationStatus | null>((resolve) => {
@@ -336,12 +341,14 @@ export function App() {
               setHere((prev) => (prev && prev.x === r.x && prev.y === r.y ? prev : { x: r.x, y: r.y }));
               setHereError('');
               if (r.drawn) {
-                const { painted, meters, loops = 0, filled = 0 } = r.drawn;
-                if (painted || meters) setWalk((w) => ({ painted: w.painted + painted, meters: w.meters + meters, loops: w.loops + (filled ? loops : 0) }));
+                const { painted, meters, loops = 0, filled = 0, filling = 0 } = r.drawn;
+                // (A big loop counts once it is filled in: see 'loopFilled'.)
+                const smallLoops = filled ? loops - (filling ? 1 : 0) : 0;
+                if (painted || meters) setWalk((w) => ({ painted: w.painted + painted, meters: w.meters + meters, loops: w.loops + smallLoops }));
                 setNote(r.drawn.note ?? '');
-                if (filled) say(`Loop closed! ${plural(filled, 'pixel')} filled in.`, 'ok');
+                if (filling) say(`Big loop closed! Filling in about ${plural(filling, 'pixel')}…`, 'ok');
+                else if (filled) say(`Loop closed! ${plural(filled, 'pixel')} filled in.`, 'ok');
                 else if (loops) say('Loop closed. Everything inside was already your team’s.');
-                else if (r.drawn.loopTooBig) say('That loop is too big to fill in. Smaller loops fill in.');
               }
             } else {
               setHere(null);
@@ -486,7 +493,7 @@ export function App() {
         setDrawing(false);
         return say(err ? 'No answer from the server. Try again.' : r.ok ? '' : r.error, 'error');
       }
-      // Start the trail where you are now (pixels under you turn your colour straight away).
+      // Start the trail where you are now (pixels under you turn your color straight away).
       const g = live.current.geo;
       if (g.status === 'ok') {
         void sendLocation(g);
@@ -613,7 +620,7 @@ export function App() {
       clearInterval(every);
     };
   }, [areaScope, period, areaScope === 'country' ? 0 : mapMoves]);
-  // Draw them: the one showing on the board stands out, and each is filled with the colour of the
+  // Draw them: the one showing on the board stands out, and each is filled with the color of the
   // team holding the most pixels there.
   useEffect(() => {
     const m = cm.current;
@@ -899,7 +906,7 @@ export function App() {
           <div className="guest-bar">
             <div className="guest-text">
               <b>You're looking around</b>
-              <span className="muted">Make a free account to join a team and colour the map wherever you go.</span>
+              <span className="muted">Make a free account to join a team and color the map wherever you go.</span>
               {world && <TeamScore teams={world.teams} />}
             </div>
             <div className="guest-actions">

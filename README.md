@@ -3,22 +3,24 @@
 > **Disclaimer:** This project was made using AI. The code was written with Claude Code, Anthropic's AI coding assistant.
 
 A real-world territory game. The whole planet is one map of pixels (each about 13 m across), and
-four teams, **Red**, **Blue**, **Green** and **Yellow**, race to colour it. Each new player joins the
+four teams, **Red**, **Blue**, **Green** and **Yellow**, race to color it. Each new player joins the
 team with the fewest players (a random one of those, if several tie), so the teams stay even.
 
 **Drawing.** Press **Start drawing** and get moving, at any speed: on foot, by bike, or as a passenger
-in a car, bus or train. Your trail, 1 pixel wide, turns your team's colour, pixels other teams drew
+in a car, bus or train. Your trail, 1 pixel wide, turns your team's color, pixels other teams drew
 before you included. Your teammates' pixels stay as they are. Press **Stop** when you're done.
 
 **Loops.** Get back to your own trail (onto it, or within 2 pixels of it) and you close a loop:
-everything inside turns your team's colour too, other teams' pixels included. Going out and back the
-same way surrounds nothing. A loop with more than about 40,000 pixels inside (`MAX_LOOP_PIXELS`,
-roughly a 2.5 km square) is too big to fill in; the game says so.
+everything inside turns your team's color too, other teams' pixels included. Going out and back the
+same way surrounds nothing. Loops can be any size: small ones fill in at once, big ones (more than
+5,000 pixels inside) fill in the background a little at a time, about 30,000 pixels a second, and the
+game tells you when yours is done. Every filled pixel is stored (about 160 bytes each, history
+included), so a loop round a whole town takes room on the server's disk: a 5 km square is about
+160,000 pixels and 25 MB.
 
-While you draw, the map follows you and an arrow on your dot shows which way you're facing (the
-phone's compass; when you're moving faster than a walk, or there's no compass, the way you're going).
-On iPhone the compass needs permission, asked the first time you press Start drawing or the target
-button. The bar at the bottom counts the pixels you have coloured, the distance and the loops, and the
+While you draw, the map follows you and a dark beam from your dot shows which way you're facing,
+from the phone's compass (there's no beam without one, e.g. on a computer). On iPhone the compass
+needs permission, asked the first time you press Start drawing or the target button. The bar at the bottom counts the pixels you have colored, the distance and the loops, and the
 screen stays on. **Keep Colorland open while you draw:** phones pause web pages that are in the
 background or behind a locked screen, so drawing pauses too. A notice above the bar says so the whole
 time you draw; coming back after the page was in the background, it says for how long drawing was
@@ -40,9 +42,8 @@ for the rest of that visit.
 2,400 XP), a badge on your profile. Everyone draws the same 1-pixel trail whatever their level.
 
 Achievements come in tiers for: pixels drawn (10 to 50,000), distance travelled while drawing (1 to
-1,000 km), loops closed that took pixels (1 to 50), different days you drew on (2 to 100), different
-places you drew in (~1 km squares of the map, 2 to 50), pixels taken from other teams (25 to 2,500)
-and the most pixels held at once (100 to 5,000). Only pixels that actually change count. Your profile shows your level, the XP to the next one
+1,000 km), loops closed that took pixels (1 to 50), different days you drew on (2 to 100), pixels
+taken from other teams (25 to 2,500) and the most pixels held at once (100 to 5,000). Only pixels that actually change count. Your profile shows your level, the XP to the next one
 and every achievement with your progress; a message pops up when you earn one. Other players see
 your level on your profile. The list, XP and levels are in `shared/levels.ts`.
 
@@ -57,12 +58,12 @@ are real boundaries from OpenStreetMap; where a place has no neighbourhoods, its
 township is used, and where OpenStreetMap has neither, the area within about 13 km. Cities come from
 OpenStreetMap too, and country borders from [Natural Earth](https://www.naturalearthdata.com/)
 (public domain). While the leaderboard is open, the map shows the borders of every neighbourhood,
-city or country (whichever tab is open), each filled with the colour of the team holding the most
+city or country (whichever tab is open), each filled with the color of the team holding the most
 pixels there: tap one to see its leaderboard. Neighbourhood borders come from a free, shared map
 server, so the first look at a brand-new place can take a minute or two (the panel says when it is
 still loading); the server looks them up ahead of time wherever players have been or drawn, and
 after that they are kept and appear at once. The **time-lapse** button replays how the area on
-screen was coloured. Accounts have a username and password, so you can log in on several devices.
+screen was colored. Accounts have a username and password, so you can log in on several devices.
 
 **Upgrading from the two-canvas version** starts the game afresh: accounts, passwords and signed-in
 devices are kept (everyone is dealt out evenly to the four teams, at random), while all pixels, history,
@@ -158,12 +159,14 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
   it from `/api/config`.
 - **Server** (`server/`): Express + Socket.IO + SQLite. The client reports its location (`location`)
   and turns drawing on and off (`draw`); the server is the only authority on what is drawn. With
-  drawing on, each fix colours the 4-connected line of cells from the previous fix (`lineCells`), in
+  drawing on, each fix colors the 4-connected line of cells from the previous fix (`lineCells`), in
   one transaction, skipping cells that are already the player's team's. Each connection remembers the
   stretch walked so far; when a new cell would cut part of the map off (a cheap check of its eight
   neighbours), or comes within 2 cells of an older part of the stretch, the cells walked since then
-  are flood-filled from outside their bounding box (`loopInterior`) and whatever the outside can't
-  reach is painted too, in the same transaction. It rejects imprecise (`MAX_ACCURACY_M`, 150 m) and
+  make a loop. What it surrounds is worked out row by row from the loop's steps up and down the grid
+  and the way each goes (the winding number; `loopSpans`), so the work grows with the loop's length,
+  not its area. Up to 5,000 cells are painted in the same transaction; more are painted in the
+  background, 2,000 cells a turn, taking turns between loops, and the player is sent `loopFilled`. It rejects imprecise (`MAX_ACCURACY_M`, 150 m) and
   implausible fixes (faster than `MAX_SPEED_MPS`, 120 m/s, over more than 250 m), draws nothing from
   fixes worse than `DRAW_ACCURACY_M` (40 m), and starts a new stretch after a 2-minute or 1 km gap. Simulated locations and Wi-Fi-grade precision (`RELAXED_ACCURACY_M`, 5 km) are allowed only in
   development or, with `--local-tools`, for a browser on the host computer that is not coming through
@@ -216,5 +219,5 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
   nearest-neighbour overzoom; an edit re-renders only the tiles that contain it). Zoomed in, the client loads 256×256-cell chunks for the viewport only,
   subscribes to them over Socket.IO and renders live vector pixels. Below z15 a heat map, built from
   drawn-pixel counts per block (`/api/heat`, one SQL `GROUP BY`), shows where people draw. Your
-  own position is a dot in your team's colour with the pixel you're on outlined (dashed while drawing
-  is off) and a beam and arrowhead turned to your heading (`client/src/useHeading.ts`).
+  own position is a dot in your team's color with the pixel you're on outlined (dashed while drawing
+  is off) and a dark beam turned to the compass heading (`client/src/useHeading.ts`).

@@ -23,8 +23,6 @@ export const config = {
   maxAccuracyMeters: Number(env.MAX_ACCURACY_M ?? 150),
   /** Fixes less precise than this (metres) draw nothing: the trail would land on the wrong pixels. */
   drawAccuracyMeters: Number(env.DRAW_ACCURACY_M ?? 40),
-  /** A closed loop with more pixels inside than this is not filled in (about 6 km² at 40 000). */
-  maxLoopCells: Number(env.MAX_LOOP_PIXELS ?? 40_000),
   /**
    * The looser limit used with testing tools (development, or the host computer with --local-tools):
    * laptops and desktops locate by Wi-Fi and are often off by hundreds of metres.

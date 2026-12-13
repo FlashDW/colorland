@@ -18,8 +18,9 @@ import {
   haversine,
   lineCells,
   lngLatToCell,
-  loopInterior,
+  loopSpans,
   type Cell,
+  type Span,
 } from '../shared/grid.js';
 import {
   BOARD_SCOPES,
@@ -55,8 +56,6 @@ export interface AppOptions {
   maxSpeedMps: number;
   /** Location fixes less precise than this (metres) draw nothing (default 40). */
   drawAccuracyMeters?: number;
-  /** A closed loop with more pixels inside than this is not filled in (default 40 000, about 6 km²). */
-  maxLoopCells?: number;
   /** Everyone gets testing tools (simulated location, relaxed accuracy): development only. */
   devLocationAllowed: boolean;
   /** Only browsers on the host computer itself (not via tunnel/proxy) get the testing tools. */
@@ -153,21 +152,38 @@ const DRAW_GAP_MS = 120_000;
 const DRAW_GAP_M = 1_000;
 /** Getting back within this many pixels of your trail (not only onto it) closes a loop. */
 const LOOP_REACH = 2;
-/** How many pixels walked (repeats included) a stretch remembers for closing loops, about 250 km: older ones are forgotten. */
-const LOOP_PATH_MAX = 20_000;
-/** Loops whose bounding box holds more pixels than this are not worked out (about 25 km across). */
-const LOOP_MAX_BOX = 4_000_000;
+/**
+ * How many pixels walked (repeats included) a stretch remembers for closing loops, about 2,500 km:
+ * older ones are forgotten.
+ */
+const LOOP_PATH_MAX = 200_000;
+/** Loops with up to this many pixels inside are filled in at once; bigger ones in the background. */
+const FILL_NOW = 5_000;
+/** Pixels filled per turn in the background (a few hundredths of a second, so the game stays quick). */
+const FILL_BATCH = 2_000;
 
 /** What closing loops on one move added up to. */
 interface Loops {
-  /** Pixels inside the loops, filled in. */
+  /** Pixels inside small loops, filled in at once. */
   inside: Cell[];
+  /** What big loops surround, to fill in the background. */
+  later: Span[][];
   /** Pixels of the short lines that closed loops ended near the trail rather than on it. */
   links: Cell[];
   /** Loops that surrounded something. */
   count: number;
-  /** A loop was too big to fill. */
-  tooBig: boolean;
+}
+
+/** A big loop being filled in the background, a batch at a time. */
+interface FillJob {
+  playerId: number;
+  team: Team;
+  spans: Span[];
+  /** Where it has got to: the span, and the next x along it. */
+  span: number;
+  x: number;
+  filled: number;
+  lastUpdate: number;
 }
 
 /** Country names by ISO code, from the country borders that ship with the game. */
@@ -184,21 +200,14 @@ export function createApp(opts: AppOptions) {
   const places = new Places(store, opts.placeProvider ?? null, L, opts.placeWaitMs, opts.shapeProvider ?? null);
   const drawAccuracy = opts.drawAccuracyMeters ?? 40;
   const clock = opts.now ?? Date.now;
-  const maxLoopCells = opts.maxLoopCells ?? 40_000;
 
   // ---- achievements and levels (see shared/levels.ts) ----
-  // A "place" is a ~1 km map tile (the same tiles as city and country lookups).
-  const placeShift = Math.max(0, L - PLACE_TILE_LEVEL);
-  const placeMark = (x: number, y: number) => (x >> placeShift) * 65536 + (y >> placeShift);
   /** Counts a stretch of drawing toward the player's achievements. */
   const recordDrawing = (playerId: number, team: Team, painted: Painted[], meters: number, loops: number) => {
-    // Days and places count where something turned your colour (not walks over your own team's).
-    const marks = new Map<string, { kind: 'days' | 'places'; mark: number }>();
-    const mark = (kind: 'days' | 'places', value: number) => marks.set(`${kind}:${value}`, { kind, mark: value });
-    if (painted.length) mark('days', Math.floor(Date.now() / 86_400_000));
-    for (const { pixel } of painted) mark('places', placeMark(pixel.x, pixel.y));
+    // A day counts when something turned your color (not walks over your own team's).
+    const days = painted.length ? [{ kind: 'days' as const, mark: Math.floor(Date.now() / 86_400_000) }] : [];
     const captured = painted.filter((p) => p.prevTeam !== null && p.prevTeam !== team).length;
-    store.recordProgress(playerId, { painted: painted.length, distance: Math.round(meters), captured, loops }, [...marks.values()]);
+    store.recordProgress(playerId, { painted: painted.length, distance: Math.round(meters), captured, loops }, days);
   };
   /** A player's own stats: with their progress toward achievements. */
   const ownStats = (id: number): PlayerStats => ({ ...store.statsById(id), progress: store.progress(id) });
@@ -743,6 +752,69 @@ export function createApp(opts: AppOptions) {
     }, 3000);
   };
 
+  /**
+   * After pixels changed hands: live updates, tiles, boards, and the counters of the players who
+   * lost pixels (other than `actorId`, who drew them).
+   */
+  const announce = (painted: Painted[], actorId: number) => {
+    const rooms = new Map<string, PixelDTO[]>();
+    for (const { pixel } of painted) {
+      const { cx, cy } = chunkOf(pixel);
+      const room = `c:${chunkKey(cx, cy)}`;
+      const list = rooms.get(room);
+      if (list) list.push(pixel);
+      else {
+        rooms.set(room, [pixel]);
+        tiles.invalidate(pixel.x, pixel.y); // a chunk lies in one tile at every zoom, so once per chunk
+      }
+    }
+    for (const [room, pixels] of rooms) io.to(room).emit('pixels', pixels);
+    scheduleLeaderboard();
+    scheduleOverview();
+    for (const id of new Set(painted.map((p) => p.prevOwnerId))) {
+      if (id !== null && id !== actorId) io.to(`p:${id}`).emit('me', ownStats(id));
+    }
+  };
+  const placeOf = (x: number, y: number) => places.cached(x, y);
+
+  // ---- big loops, filled in the background ----
+  // A batch at a time, taking turns between loops, so the game stays quick for everyone however
+  // big a loop is. The player gets 'loopFilled' when theirs is done.
+  const fills: FillJob[] = [];
+  let fillTimer: NodeJS.Immediate | null = null;
+  const fillTurn = () => {
+    fillTimer = null;
+    const job = fills.shift();
+    if (!job) return;
+    const cells: Cell[] = [];
+    while (cells.length < FILL_BATCH && job.span < job.spans.length) {
+      const [y, , x1] = job.spans[job.span];
+      while (job.x <= x1 && cells.length < FILL_BATCH) cells.push({ x: job.x++, y });
+      if (job.x > x1) {
+        job.span++;
+        job.x = job.spans[job.span]?.[1] ?? 0;
+      }
+    }
+    const painted = store.paintCells(cells, job.team, job.playerId, placeOf);
+    job.filled += painted.length;
+    recordDrawing(job.playerId, job.team, painted, 0, 0);
+    if (painted.length) announce(painted, job.playerId);
+    const done = job.span >= job.spans.length;
+    if (done && job.filled) store.recordProgress(job.playerId, { loops: 1 }, []);
+    if (done || Date.now() - job.lastUpdate > 2000) {
+      job.lastUpdate = Date.now();
+      io.to(`p:${job.playerId}`).emit('me', ownStats(job.playerId));
+    }
+    if (done) io.to(`p:${job.playerId}`).emit('loopFilled', { filled: job.filled });
+    else fills.push(job);
+    if (fills.length) fillTimer = setImmediate(fillTurn);
+  };
+  const fillLater = (playerId: number, team: Team, spans: Span[]) => {
+    if (!spans.length) return;
+    fills.push({ playerId, team, spans, span: 0, x: spans[0][1], filled: 0, lastUpdate: Date.now() });
+    fillTimer ??= setImmediate(fillTurn);
+  };
+
   io.use((socket, next) => {
     const token = socket.handshake.auth?.token;
     // No token: a visitor without an account, who may watch the map but not draw.
@@ -851,16 +923,29 @@ export function createApp(opts: AppOptions) {
       return groups >= 2;
     };
 
-    /** Fills what the trail walked since `from` (a position in the walk) surrounds. */
+    /**
+     * Fills what the trail walked since `from` (a position in the walk) surrounds, whatever its
+     * size: at once if it is small, otherwise in the background.
+     */
     const enclose = (from: number, out: Loops) => {
-      const inside = loopInterior(walk.slice(Math.max(0, from - walkStart)), LOOP_MAX_BOX);
-      if (inside === null || inside.length > maxLoopCells) {
-        out.tooBig = true;
+      const spans = loopSpans(walk.slice(Math.max(0, from - walkStart)));
+      let size = 0;
+      for (const [, x0, x1] of spans) size += x1 - x0 + 1;
+      if (size > FILL_NOW) {
+        out.later.push(spans);
+        out.count++;
         return;
       }
-      if (!inside.length) return;
-      for (const c of inside) out.inside.push(c);
-      out.count++;
+      // (The runs can include pixels of the trail itself: those are not "inside".)
+      let found = 0;
+      for (const [y, x0, x1] of spans) {
+        for (let x = x0; x <= x1; x++) {
+          if (onTrail(x, y)) continue;
+          out.inside.push({ x, y });
+          found++;
+        }
+      }
+      if (found) out.count++;
     };
 
     /**
@@ -911,28 +996,9 @@ export function createApp(opts: AppOptions) {
       enclose(toAt, out);
     };
 
-    /** After pixels changed hands: live updates, tiles, boards, and the counters of everyone involved. */
-    const announce = (painted: Painted[]) => {
-      const rooms = new Map<string, PixelDTO[]>();
-      for (const { pixel } of painted) {
-        tiles.invalidate(pixel.x, pixel.y);
-        const { cx, cy } = chunkOf(pixel);
-        const room = `c:${chunkKey(cx, cy)}`;
-        const list = rooms.get(room);
-        if (list) list.push(pixel);
-        else rooms.set(room, [pixel]);
-      }
-      for (const [room, pixels] of rooms) io.to(room).emit('pixels', pixels);
-      scheduleLeaderboard();
-      scheduleOverview();
-      for (const id of new Set(painted.map((p) => p.prevOwnerId))) {
-        if (id !== null && id !== player.id) io.to(`p:${id}`).emit('me', ownStats(id));
-      }
-    };
-
     /**
      * Drawing: the pixels on the straight line from the last point to this one turn the player's
-     * team's colour, at any speed (on foot, by bike, in a car or on a train), and so does anything
+     * team's color, at any speed (on foot, by bike, in a car or on a train), and so does anything
      * inside a loop they close. Fixes that are too imprecise are skipped; after a long gap a new
      * stretch starts where the player is, without a line across.
      */
@@ -955,24 +1021,31 @@ export function createApp(opts: AppOptions) {
         }
       }
       trail = here;
-      const loops: Loops = { inside: [], links: [], count: 0, tooBig: false };
+      const loops: Loops = { inside: [], later: [], links: [], count: 0 };
       for (const c of walked) walkOnto(c, loops);
       const cells = [...walked, ...loops.links, ...loops.inside].filter((c) => isCellInt(c.x) && isCellInt(c.y));
-      const painted = store.paintCells(cells, player.team, player.id, (x, y) => places.cached(x, y));
+      const painted = store.paintCells(cells, player.team, player.id, placeOf);
       let filled = 0;
       if (loops.inside.length) {
         const inside = new Set(loops.inside.map(keyOf));
         filled = painted.filter((p) => inside.has(keyOf(p.pixel))).length;
       }
-      // Loops count toward achievements when they took something (not walks round your own land).
-      recordDrawing(player.id, player.team, painted, meters, filled ? loops.count : 0);
-      if (painted.length) announce(painted);
+      // Loops count toward achievements when they took something (not walks round your own land);
+      // big ones when they are done.
+      const small = loops.count - loops.later.length;
+      recordDrawing(player.id, player.team, painted, meters, filled ? small : 0);
+      if (painted.length) announce(painted, player.id);
       io.to(`p:${player.id}`).emit('me', ownStats(player.id));
+      let filling = 0;
+      for (const spans of loops.later) {
+        for (const [, x0, x1] of spans) filling += x1 - x0 + 1;
+        fillLater(player.id, player.team, spans);
+      }
       return {
         painted: painted.length,
         meters: Math.round(meters),
         ...(loops.count && { loops: loops.count, filled }),
-        ...(loops.tooBig && { loopTooBig: true }),
+        ...(filling && { filling }),
       };
     };
 
@@ -1032,6 +1105,8 @@ export function createApp(opts: AppOptions) {
       new Promise<void>((res) => {
         closing = true;
         for (const t of [lbTimer, overviewTimer, ...backfillTimers, ...prepareTimers]) if (t) clearTimeout(t);
+        if (fillTimer) clearImmediate(fillTimer);
+        fills.length = 0;
         io.close();
         http.close(() => {
           store.close();

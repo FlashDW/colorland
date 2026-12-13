@@ -79,50 +79,59 @@ export function lineCells(a: Cell, b: Cell): Cell[] {
   return out;
 }
 
+/** A run of cells along one row: y, and x from x0 to x1 (both included). */
+export type Span = [y: number, x0: number, x1: number];
+
 /**
- * The cells a closed trail surrounds: every cell that cannot reach the outside of the trail's
- * bounding box by side-to-side steps without crossing the trail. The trail's own cells are not
- * included. Returns [] when the trail encloses nothing (it went out and came back the same way)
- * and null when its bounding box holds more than `maxBox` cells (too big to work out).
+ * What a closed trail surrounds, as runs of cells along rows. `loop` is the trail in the order it
+ * was walked; the last cell joins back to the first, and cells that don't touch are joined by
+ * straight lines. A cell is inside when the trail winds round it: going out and back the same way
+ * surrounds nothing. The trail's own cells may be in the runs too. The work and memory grow with
+ * the length of the trail and the number of rows, not with the area inside: any size of loop works.
  */
-export function loopInterior(loop: Cell[], maxBox = 4_000_000): Cell[] | null {
-  if (loop.length < 4) return [];
-  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  for (const c of loop) {
-    if (c.x < x0) x0 = c.x;
-    if (c.x > x1) x1 = c.x;
-    if (c.y < y0) y0 = c.y;
-    if (c.y > y1) y1 = c.y;
-  }
-  // One spare cell on every side, so the outside is connected all the way round.
-  x0--, y0--, x1++, y1++;
-  const w = x1 - x0 + 1, h = y1 - y0 + 1;
-  if (w * h > maxBox) return null;
-  if (w < 5 || h < 5) return [];
-  const OPEN = 0, TRAIL = 1, OUTSIDE = 2;
-  const grid = new Uint8Array(w * h);
-  for (const c of loop) grid[(c.y - y0) * w + (c.x - x0)] = TRAIL;
-  // Flood the outside from a corner (always outside: it's in the spare border).
-  const stack = new Int32Array(w * h);
-  let top = 0;
-  grid[0] = OUTSIDE;
-  stack[top++] = 0;
-  const reach = (j: number) => {
-    if (grid[j] === OPEN) {
-      grid[j] = OUTSIDE;
-      stack[top++] = j;
-    }
+export function loopSpans(loop: Cell[]): Span[] {
+  // Every step up or down the grid, by the row it leaves downwards: where it is and which way it goes.
+  const rows = new Map<number, number[]>();
+  const step = (a: Cell, b: Cell) => {
+    if (a.y === b.y) return;
+    const y = Math.min(a.y, b.y);
+    let list = rows.get(y);
+    if (!list) rows.set(y, (list = []));
+    list.push(a.x, b.y > a.y ? 1 : -1);
   };
-  while (top > 0) {
-    const i = stack[--top];
-    const x = i % w;
-    if (x > 0) reach(i - 1);
-    if (x < w - 1) reach(i + 1);
-    if (i >= w) reach(i - w);
-    if (i + w < grid.length) reach(i + w);
+  for (let i = 0; i < loop.length; i++) {
+    const a = loop[i], b = loop[(i + 1) % loop.length];
+    if (Math.abs(a.x - b.x) + Math.abs(a.y - b.y) <= 1) step(a, b);
+    else {
+      const line = lineCells(a, b);
+      for (let k = 1; k < line.length; k++) step(line[k - 1], line[k]);
+    }
   }
+  // Along each row, how many times the trail winds round a cell is the sum of the directions of
+  // the steps to its right: count from the right-hand end.
+  const spans: Span[] = [];
+  for (const y of [...rows.keys()].sort((a, b) => a - b)) {
+    const list = rows.get(y)!;
+    const steps: [x: number, dir: number][] = [];
+    for (let k = 0; k < list.length; k += 2) steps.push([list[k], list[k + 1]]);
+    steps.sort((p, q) => p[0] - q[0]);
+    let winding = 0;
+    for (let k = steps.length - 1; k >= 1; k--) {
+      winding += steps[k][1];
+      const x0 = steps[k - 1][0], x1 = steps[k][0] - 1;
+      if (winding !== 0 && x0 <= x1) spans.push([y, x0, x1]);
+    }
+  }
+  return spans;
+}
+
+/** The cells a closed trail surrounds (see loopSpans), without the trail's own cells. */
+export function loopInterior(loop: Cell[]): Cell[] {
+  const trail = new Set(loop.map((c) => `${c.x}:${c.y}`));
   const inside: Cell[] = [];
-  for (let i = 0; i < grid.length; i++) if (grid[i] === OPEN) inside.push({ x: x0 + (i % w), y: y0 + Math.floor(i / w) });
+  for (const [y, x0, x1] of loopSpans(loop)) {
+    for (let x = x0; x <= x1; x++) if (!trail.has(`${x}:${y}`)) inside.push({ x, y });
+  }
   return inside;
 }
 

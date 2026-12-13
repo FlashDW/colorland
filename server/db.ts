@@ -64,7 +64,7 @@ const SESSIONS = (name: string) => `
 const SCHEMA = `
   ${PLAYERS('players')}
   ${SESSIONS('sessions')}
-  -- Only pixels someone has drawn are stored; every other pixel is empty. team: whose colour it
+  -- Only pixels someone has drawn are stored; every other pixel is empty. team: whose color it
   -- is; owner_id: who drew it (for leaderboards only, never shown on the map).
   -- city/country: ids in "areas" for where the pixel is, from a lookup of its ~1 km map tile
   -- (NULL: not looked up yet; 0: looked up, none, e.g. at sea).
@@ -128,8 +128,8 @@ const SCHEMA = `
     value     INTEGER NOT NULL,
     PRIMARY KEY (player_id, stat)
   ) WITHOUT ROWID;
-  -- The different days and places each player has drawn on and in (kind: the count they add to).
-  -- A day is a UTC day number; a place a ~1 km map tile.
+  -- The different days each player has drawn on (kind: the count they add to; a day is a UTC day
+  -- number). Rows of kind 'places' from an earlier version are no longer used.
   CREATE TABLE IF NOT EXISTS progress_marks (
     player_id INTEGER NOT NULL REFERENCES players(id),
     kind      TEXT NOT NULL,
@@ -267,7 +267,7 @@ export class Store {
                     ON CONFLICT (player_id, stat) DO UPDATE SET value = MAX(value, excluded.value)`),
       addMark: p('INSERT OR IGNORE INTO progress_marks (player_id, kind, mark) VALUES (?, ?, ?)'),
       teamOf: p('SELECT team FROM players WHERE id = ?'),
-      // Pixels per team in every city / country (for colouring areas by the team that holds the most).
+      // Pixels per team in every city / country (for coloring areas by the team that holds the most).
       cityTeams: p(`SELECT city AS id, team, COUNT(*) AS n FROM pixels
                     WHERE city > 0 AND updated_at >= ? GROUP BY city, team`),
       countryTeams: p(`SELECT a.key AS id, p.team, COUNT(*) AS n FROM pixels p JOIN areas a ON a.id = p.country
@@ -369,7 +369,7 @@ export class Store {
     return { id, username, team, token: this.createSession(id) };
   }
 
-  /** Moves a player to another team (tests and maintenance; their pixels keep the colour they have). */
+  /** Moves a player to another team (tests and maintenance; their pixels keep the color they have). */
   setTeam(playerId: number, team: Team) {
     this.q.setTeam.run(team, playerId);
   }
@@ -453,7 +453,7 @@ export class Store {
 
   // ---------- pixels ----------
   /**
-   * Turns these cells `team`'s colour, drawn by `playerId`, in one transaction. Cells that are
+   * Turns these cells `team`'s color, drawn by `playerId`, in one transaction. Cells that are
    * already that team's (drawn by you or a teammate) stay as they are. Returns the cells that
    * changed, with who held them before; history and everyone's counters stay consistent.
    */
@@ -461,6 +461,9 @@ export class Store {
     const now = Date.now();
     const out: Painted[] = [];
     const seen = new Set<string>();
+    // How many pixels each player gains or loses, written once at the end.
+    const owned = new Map<number, number>();
+    const own = (id: number, n: number) => owned.set(id, (owned.get(id) ?? 0) + n);
     this.db.exec('BEGIN IMMEDIATE');
     try {
       for (const { x, y } of cells) {
@@ -472,10 +475,11 @@ export class Store {
         const place = placeOf?.(x, y);
         this.q.upsertPixel.run(x, y, team, playerId, now, place?.city ?? null, place?.country ?? null);
         this.q.insertEdit.run(x, y, team, playerId, now);
-        this.q.addOwned.run(playerId, 1);
-        if (prev) this.q.addOwned.run(prev.owner_id, -1);
+        own(playerId, 1);
+        if (prev) own(prev.owner_id, -1);
         out.push({ pixel: { x, y, team, t: now }, prevOwnerId: prev?.owner_id ?? null, prevTeam: prev?.team ?? null });
       }
+      for (const [id, n] of owned) if (n) this.q.addOwned.run(id, n);
       this.db.exec('COMMIT');
     } catch (e) {
       this.db.exec('ROLLBACK');
@@ -542,7 +546,7 @@ export class Store {
     return this.q.pixel.get(x, y) as unknown as PixelDTO | undefined;
   }
 
-  /** The most recent `limit` changes in a rectangle, oldest first, each as its team's colour. */
+  /** The most recent `limit` changes in a rectangle, oldest first, each as its team's color. */
   edits(x0: number, y0: number, x1: number, y1: number, limit: number): EditTuple[] {
     const rows = this.q.edits.all(x0, x1, y0, y1, limit) as { x: number; y: number; team: Team; t: number }[];
     return rows.reverse().map((r) => [r.x, r.y, TEAM_COLORS[r.team], r.t]);
@@ -559,14 +563,14 @@ export class Store {
   }
 
   /**
-   * Adds what a player just did to their counts: `add` to the plain counts, and the days and places
-   * in `marks` (each counted once, the first time). Their best "held at once" is updated from their
+   * Adds what a player just did to their counts: `add` to the plain counts, and the days in
+   * `marks` (each counted once, the first time). Their best "held at once" is updated from their
    * ownership counter.
    */
   recordProgress(
     playerId: number,
     add: Partial<Record<'painted' | 'distance' | 'captured' | 'loops', number>>,
-    marks: { kind: 'days' | 'places'; mark: number }[],
+    marks: { kind: 'days'; mark: number }[],
   ) {
     this.db.exec('BEGIN IMMEDIATE');
     try {

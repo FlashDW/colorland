@@ -2,7 +2,7 @@
  * Imperative MapLibre wrapper that renders the Colorland map:
  *   basemap → white "wash" → overview raster tiles (zoomed out) → live vector pixels (zoomed in)
  *   → grid lines → area borders → you (your position, and the square your trail covers).
- *   (Area fills, for the open leaderboard, sit under the overview so pixels stay true to colour.)
+ *   (Area fills, for the open leaderboard, sit under the overview so pixels stay true to color.)
  */
 import {
   setWorkerUrl,
@@ -61,7 +61,7 @@ export interface CanvasMapEvents {
 export interface AreaProps {
   id: string;
   name: string;
-  /** Team colour to fill it with ('' for none). */
+  /** Team color to fill it with ('' for none). */
   fill: string;
   /** Your own area / the one whose leaderboard is showing. */
   mine: boolean;
@@ -78,39 +78,28 @@ export interface MePosition {
   accuracy: number;
   team: Team;
   drawing: boolean;
-  /** Which way you are facing, in degrees clockwise from north (null: not known). */
+  /** Which way you are facing (the compass), in degrees clockwise from north (null: not known). */
   heading: number | null;
 }
 
 /**
  * The picture that shows which way you face, pointing up (north) before it is turned: a soft dark
- * beam (it shows on every team's colour, your own included), and an arrowhead just outside your dot.
+ * beam, which shows on every team's color, your own included.
  */
 function headingImage() {
-  const size = 160, c = size / 2;
+  const size = 200, c = size / 2, r = 96;
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = size;
   const g = canvas.getContext('2d')!;
-  const beam = g.createRadialGradient(c, c, 10, c, c, 78);
-  beam.addColorStop(0, 'rgba(17,17,24,0.55)');
-  beam.addColorStop(0.55, 'rgba(17,17,24,0.25)');
+  const beam = g.createRadialGradient(c, c, 12, c, c, r);
+  beam.addColorStop(0, 'rgba(17,17,24,0.6)');
+  beam.addColorStop(0.5, 'rgba(17,17,24,0.3)');
   beam.addColorStop(1, 'rgba(17,17,24,0)');
   g.fillStyle = beam;
   g.beginPath();
   g.moveTo(c, c);
-  g.arc(c, c, 78, -Math.PI / 2 - 0.55, -Math.PI / 2 + 0.55);
+  g.arc(c, c, r, -Math.PI / 2 - 0.5, -Math.PI / 2 + 0.5);
   g.closePath();
-  g.fill();
-  g.beginPath();
-  g.moveTo(c, c - 48);
-  g.lineTo(c + 12, c - 29);
-  g.lineTo(c - 12, c - 29);
-  g.closePath();
-  g.lineJoin = 'round';
-  g.lineWidth = 4;
-  g.strokeStyle = 'rgba(17,17,17,0.75)';
-  g.stroke();
-  g.fillStyle = '#ffffff';
   g.fill();
   return g.getImageData(0, 0, size, size);
 }
@@ -270,7 +259,7 @@ export class CanvasMap {
         ],
       },
     });
-    // Areas of the open leaderboard, filled with the colour of the team holding the most there.
+    // Areas of the open leaderboard, filled with the color of the team holding the most there.
     m.addSource('areas', { type: 'geojson', data: fc() });
     m.addLayer({
       id: 'areas-fill',
@@ -375,7 +364,7 @@ export class CanvasMap {
         'icon-ignore-placement': true,
       },
     });
-    // A dark ring around the dot, so it stands out on your own team's colour too.
+    // A dark ring around the dot, so it stands out on your own team's color too.
     m.addLayer({
       id: 'me-dot-halo',
       type: 'circle',

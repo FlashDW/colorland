@@ -100,7 +100,7 @@ export interface AreaMap {
     bbox: [number, number, number, number];
     geometry?: GeoJSON.Polygon | GeoJSON.MultiPolygon;
   }[];
-  /** Pixels per team in each area (by id), for colouring it by the team that holds the most. */
+  /** Pixels per team in each area (by id), for coloring it by the team that holds the most. */
   scores: Record<string, Record<Team, number>>;
   /** Lookups for this view are still running: ask again shortly. */
   pending?: boolean;
@@ -135,7 +135,7 @@ export interface LocationPayload {
 
 /** What one location update drew, while drawing is on. */
 export interface DrawnStep {
-  /** Pixels that turned your team's colour (the trail and any loop filled in). */
+  /** Pixels that turned your team's color (the trail and any loop filled in). */
   painted: number;
   /** Metres of trail added (0 when this fix started a new stretch, or could not be used). */
   meters: number;
@@ -143,8 +143,11 @@ export interface DrawnStep {
   loops?: number;
   /** Of `painted`, the pixels inside closed loops. */
   filled?: number;
-  /** A loop closed around more than the game fills in at once: its inside stayed as it was. */
-  loopTooBig?: boolean;
+  /**
+   * A big loop is being filled in the background: about how many pixels it covers. The player is
+   * sent 'loopFilled' ({ filled }: how many turned their color) when it is done.
+   */
+  filling?: number;
   /** Why this fix drew nothing (too imprecise), to show the player. */
   note?: string;
 }

@@ -258,7 +258,7 @@ test('city borders on the map, each with every team\'s pixels there', async () =
   map = await areas(`scope=city&${around(PARIS)}&have=${paris.id}`);
   assert.equal(map.areas[0].geometry, undefined, 'outlines the client already has are not sent again');
 
-  // Ben (blue) draws two pixels in Paris too; the map colours each area by the team with the most.
+  // Ben (blue) draws two pixels in Paris too; the map colors each area by the team with the most.
   const ben = await enter('ben', { lat: PARIS.lat + 0.0002, lng: PARIS.lng });
   const c = cellOf(PARIS);
   assert.equal(await drawRow(ben, { x: c.x, y: c.y - 2 }, 2), 2);

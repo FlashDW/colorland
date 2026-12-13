@@ -221,7 +221,7 @@ export function LeaderboardPanel({
       {scope !== 'world' && (
         <p className="muted small map-hint">
           {mapNote ?? `Tap any ${AREA_WORD[scope]} on the map to see its leaderboard.`}
-          {!mapNote && ' Each is coloured by the team with the most pixels there.'}
+          {!mapNote && ' Each is colored by the team with the most pixels there.'}
         </p>
       )}
       {scope !== 'world' && mapStatus && (

@@ -1,28 +1,12 @@
-import { useEffect, useRef, useState } from 'react';
-import { haversine } from '../../shared/grid';
-import type { GeoState } from './useLocation';
+import { useEffect, useState } from 'react';
 
 /**
- * Which way you are facing, in degrees clockwise from north (null: not known yet).
- *
- * The phone's compass says which way it points; the direction you have been moving says which
- * way you are going. Moving faster than a walk (on a bike, in a car), the direction of travel
- * wins: a phone in a holder or a pocket points anywhere, and a car's metal confuses compasses.
- * Otherwise the compass wins, and without one (computers, or compass access not allowed) the
- * direction of travel is used.
+ * Which way you are facing, from the phone's compass, in degrees clockwise from north (null: no
+ * compass reading, e.g. on a computer, or before compass access is allowed).
  */
-export function useHeading(geo: GeoState, enabled: boolean): number | null {
-  const compass = useCompass(enabled);
-  const course = useCourse(geo);
-  const now = Date.now();
-  if (course && course.speed > FASTER_THAN_WALKING && now - course.at < 15_000) return course.deg;
-  if (compass !== null) return compass;
-  if (course && now - course.at < 5 * 60_000) return course.deg;
-  return null;
+export function useHeading(enabled: boolean): number | null {
+  return useCompass(enabled);
 }
-
-/** Metres per second (9 km/h): faster than this is not walking. */
-const FASTER_THAN_WALKING = 2.5;
 
 // ---- compass ----
 
@@ -78,7 +62,7 @@ function useCompass(enabled: boolean): number | null {
       if (deg === null) return;
       deg = (deg + screenAngle() + 360) % 360;
       const now = performance.now();
-      // A few updates a second, and only for a visible turn: plenty for an arrow, easy on the battery.
+      // A few updates a second, and only for a visible turn: plenty for the beam, easy on the battery.
       if (now - last.at < 120 || angleDiff(deg, last.deg) < 3) return;
       last = { deg, at: now };
       setHeading(Math.round(deg));
@@ -89,37 +73,4 @@ function useCompass(enabled: boolean): number | null {
     return () => window.removeEventListener(name, onTurn as EventListener);
   }, [enabled, grants]); // listen afresh once allowed
   return enabled ? heading : null;
-}
-
-// ---- direction of travel ----
-
-/** Initial compass bearing from one point to another, in degrees. */
-export function bearing(from: { lat: number; lng: number }, to: { lat: number; lng: number }) {
-  const r = Math.PI / 180;
-  const lat1 = from.lat * r, lat2 = to.lat * r, dLng = (to.lng - from.lng) * r;
-  const y = Math.sin(dLng) * Math.cos(lat2);
-  const x = Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLng);
-  return (Math.atan2(y, x) / r + 360) % 360;
-}
-
-/** The direction you have been moving in, once you have moved far enough for it to be clear. */
-function useCourse(geo: GeoState) {
-  const from = useRef<{ lat: number; lng: number; at: number } | null>(null);
-  const [course, setCourse] = useState<{ deg: number; speed: number; at: number } | null>(null);
-  const key = geo.status === 'ok' ? `${geo.lat},${geo.lng}` : geo.status;
-  useEffect(() => {
-    if (geo.status !== 'ok') return;
-    const now = Date.now();
-    const a = from.current;
-    if (!a) {
-      from.current = { lat: geo.lat, lng: geo.lng, at: now };
-      return;
-    }
-    const moved = haversine(a.lat, a.lng, geo.lat, geo.lng);
-    // Less than this could be the location wandering, not you moving.
-    if (moved < Math.max(8, geo.accuracy * 0.5)) return;
-    setCourse({ deg: Math.round(bearing(a, geo)), speed: moved / Math.max(1, (now - a.at) / 1000), at: now });
-    from.current = { lat: geo.lat, lng: geo.lng, at: now };
-  }, [key]);
-  return course;
 }
