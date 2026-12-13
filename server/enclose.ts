@@ -13,7 +13,11 @@
 
 import type { Span } from '../shared/grid.js';
 
-/** Edge steps followed per check, at most: rings up to about 1,000 km round. */
+/**
+ * Edge steps followed per check, at most: a safety limit for the server. A loop's edge is followed
+ * alongside the outside's, so loops with up to about 2 million pixels of edge (thousands of km across)
+ * are found.
+ */
 export const TRACE_MAX = 4_000_000;
 /** Steps given to each group in turn. */
 const SLICE = 1024;
