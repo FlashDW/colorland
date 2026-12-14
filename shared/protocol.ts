@@ -176,5 +176,30 @@ export interface ChunkRuns {
   runs: number[];
 }
 
-/** One historical edit for time-lapse replay: [x, y, color, time]. */
-export type EditTuple = [number, number, number, number];
+/**
+ * A loop was just closed and filled ('fill' event, to whoever watches its chunks and to the player
+ * who closed it): what it filled, for the map to show it flooding in from where it closed. Sent
+ * before the pixels themselves ('runs').
+ */
+export interface FillEvent {
+  id: number;
+  team: Team;
+  /** The cell that closed the loop. */
+  at: [x: number, y: number];
+  /** Rows of cells filled: flat [y, x0, x1, …] (x1 included), each row `step` cells tall. */
+  spans: number[];
+  /** 1, or more for huge loops (only every step-th row is sent). */
+  step: number;
+  /** How many pixels it filled (about, for big loops). */
+  count: number;
+  /** Big loops fill in over a few seconds: 'fillDone' with the same id follows. */
+  big: boolean;
+  /** Only to the player who closed it. */
+  mine?: true;
+}
+
+/**
+ * One historical edit for time-lapse replay: [x, y, color, time], and a 1 at the end for the
+ * pixels of a filled-in loop (all of a loop's pixels have the same time).
+ */
+export type EditTuple = [x: number, y: number, color: number, t: number, fill?: 1];

@@ -1012,6 +1012,9 @@ export class Store {
    * from the row before, the first x, then how many more), so even a huge loop takes little room.
    */
   recordFill(playerId: number, team: Team, spans: Span[], t: number) {
+    // Trail times are kept to the nearest 0.1 s, so up to 50 ms late: 50 ms on, the fill comes
+    // after the trail that closed it.
+    t += 50;
     const byChunk = new Map<number, number[]>();
     for (const [y, x0, x1] of spans) {
       const cy = y >> CHUNK_SHIFT;
@@ -1080,7 +1083,7 @@ export class Store {
           const b = a + rd.varint();
           const ay = oy + y;
           if (ay < y0 || ay > y1) continue;
-          for (let x = Math.max(ox + a, x0); x <= Math.min(ox + b, x1); x++) list.push([x, ay, color, r.t]);
+          for (let x = Math.max(ox + a, x0); x <= Math.min(ox + b, x1); x++) list.push([x, ay, color, r.t, 1]);
         }
       }
       if (list.length) {

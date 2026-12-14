@@ -14,6 +14,7 @@ import { assembleRings, hoodOutline, makeHood, Neighbourhoods, overpassProvider,
 import { createServer, get } from 'node:http';
 import { gridToLngLat, lineCells, lngLatToCell, loopInterior, loopSpans, type Cell } from '../shared/grid.js';
 import { applyRuns } from '../shared/runs.js';
+import { planReplay } from '../shared/replay.js';
 import {
   TEAMS,
   TEAM_CODE,
@@ -21,6 +22,8 @@ import {
   teamOfCode,
   type ChunkRuns,
   type DrawStatus,
+  type EditTuple,
+  type FillEvent,
   type Leaderboard,
   type LocationStatus,
   type PixelDTO,
@@ -542,6 +545,47 @@ test('closing a loop fills in what it surrounds: other teams\' pixels are taken,
   await setDrawing(a, false);
 });
 
+test('a closed loop floods in on the map: watchers hear of it just before its pixels, and the time-lapse has it whole', async () => {
+  const corner = at(300, 120);
+  const watcher = await joinGame(carol);
+  watcher.emit('subscribe', { keys: [`${corner.x >> 8}:${corner.y >> 8}`] });
+  await new Promise((r) => setTimeout(r, 50));
+  // What the watcher's map shows when the fill comes, and what it heard.
+  const teams = new Uint8Array(256 * 256);
+  const seen: { ev: FillEvent; before: Uint8Array }[] = [];
+  watcher.on('runs', (u: ChunkRuns) => applyRuns(teams, u.runs));
+  watcher.on('fill', (ev: FillEvent) => seen.push({ ev, before: teams.slice() }));
+  const a = await joinGame(alice);
+  const mine: FillEvent[] = [];
+  a.on('fill', (ev: FillEvent) => mine.push(ev));
+
+  // Alice walks a ring round a 3 × 2 inside.
+  const ring = ringAround({ x: corner.x + 1, y: corner.y + 1 }, 3, 2);
+  await startAt(a, ring[0]);
+  for (const p of [...ring, ring[0]]) await step(a, p);
+  await setDrawing(a, false);
+  await new Promise((r) => setTimeout(r, 100));
+  const y1 = corner.y + 1, y2 = corner.y + 2, x1 = corner.x + 1, x3 = corner.x + 3;
+  assert.equal(seen.length, 1);
+  const { ev, before } = seen[0];
+  assert.ok(ring.some((c) => c.x === ev.at[0] && c.y === ev.at[1]), 'from the pixel that closed it');
+  assert.deepEqual({ ...ev, at: null }, { id: ev.id, team: 'red', at: null, spans: [y1, x1, x3, y2, x1, x3], step: 1, count: 6, big: false });
+  const local = (x: number, y: number) => (y & 255) * 256 + (x & 255);
+  assert.equal(before[local(x1, y1)], 0, 'heard of before its pixels came');
+  assert.equal(teams[local(x1, y1)], TEAM_CODE.red, 'then they came');
+  assert.deepEqual(mine, [{ ...ev, mine: true }], 'Alice hears of it too, as hers');
+
+  // In the time-lapse, the inside is one fill, flooding in from where the ring closed.
+  const q = `x0=${corner.x}&y0=${corner.y}&x1=${corner.x + 4}&y1=${corner.y + 3}`;
+  const { edits } = (await (await fetch(`${url}/api/edits?${q}`)).json()) as { edits: EditTuple[] };
+  assert.equal(edits.length, ring.length + 6);
+  assert.equal(edits.filter((e) => e[4] === 1).length, 6, 'the inside is marked as a fill');
+  const plan = planReplay(edits);
+  assert.equal(plan.fills.length, 1);
+  assert.deepEqual(plan.fills[0].spans, [[y1, x1, x3], [y2, x1, x3]]);
+  assert.deepEqual(plan.fills[0].origin, [ev.at[0] + 0.5, ev.at[1] + 0.5]);
+});
+
 test('going out and back the same way fills nothing; a loop closed near the trail (not on it) still fills', async () => {
   const s = await joinGame(alice);
   const p = at(200, 20);
@@ -683,6 +727,8 @@ test('a big ring closed on a later trip fills in the background', async () => {
     ).json();
     const s = await connected(connect(base, { auth: { token }, transports: ['websocket'], forceNew: true }));
     const done = new Promise<{ filled: number }>((res) => s.on('loopFilled', res));
+    const fill = new Promise<FillEvent>((res) => s.on('fill', res));
+    const fillDone = new Promise<{ id: number }>((res) => s.on('fillDone', res));
     const sim = async (c: Cell) => {
       const r = (await s.emitWithAck('location', { ...spot(c), accuracy: 0, simulated: true })) as LocationStatus;
       assert.ok(r.ok && r.drawn, JSON.stringify(r));
@@ -708,6 +754,10 @@ test('a big ring closed on a later trip fills in the background', async () => {
     assert.equal(filling, (side - 1) ** 2);
     assert.equal((await done).filled, (side - 1) ** 2);
     assert.equal(dev.store.chunk(field.x, field.y, field.x + side, field.y + side).length, (side + 1) ** 2);
+    // The map floods it in at once, then hears when the server has filled it all in.
+    const ev = await fill;
+    assert.deepEqual([ev.big, ev.mine, ev.count, ev.step, ev.spans.length / 3], [true, true, (side - 1) ** 2, 1, side - 1]);
+    assert.deepEqual(await fillDone, { id: ev.id });
   } finally {
     await dev.close();
   }

@@ -8,13 +8,16 @@ import {
   setWorkerUrl,
   Map as MLMap,
   type GeoJSONSource,
+  type MapSourceDataEvent,
   type RasterTileSource,
   type StyleSpecification,
 } from 'maplibre-gl';
 import { CHUNK_SIZE, cellRing, chunkKey, colorToHex, gridToLngLat, lngLatToCell, type Cell } from '../../shared/grid';
-import { TEAMS, TEAM_COLORS, teamOfCode, type ChunkRuns, type EditTuple, type ServerConfig, type Team } from '../../shared/protocol';
+import { TEAMS, TEAM_CODE, TEAM_COLORS, teamOfCode, type ChunkRuns, type FillEvent, type ServerConfig, type Team } from '../../shared/protocol';
+import { FILL_SETTLE_MS, type ReplayFill, type ReplayPlan } from '../../shared/replay';
 import { CHUNK_PIXELS, applyRuns as writeRuns, chunkRects } from '../../shared/runs';
 import { api } from './api';
+import { FX_FADE, FX_HOLD, FillFx, type FxRegion, type ReplayFx } from './fillFx';
 // MapLibre 6 ships its worker as a separate ES module; let Vite bundle it.
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 
@@ -140,7 +143,54 @@ interface ChunkState {
   pending: number[][] | null;
   /** Its drawn pixels as a few rectangles (see chunkRects), until it changes. */
   features: GeoJSON.Feature[] | null;
+  /**
+   * While a loop floods in: what its pixels show meanwhile (code + 1; 0: as they are), so they
+   * appear as the flood reaches them rather than all at once. `heldCount` of them are set.
+   */
+  held?: Uint8Array | null;
+  heldCount?: number;
 }
+
+/** Map sources a flood can wait on to be drawn (see afterDrawn). */
+type DrawnSource = 'pixels' | 'replay' | 'overview';
+
+/** A loop flooding in on the map (see fill). */
+interface LiveFill {
+  spans: number[];
+  step: number;
+  code: number;
+  big: boolean;
+  /** Big loops: its last pixels have been filled in ('fillDone'). */
+  done: boolean;
+  /** The flood has reached everywhere. */
+  flooded: boolean;
+  /** Some of its pixels are in loaded chunks (else the map shows it from overview tiles). */
+  held: boolean;
+  /** Zoomed out: overview tiles with all of it have been drawn. */
+  tilesDrawn: boolean;
+  /** Lets the flood fade (the map shows the pixels underneath now). */
+  settle: () => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+/** Big loops' pixels keep showing filled in at most this long while the server fills them in. */
+const BIG_FILL_WAIT_MS = 60_000;
+/**
+ * The longest a flood stays waiting for the map to show its pixels underneath: drawn from loaded
+ * pixels; zoomed out, from overview tiles (refreshed a few seconds after a change); big loops there.
+ */
+const FX_WAIT_PIXELS = 2500;
+const FX_WAIT_TILES = 6000;
+const FX_WAIT_BIG_TILES = 20_000;
+
+/** A chunk's pixels as shown: with the held ones' looks (see ChunkState.held). */
+function shown(teams: Uint8Array, held: Uint8Array) {
+  const out = teams.slice();
+  for (let i = 0; i < held.length; i++) if (held[i]) out[i] = held[i] - 1;
+  return out;
+}
+
+const reducedMotion = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 export class CanvasMap {
   map!: MLMap;
@@ -154,6 +204,8 @@ export class CanvasMap {
   private pendingOverview = false;
   private ready = false;
   private destroyed = false;
+  private fx: FillFx | null = null;
+  private liveFills = new Map<number, LiveFill>();
 
   constructor(
     private container: HTMLElement,
@@ -165,6 +217,9 @@ export class CanvasMap {
 
   /** Drop all loaded pixels and fetch the visible ones again (after a reconnect). */
   reload() {
+    for (const f of this.liveFills.values()) clearTimeout(f.timer);
+    this.liveFills.clear();
+    this.fx?.clear();
     for (const c of this.loading.values()) c.abort();
     this.loading.clear();
     this.chunks.clear();
@@ -198,6 +253,8 @@ export class CanvasMap {
     await new Promise<void>((res) => this.map.once('load', () => res()));
     if (this.destroyed) return;
     this.addLayers();
+    this.fx = new FillFx(this.map, this.level);
+    this.fx.onTop = (g) => this.clearDot(g);
     this.ready = true;
     this.map.on('moveend', () => {
       this.updateViewport();
@@ -418,6 +475,7 @@ export class CanvasMap {
     this.pendingOverview = false;
     this.bumpOverview();
     (this.map.getSource('overview') as RasterTileSource).setTiles([this.tileUrl()]);
+    this.drawnSoon('overview');
   }
 
   // ---------- heat map ----------
@@ -548,6 +606,166 @@ export class CanvasMap {
     this.queueRender();
   }
 
+  // ---------- loops flooding in ----------
+  /**
+   * A loop was filled (this comes just before its pixels): flood it in, from where it closed.
+   * Its pixels keep their old look until the flood reaches them; a big loop's show filled in
+   * meanwhile, while the server fills them in for real ('fillDone').
+   */
+  fill(ev: FillEvent) {
+    if (!this.ready || !this.fx || this.replayPlan || document.hidden || reducedMotion()) return;
+    const fx = this.fx;
+    const f: LiveFill = {
+      spans: ev.spans,
+      step: ev.step,
+      code: TEAM_CODE[ev.team],
+      big: ev.big,
+      done: !ev.big,
+      flooded: false,
+      held: false,
+      tilesDrawn: false,
+      settle: () => {},
+      timer: 0 as never,
+    };
+    f.held = this.hold(f, 'old');
+    const played = fx.play(
+      { spans: ev.spans, step: ev.step, origin: [ev.at[0] + 0.5, ev.at[1] + 0.5], color: TEAM_HEX[ev.team] },
+      ev.mine && ev.count ? `+${ev.count.toLocaleString()}` : undefined,
+      f.held ? FX_WAIT_PIXELS : ev.big ? FX_WAIT_BIG_TILES : FX_WAIT_TILES,
+    );
+    if (!played) {
+      if (f.held) this.hold(f, 'release');
+      return;
+    }
+    f.settle = () => fx.settle(played.handle);
+    this.liveFills.set(ev.id, f);
+    if (!f.held && f.done) this.waitForTiles(f);
+    f.timer = setTimeout(() => {
+      f.flooded = true;
+      if (!f.held) {
+        // Zoomed out: it fades once overview tiles with all of it are on screen.
+        if (f.done && f.tilesDrawn) f.settle();
+        if (f.done) this.liveFills.delete(ev.id);
+        else f.timer = setTimeout(() => this.endFill(ev.id), BIG_FILL_WAIT_MS);
+        return;
+      }
+      // Its pixels show as they really are (a huge loop is only roughly known here: never held),
+      // or filled in for now; the flood fades once the map has drawn them.
+      const changed = f.done || f.step > 1 ? this.endFill(ev.id) : this.hold(f, 'filled');
+      if (changed) this.afterDrawn('pixels', f.settle);
+      else f.settle();
+      if (!f.done && f.step === 1) f.timer = setTimeout(() => this.endFill(ev.id), BIG_FILL_WAIT_MS);
+    }, played.ms);
+  }
+
+  /** Zoomed out: lets a flood fade once the next overview tiles (made after it) are drawn. */
+  private waitForTiles(f: LiveFill) {
+    this.afterDrawn('overview', () => {
+      f.tilesDrawn = true;
+      if (f.flooded) f.settle();
+    });
+  }
+
+  /**
+   * Calls back once a source's latest data is on screen: loaded, then drawn (or after a while, so
+   * a busy or hidden map never keeps a flood waiting).
+   */
+  private afterDrawn(source: DrawnSource, cb: () => void) {
+    const list = this.drawWaiters.get(source);
+    if (list) list.push(cb);
+    else this.drawWaiters.set(source, [cb]);
+    if (source === 'pixels') this.queueRender();
+  }
+  private drawWaiters = new Map<DrawnSource, (() => void)[]>();
+
+  /** After a source's setData: calls back what was waiting for it to be drawn. */
+  private drawnSoon(source: DrawnSource) {
+    const waiters = this.drawWaiters.get(source);
+    if (!waiters?.length) return;
+    this.drawWaiters.delete(source);
+    const m = this.map;
+    let fired = false;
+    const fire = () => {
+      if (fired) return;
+      fired = true;
+      m.off('sourcedata', loaded);
+      clearTimeout(timer);
+      for (const w of waiters) w();
+    };
+    const loaded = (e: MapSourceDataEvent) => {
+      if (e.sourceId !== source || !m.isSourceLoaded(source)) return;
+      m.off('sourcedata', loaded);
+      m.once('render', fire);
+      m.triggerRepaint();
+    };
+    m.on('sourcedata', loaded);
+    const timer = setTimeout(fire, 1500);
+  }
+
+  /** A big loop has been filled in all the way. */
+  fillDone(id: number) {
+    const f = this.liveFills.get(id);
+    if (!f) return;
+    f.done = true;
+    if (!f.held) {
+      this.liveFills.delete(id);
+      clearTimeout(f.timer);
+      this.waitForTiles(f);
+    } else if (f.flooded) this.endFill(id);
+  }
+
+  private endFill(id: number) {
+    const f = this.liveFills.get(id);
+    if (!f) return false;
+    clearTimeout(f.timer);
+    this.liveFills.delete(id);
+    return this.hold(f, 'release');
+  }
+
+  /**
+   * Holds a fill's pixels (in loaded chunks) at their old look, shows them filled, or lets go.
+   * Whether any loaded pixels were affected.
+   */
+  private hold(f: LiveFill, how: 'old' | 'filled' | 'release') {
+    const { spans, step } = f;
+    const touched = new Set<ChunkState>();
+    for (let k = 0; k < spans.length; k += 3) {
+      const x0 = spans[k + 1], x1 = spans[k + 2];
+      for (let y = spans[k]; y < spans[k] + step; y++) {
+        for (let cx = Math.floor(x0 / CHUNK_SIZE); cx <= Math.floor(x1 / CHUNK_SIZE); cx++) {
+          const state = this.chunks.get(chunkKey(cx, Math.floor(y / CHUNK_SIZE)));
+          if (!state || state.pending) continue; // not loaded (yet)
+          if (how === 'release' && !state.held) continue;
+          const held = (state.held ??= new Uint8Array(CHUNK_PIXELS));
+          let count = state.heldCount ?? 0;
+          const row = (y % CHUNK_SIZE) * CHUNK_SIZE;
+          const from = Math.max(x0, cx * CHUNK_SIZE) - cx * CHUNK_SIZE;
+          const to = Math.min(x1, cx * CHUNK_SIZE + CHUNK_SIZE - 1) - cx * CHUNK_SIZE;
+          for (let i = row + from; i <= row + to; i++) {
+            if (how === 'release') {
+              if (held[i]) count--;
+              held[i] = 0;
+            } else if (how === 'filled') {
+              if (!held[i]) count++;
+              held[i] = f.code + 1;
+            } else if (!held[i]) {
+              held[i] = state.teams[i] + 1;
+              count++;
+            }
+          }
+          state.heldCount = count;
+          touched.add(state);
+        }
+      }
+    }
+    for (const state of touched) {
+      if (!state.heldCount) state.held = null;
+      state.features = null;
+    }
+    if (touched.size) this.queueRender();
+    return touched.size > 0;
+  }
+
   /** The team holding a cell, if anyone has drawn it (and it is loaded). */
   getPixel(x: number, y: number): { team: Team } | undefined {
     const code = this.chunkFor(x, y)?.teams[this.localIndex(x, y)];
@@ -575,10 +793,11 @@ export class CanvasMap {
       for (const k of this.visible) {
         const state = this.chunks.get(k);
         if (!state) continue;
-        state.features ??= this.chunkFeatures(k, state.teams);
+        state.features ??= this.chunkFeatures(k, state.held ? shown(state.teams, state.held) : state.teams);
         for (const f of state.features) features.push(f);
       }
       (this.map.getSource('pixels') as GeoJSONSource).setData(fc(features));
+      this.drawnSoon('pixels');
     });
   }
 
@@ -620,6 +839,21 @@ export class CanvasMap {
       features.push({ type: 'Feature', properties: { ...props, k: 'dot' }, geometry: at });
     }
     (this.map.getSource('me') as GeoJSONSource).setData(fc(features));
+  }
+
+  /**
+   * Floods never hide your dot: they leave a hole just its size (its dark ring included), where
+   * the map's own dot shows.
+   */
+  private clearDot(g: CanvasRenderingContext2D) {
+    const me = this.me;
+    if (!me) return;
+    const { x, y } = this.map.project([me.lng, me.lat]);
+    g.globalCompositeOperation = 'destination-out';
+    g.beginPath();
+    g.arc(x, y, (me.drawing ? 13.5 : 11.5) + 1, 0, Math.PI * 2);
+    g.fill();
+    g.globalCompositeOperation = 'source-over';
   }
 
   /** Keeps you in the middle of the map (while drawing), without changing the zoom. */
@@ -732,32 +966,79 @@ export class CanvasMap {
   }
 
   // ---------- time-lapse replay ----------
-  private replayState = new Map<number, GeoJSON.Feature>();
+  private replayPlan: ReplayPlan | null = null;
+  /** Each replay chunk's pixels as palette codes (see replayColors), and its rectangles. */
+  private replayChunks = new Map<string, { codes: Uint8Array; features: GeoJSON.Feature[] | null }>();
+  /** Colors in the replay: palette code - 1 → hex (up to 7, which chunkRects can tell apart). */
+  private replayColors: string[] = [];
+  private replayCodes = new Map<number, number>();
+  private replayRegions = new Map<ReplayFill, FxRegion>();
   private replayShown = 0;
-  private replayEdits: EditTuple[] = [];
   private replayTarget = 0;
   private replayTimer = 0;
   private replayDrawnAt = 0;
+  private replayClock = 0;
+  /** Fills whose pixels the replay layer has drawn, with the time-lapse's clock then. */
+  private replayDrawn = new Map<ReplayFill, number>();
 
-  startReplay(edits: EditTuple[]) {
+  startReplay(plan: ReplayPlan) {
     if (!this.ready) return;
-    this.replayEdits = edits;
-    this.replayState.clear();
+    for (const id of [...this.liveFills.keys()]) this.endFill(id);
+    this.fx?.clear();
+    this.replayPlan = plan;
+    this.replayChunks.clear();
+    this.replayColors = [];
+    this.replayCodes.clear();
+    this.replayRegions.clear();
+    for (const f of plan.fills) {
+      this.replayRegions.set(f, { spans: f.spans.flat(), step: 1, origin: f.origin, color: colorToHex(f.color) });
+    }
     this.replayShown = 0;
+    this.replayClock = 0;
+    this.replayDrawn.clear();
     for (const id of ['pixels', 'overview', 'heat']) this.map.setLayoutProperty(id, 'visibility', 'none');
     this.map.setLayoutProperty('replay', 'visibility', 'visible');
     this.drawReplay(0);
   }
 
   /**
-   * Show the map as it was after the first `count` changes. Redraws are spaced out (about 20 a
-   * second, fewer for very busy areas) so long replays stay smooth on phones.
+   * The fills flooding in (or settling) at a moment of the time-lapse: each stays until the replay
+   * layer has drawn its pixels underneath.
    */
-  showReplay(count: number) {
-    if (!this.ready) return;
+  private replayFx(ms: number): ReplayFx[] {
+    const out: ReplayFx[] = [];
+    for (const f of this.replayPlan?.fills ?? []) {
+      if (f.at > ms) break;
+      const drawn = this.replayDrawn.get(f);
+      const fadeAt = drawn === undefined ? Infinity : Math.max(f.ms + FX_HOLD, Math.min(f.ms + FILL_SETTLE_MS, drawn - f.at));
+      if (ms - f.at < fadeAt + FX_FADE) out.push({ region: this.replayRegions.get(f)!, t: ms - f.at, ms: f.ms, fadeAt });
+    }
+    return out;
+  }
+
+  /**
+   * Show the map as it was `ms` into the time-lapse. Trail pixels are redrawn every so often
+   * (about 20 times a second, fewer for very busy areas) so long replays stay smooth on phones;
+   * fills flood in every frame, and their pixels are drawn as soon as they have.
+   */
+  showReplay(ms: number) {
+    const plan = this.replayPlan;
+    if (!this.ready || !plan) return;
+    const forward = ms > this.replayClock && ms - this.replayClock < 250;
+    this.replayClock = ms;
+    this.fx?.setReplay(this.replayFx(ms), forward);
+    const count = plan.countAt(ms);
     this.replayTarget = count;
-    if (this.replayTimer) return;
-    const interval = Math.min(400, Math.max(50, this.replayState.size / 40));
+    const filled = plan.fills.some((f) => f.end > this.replayShown && f.end <= count);
+    if (filled || count < this.replayShown) {
+      clearTimeout(this.replayTimer);
+      this.replayTimer = 0;
+      return this.drawReplay(count);
+    }
+    if (this.replayTimer || count === this.replayShown) return;
+    let features = 0;
+    for (const c of this.replayChunks.values()) features += c.features?.length ?? 0;
+    const interval = Math.min(400, Math.max(50, features / 40));
     const wait = Math.max(0, this.replayDrawnAt + interval - performance.now());
     this.replayTimer = window.setTimeout(() => {
       this.replayTimer = 0;
@@ -765,33 +1046,71 @@ export class CanvasMap {
     }, wait);
   }
 
+  private replayCode(color: number) {
+    let code = this.replayCodes.get(color);
+    if (code === undefined) {
+      code = Math.min(7, this.replayColors.length + 1);
+      if (code > this.replayColors.length) this.replayColors.push(colorToHex(color));
+      this.replayCodes.set(color, code);
+    }
+    return code;
+  }
+
   private drawReplay(count: number) {
+    const plan = this.replayPlan;
+    const edits = plan?.edits ?? [];
     if (count < this.replayShown) {
-      this.replayState.clear();
+      this.replayChunks.clear();
       this.replayShown = 0;
+      for (const f of this.replayDrawn.keys()) if (f.end > count) this.replayDrawn.delete(f);
     }
     for (let i = this.replayShown; i < count; i++) {
-      const [x, y, color] = this.replayEdits[i];
-      this.replayState.set(y * 2 ** this.level + x, {
-        type: 'Feature',
-        properties: { c: colorToHex(color) },
-        geometry: { type: 'Polygon', coordinates: [cellRing(x, y, this.level)] },
-      });
+      const [x, y, color] = edits[i];
+      const key = chunkKey(Math.floor(x / CHUNK_SIZE), Math.floor(y / CHUNK_SIZE));
+      let chunk = this.replayChunks.get(key);
+      if (!chunk) this.replayChunks.set(key, (chunk = { codes: new Uint8Array(CHUNK_PIXELS), features: null }));
+      chunk.codes[this.localIndex(x, y)] = this.replayCode(color);
+      chunk.features = null;
     }
     this.replayShown = count;
     this.replayDrawnAt = performance.now();
-    (this.map.getSource('replay') as GeoJSONSource).setData(fc([...this.replayState.values()]));
+    const features: GeoJSON.Feature[] = [];
+    for (const [key, chunk] of this.replayChunks) {
+      if (!chunk.features) {
+        const [cx, cy] = key.split(':').map(Number);
+        chunk.features = chunkRects(chunk.codes).map(([x, y, w, h, code]) => ({
+          type: 'Feature',
+          properties: { c: this.replayColors[code - 1] ?? '#888888' },
+          geometry: { type: 'Polygon', coordinates: [cellRing(cx * CHUNK_SIZE + x, cy * CHUNK_SIZE + y, this.level, w, h)] },
+        }));
+      }
+      for (const f of chunk.features) features.push(f);
+    }
+    (this.map.getSource('replay') as GeoJSONSource).setData(fc(features));
+    // Fills now drawn can fade once they are on screen.
+    const fills = plan?.fills.filter((f) => f.end <= count && !this.replayDrawn.has(f)) ?? [];
+    if (fills.length) {
+      this.afterDrawn('replay', () => {
+        if (this.replayPlan !== plan) return;
+        for (const f of fills) if (f.end <= this.replayShown) this.replayDrawn.set(f, this.replayClock);
+        this.fx?.setReplay(this.replayFx(this.replayClock), false);
+      });
+      this.drawnSoon('replay');
+    }
   }
 
   endReplay() {
     if (!this.ready) return;
     clearTimeout(this.replayTimer);
     this.replayTimer = 0;
+    this.fx?.clear();
     for (const id of ['pixels', 'overview', 'heat']) this.map.setLayoutProperty(id, 'visibility', 'visible');
     this.map.setLayoutProperty('replay', 'visibility', 'none');
     (this.map.getSource('replay') as GeoJSONSource).setData(fc());
-    this.replayEdits = [];
-    this.replayState.clear();
+    this.replayPlan = null;
+    this.replayChunks.clear();
+    this.replayRegions.clear();
+    this.replayDrawn.clear();
   }
 
   center(): { lat: number; lng: number } {
@@ -801,6 +1120,8 @@ export class CanvasMap {
 
   destroy() {
     this.destroyed = true;
+    for (const f of this.liveFills.values()) clearTimeout(f.timer);
+    this.fx?.destroy();
     for (const c of this.loading.values()) c.abort();
     this.map?.remove();
   }

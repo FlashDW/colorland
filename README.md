@@ -19,7 +19,9 @@ own trail closes the loop too (GPS doesn't always meet up exactly). Going out an
 surrounds nothing. Loops can be any size: small ones fill in at once, big ones (more than
 20,000 pixels inside) fill in the background, and the game tells you when yours is done. Filled
 areas cost the server almost nothing to keep: a loop round a 50 km square (16 million pixels) fills
-in about 5 seconds and takes about 1 MB on disk, history included.
+in about 5 seconds and takes about 1 MB on disk, history included. When a loop closes, its new
+color floods out across the map from where you closed it, with a glowing edge and sparkles, then
+flashes once as it settles (and "+N pixels" rises for you); everyone watching that spot sees the flood.
 
 While you draw, the map follows you and a dark beam from your dot shows which way you're facing,
 from the phone's compass (there's no beam without one, e.g. on a computer). On iPhone the compass
@@ -66,7 +68,7 @@ pixels there: tap one to see its leaderboard. Neighbourhood borders come from a 
 server, so the first look at a brand-new place can take a minute or two (the panel says when it is
 still loading); the server looks them up ahead of time wherever players have been or drawn, and
 after that they are kept and appear at once. The **time-lapse** button replays how the area on
-screen was colored. Accounts have a username and password, so you can log in on several devices.
+screen was colored: trails pixel by pixel, and each filled-in loop as one flood from where it closed. Accounts have a username and password, so you can log in on several devices.
 
 **Upgrading from the two-canvas version** starts the game afresh: accounts, passwords and signed-in
 devices are kept (everyone is dealt out evenly to the four teams, at random), while all pixels, history,
@@ -183,7 +185,13 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
   loop is found at once (a 50 km loop in a few milliseconds), and what it surrounds comes out row by
   row from the edge. Each connection also remembers the stretch walked on this trip, so coming within
   2 cells of an older part of it closes a loop with a short line. Up to 20,000 cells are painted in the same transaction; more are painted in the
-  background, 16,000 cells a turn, taking turns between loops, and the player is sent `loopFilled`. It rejects imprecise (`MAX_ACCURACY_M`, 150 m) and
+  background, 16,000 cells a turn, taking turns between loops, and the player is sent `loopFilled`.
+  Each loop's fill is announced with `fill` (its rows of cells and the cell that closed it, at most
+  4,096 rows) just before its pixels, to whoever watches those chunks and to the player; a big one
+  sends `fillDone` when the background fill is finished. The map floods it in on a canvas over the
+  map (`client/src/fillFx.ts`), holding the affected pixels at their old look until the flood
+  reaches them, and fades once the map has drawn the new pixels (zoomed out: the new overview tiles).
+  It rejects imprecise (`MAX_ACCURACY_M`, 150 m) and
   implausible fixes (faster than `MAX_SPEED_MPS`, 120 m/s, over more than 250 m), draws nothing from
   fixes worse than `DRAW_ACCURACY_M` (40 m), and starts a new stretch after a 2-minute or 1 km gap. Simulated locations and Wi-Fi-grade precision (`RELAXED_ACCURACY_M`, 5 km) are allowed only in
   development or, with `--local-tools`, for a browser on the host computer that is not coming through
@@ -212,7 +220,8 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
     tile once a day.
   - `strokes`: the time-lapse history, per player and 256×256 chunk: trails as steps from one
     cell to the next with the time between (merged over up to 10 minutes or 2,000 cells), and filled
-    loops as their rows of cells (first and last cell per row).
+    loops as their rows of cells (first and last cell per row). `/api/edits` marks a loop's pixels,
+    and the time-lapse (`shared/replay.ts`) plays each loop as one flood rather than row by row.
 
   A walked trail costs about 12 bytes a pixel in all (it was about 150 before version 5); a filled
   loop, a few bytes per 64×64 block. Older databases are upgraded automatically on start (see

@@ -12,7 +12,7 @@ import {
   type BoardScope,
   type ChunkRuns,
   type DrawStatus,
-  type EditTuple,
+  type FillEvent,
   type Leaderboard,
   type LocationStatus,
   type Period,
@@ -25,6 +25,7 @@ import { CanvasMap, LIVE_MIN_ZOOM, type AreaProps } from './canvasMap';
 import countriesUrl from '../../shared/countries.json?url';
 import { DevPanel } from './DevPanel';
 import { ACHIEVEMENTS, earned, formatDistance } from '../../shared/levels';
+import { planReplay, type ReplayPlan } from '../../shared/replay';
 import { celebrationText } from './Levels';
 import { IconAlert, IconBoard, IconClose, IconLocate, IconPause, IconPlay, IconRefresh, IconReplay, IconStop, IconWalk, Logo } from './icons';
 import { Onboarding } from './Onboarding';
@@ -36,7 +37,8 @@ type Panel = null | { kind: 'leaderboard' } | { kind: 'profile'; username: strin
 type Toast = { id: number; text: string; tone: 'ok' | 'info' | 'error' };
 /** Achievements just earned, or a new level. */
 type Celebration = { id: number; title: string; text: string };
-type Replay = { edits: EditTuple[]; truncated: boolean; pos: number; playing: boolean };
+/** A time-lapse playing: `pos` is how far into it (ms; see shared/replay.ts). */
+type Replay = { plan: ReplayPlan; truncated: boolean; pos: number; playing: boolean };
 /** What you have drawn since pressing Start drawing. */
 type Walk = { painted: number; meters: number; loops: number };
 const NO_WALK: Walk = { painted: 0, meters: 0, loops: 0 };
@@ -118,9 +120,6 @@ function awayText(seconds: number) {
   if (minutes < 60) return plural(minutes, 'minute');
   return `${plural(Math.floor(minutes / 60), 'hour')}${minutes % 60 ? ` ${plural(minutes % 60, 'minute')}` : ''}`;
 }
-
-/** Replays take 0.15 s per edit, between 3 and 8 seconds in total. */
-const replayMs = (edits: number) => Math.max(3000, Math.min(8000, edits * 150));
 
 export function App() {
   const [config, setConfig] = useState<ServerConfig | null>(null);
@@ -312,6 +311,12 @@ export function App() {
       if (token && e.message === 'unauthorized') signOut();
     });
     s.on('runs', (update: ChunkRuns) => cm.current?.applyRuns(update));
+    // A loop was filled in (just before its pixels come): it floods in on the map.
+    s.on('fill', (ev: FillEvent) => {
+      cm.current?.fill(ev);
+      if (ev.mine && !document.hidden) navigator.vibrate?.([18, 40, 28]);
+    });
+    s.on('fillDone', ({ id }: { id: number }) => cm.current?.fillDone(id));
     s.on('me', (m: PlayerStats) => setMe((prev) => ({ ...m, hasPassword: m.hasPassword ?? prev?.hasPassword })));
     s.on('leaderboard', (l: Leaderboard) => setWorld(l));
     s.on('overview', () => cm.current?.refreshOverview());
@@ -682,8 +687,9 @@ export function App() {
       if (!edits.length) return say('Nothing has been drawn here yet.');
       setPanel(null);
       setFollow(false);
-      m.startReplay(edits);
-      setReplay({ edits, truncated, pos: 0, playing: true });
+      const plan = planReplay(edits);
+      m.startReplay(plan);
+      setReplay({ plan, truncated, pos: 0, playing: true });
     } catch (e) {
       say((e as Error).message, 'error');
     }
@@ -696,24 +702,23 @@ export function App() {
     if (!replay?.playing) return;
     let raf = 0;
     let last = performance.now();
-    const perMs = replay.edits.length / replayMs(replay.edits.length);
     const tick = (now: number) => {
       const dt = now - last;
       last = now;
       setReplay((r) => {
         if (!r || !r.playing) return r;
-        const pos = Math.min(r.edits.length, r.pos + dt * perMs);
-        return { ...r, pos, playing: pos < r.edits.length };
+        const pos = Math.min(r.plan.total, r.pos + dt);
+        return { ...r, pos, playing: pos < r.plan.total };
       });
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [replay?.playing, replay?.edits]);
-  const replayCount = replay ? Math.floor(replay.pos) : 0;
+  }, [replay?.playing, replay?.plan]);
+  const replayCount = replay ? replay.plan.countAt(replay.pos) : 0;
   useEffect(() => {
-    if (replay) cm.current?.showReplay(replayCount);
-  }, [replayCount, replay?.edits]);
+    if (replay) cm.current?.showReplay(replay.pos);
+  }, [replay?.pos, replay?.plan]);
 
   // ---- tapping the map: which team holds a pixel (never who drew it) ----
   function handleCellClick(cell: Cell, z: number) {
@@ -767,7 +772,7 @@ export function App() {
   // A rough fix (Wi-Fi on a laptop) is worth knowing about, but not worth a banner.
   const roughFix = geo.status === 'ok' && !geo.simulated && geo.accuracy > 60 ? Math.round(geo.accuracy) : null;
   const pixelMeters = config && geo.status === 'ok' ? Math.round(cellSizeMeters(geo.lat, config.gridLevel)) : null;
-  const replayEdit = replay && replayCount > 0 ? replay.edits[replayCount - 1] : replay?.edits[0];
+  const replayEdit = replay && replayCount > 0 ? replay.plan.edits[replayCount - 1] : replay?.plan.edits[0];
 
   if (configError) {
     return (
@@ -878,7 +883,7 @@ export function App() {
               className="icon-btn ghost"
               aria-label={replay.playing ? 'Pause' : 'Play'}
               onClick={() =>
-                setReplay((r) => r && { ...r, playing: !r.playing, pos: !r.playing && r.pos >= r.edits.length ? 0 : r.pos })
+                setReplay((r) => r && { ...r, playing: !r.playing, pos: !r.playing && r.pos >= r.plan.total ? 0 : r.pos })
               }
             >
               {replay.playing ? <IconPause /> : <IconPlay />}
@@ -887,15 +892,15 @@ export function App() {
               <input
                 type="range"
                 min={0}
-                max={replay.edits.length}
-                value={replayCount}
+                max={Math.ceil(replay.plan.total)}
+                value={Math.round(replay.pos)}
                 aria-label="Time-lapse position"
                 onChange={(e) => setReplay((r) => r && { ...r, pos: Number(e.target.value), playing: false })}
               />
               <div className="replay-meta">
                 <span>{replayEdit ? new Date(replayEdit[3]).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : ''}</span>
                 <span>
-                  {replayCount.toLocaleString()} / {replay.edits.length.toLocaleString()} edits{replay.truncated ? ' (latest only)' : ''}
+                  {replayCount.toLocaleString()} / {replay.plan.edits.length.toLocaleString()} edits{replay.truncated ? ' (latest only)' : ''}
                 </span>
               </div>
             </div>

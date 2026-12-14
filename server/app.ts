@@ -34,6 +34,7 @@ import {
   type BoardScope,
   type DrawStatus,
   type DrawnStep,
+  type FillEvent,
   type Leaderboard,
   type LeaderboardEntry,
   type LocationPayload,
@@ -173,13 +174,28 @@ const FILL_BATCH = 16_000;
 interface Loops {
   /** Pixels inside small loops, filled in at once. */
   inside: Cell[];
-  /** What big loops surround, to fill in the background. */
-  later: Span[][];
+  /** What big loops surround, to fill in the background (with their fill's id). */
+  later: { spans: Span[]; id: number }[];
   /** Pixels of the short lines that closed loops ending near this trip's trail rather than on it. */
   links: Cell[];
   /** Loops that surrounded something. */
   count: number;
+  /** Each loop's fill, for the map to show it flooding in. */
+  shapes: FillShape[];
 }
+
+/** A loop's fill as the map is told about it ('fill' event). */
+interface FillShape {
+  id: number;
+  spans: Span[];
+  /** The cell that closed it. */
+  at: Cell;
+  count: number;
+  big: boolean;
+}
+
+/** Fill events carry at most this many rows (huge loops send every few rows). */
+const FILL_EVENT_ROWS = 4096;
 
 /** A big loop being filled in the background, a batch at a time. */
 interface FillJob {
@@ -195,6 +211,8 @@ interface FillJob {
   closedAt: number;
   /** Its cells, for looking up: they count as the team's while waiting (more loops can close on them). */
   rows: SpanIndex;
+  /** Its 'fill' event's id ('fillDone' follows when it is done). */
+  id: number;
 }
 
 /** Country names by ISO code, from the country borders that ship with the game. */
@@ -791,6 +809,53 @@ export function createApp(opts: AppOptions) {
       if (id !== null && id !== actorId) io.to(`p:${id}`).emit('me', ownStats(id));
     }
   };
+  // ---- loops flooding in on the map ----
+  let fillSeq = 0;
+  /** The chunk rooms someone is in that a loop's fill reaches (spans in order of rows). */
+  const fillRooms = (spans: Span[]) => {
+    const rooms: string[] = [];
+    if (!spans.length) return rooms;
+    const top = spans[0][0], bottom = spans[spans.length - 1][0];
+    let left = Infinity, right = -Infinity;
+    for (const [, x0, x1] of spans) {
+      if (x0 < left) left = x0;
+      if (x1 > right) right = x1;
+    }
+    for (const [room, members] of io.sockets.adapter.rooms) {
+      if (!room.startsWith('c:') || !members.size) continue;
+      const [cx, cy] = room.slice(2).split(':').map(Number);
+      const x0 = cx * CHUNK_SIZE, y0 = cy * CHUNK_SIZE, x1 = x0 + CHUNK_SIZE - 1, y1 = y0 + CHUNK_SIZE - 1;
+      if (y1 < top || y0 > bottom || x1 < left || x0 > right) continue;
+      // The first row in the chunk, then along: does any run cross it?
+      let lo = 0, hi = spans.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (spans[mid][0] < y0) lo = mid + 1;
+        else hi = mid;
+      }
+      for (let k = lo; k < spans.length && spans[k][0] <= y1; k++) {
+        if (spans[k][2] >= x0 && spans[k][1] <= x1) {
+          rooms.push(room);
+          break;
+        }
+      }
+    }
+    return rooms;
+  };
+  /** Tells the map a loop was filled: whoever watches it, and the player who closed it. */
+  const sendFill = (playerId: number, team: Team, shape: FillShape) => {
+    const first = shape.spans[0]?.[0] ?? 0;
+    const rows = shape.spans.length ? shape.spans[shape.spans.length - 1][0] - first + 1 : 0;
+    const step = Math.max(1, Math.ceil(rows / FILL_EVENT_ROWS));
+    const spans: number[] = [];
+    for (const [y, x0, x1] of shape.spans) if ((y - first) % step === 0) spans.push(y, x0, x1);
+    const ev: FillEvent = { id: shape.id, team, at: [shape.at.x, shape.at.y], spans, step, count: shape.count, big: shape.big };
+    const rooms = fillRooms(shape.spans);
+    // (An empty list of rooms would mean everyone.)
+    if (rooms.length) io.to(rooms).except(`p:${playerId}`).emit('fill', ev);
+    io.to(`p:${playerId}`).emit('fill', { ...ev, mine: true } satisfies FillEvent);
+  };
+
   // ---- big loops, filled in the background ----
   // A batch at a time, taking turns between loops, so the game stays quick for everyone however
   // big a loop is. The player gets 'loopFilled' when theirs is done.
@@ -823,11 +888,14 @@ export function createApp(opts: AppOptions) {
       job.lastUpdate = Date.now();
       io.to(`p:${job.playerId}`).emit('me', ownStats(job.playerId));
     }
-    if (done) io.to(`p:${job.playerId}`).emit('loopFilled', { filled: job.filled });
+    if (done) {
+      io.to(`p:${job.playerId}`).emit('loopFilled', { filled: job.filled });
+      io.to([...fillRooms(job.spans), `p:${job.playerId}`]).emit('fillDone', { id: job.id });
+    }
     else fills.push(job);
     if (fills.length) fillTimer = setImmediate(fillTurn);
   };
-  const fillLater = (playerId: number, team: Team, spans: Span[]) => {
+  const fillLater = (playerId: number, team: Team, spans: Span[], id: number) => {
     if (!spans.length) return;
     fills.push({
       playerId,
@@ -839,6 +907,7 @@ export function createApp(opts: AppOptions) {
       lastUpdate: Date.now(),
       closedAt: Date.now(),
       rows: spanIndex(spans),
+      id,
     });
     fillTimer ??= setImmediate(fillTurn);
   };
@@ -959,19 +1028,24 @@ export function createApp(opts: AppOptions) {
       const holes = holesAt(c.x, c.y, view.isTeam);
       for (const { spans, size } of holes) {
         out.count++;
+        const id = ++fillSeq;
         if (size > FILL_NOW) {
-          out.later.push(spans);
+          out.later.push({ spans, id });
+          out.shapes.push({ id, spans, at: c, count: size, big: true });
           view.waiting.push(spanIndex(spans));
           continue;
         }
         // (The runs include any of the team's pixels inside: those stay as they are.)
+        let count = 0;
         for (const [y, x0, x1] of spans) {
           for (let x = x0; x <= x1; x++) {
             if (view.isTeam(x, y)) continue;
             out.inside.push({ x, y });
             view.added.add(x * n + y);
+            count++;
           }
         }
+        if (count) out.shapes.push({ id, spans, at: c, count, big: false });
       }
       return holes.length > 0;
     };
@@ -1048,26 +1122,32 @@ export function createApp(opts: AppOptions) {
         }
       }
       trail = here;
-      const loops: Loops = { inside: [], later: [], links: [], count: 0 };
+      const loops: Loops = { inside: [], later: [], links: [], count: 0, shapes: [] };
       const view = teamView(player.team);
       for (const c of walked) stepOnto(c, view, loops);
-      const cells = [...walked, ...loops.links, ...loops.inside].filter((c) => isCellInt(c.x) && isCellInt(c.y));
-      const painted = store.paintCells(cells, player.team, player.id);
+      const onGrid = (c: Cell) => isCellInt(c.x) && isCellInt(c.y);
+      const painted = store.paintCells([...walked, ...loops.links].filter(onGrid), player.team, player.id);
       let filled = 0;
       if (loops.inside.length) {
-        const inside = new Set(loops.inside.map(keyOf));
-        filled = painted.filter((p) => inside.has(keyOf(p.pixel))).length;
+        // The inside of each loop goes into the history whole, as a fill (the time-lapse floods it in).
+        const inside = store.paintCells(loops.inside.filter(onGrid), player.team, player.id, { history: false });
+        const t = Date.now();
+        for (const shape of loops.shapes) if (!shape.big) store.recordFill(player.id, player.team, shape.spans, t);
+        filled = inside.length;
+        painted.push(...inside);
       }
       // Loops count toward achievements when they took something (not walks round your own land);
       // big ones when they are done.
       const small = loops.count - loops.later.length;
       recordDrawing(player.id, player.team, painted, meters, filled ? small : 0);
+      // The map hears about each loop's fill first, so it can flood the new pixels in.
+      for (const shape of loops.shapes) sendFill(player.id, player.team, shape);
       if (painted.length) announce(painted, player.id);
       io.to(`p:${player.id}`).emit('me', ownStats(player.id));
       let filling = 0;
-      for (const spans of loops.later) {
+      for (const { spans, id } of loops.later) {
         for (const [, x0, x1] of spans) filling += x1 - x0 + 1;
-        fillLater(player.id, player.team, spans);
+        fillLater(player.id, player.team, spans, id);
       }
       return {
         painted: painted.length,
