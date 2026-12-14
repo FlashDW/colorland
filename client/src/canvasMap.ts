@@ -33,6 +33,10 @@ const GRID_MIN_ZOOM = 16.5;
 const BRUSH_MIN_ZOOM = 15.5;
 /** The zoom the map shows you at (a city block or two across). */
 const HOME_ZOOM = 17.5;
+/** As far out as the map goes: a globe about 115 px across. */
+const MIN_ZOOM = -0.5;
+/** From here in, the globe has flattened into the flat map (MapLibre's 'globe' projection). */
+const FLAT_ZOOM = 12;
 const MAX_LIVE_CHUNKS = 64;
 /** While flying in from far away, the live pixels (loaded up front) are drawn from this zoom on. */
 const FLY_PIXELS_MIN_ZOOM = 12; // a cell is one screen pixel here
@@ -109,7 +113,7 @@ function headingImage() {
   return g.getImageData(0, 0, size, size);
 }
 
-async function loadStyle(): Promise<string | StyleSpecification> {
+async function loadStyle(): Promise<StyleSpecification> {
   const url = (import.meta.env.VITE_MAP_STYLE as string | undefined) ?? DEFAULT_STYLE;
   if (url === 'blank') return BLANK_STYLE;
   try {
@@ -238,9 +242,13 @@ export class CanvasMap {
     if (this.destroyed) return;
     this.map = new MLMap({
       container: this.container,
-      style,
+      // A globe zoomed out, flattening into the usual flat map by zoom 12 (MapLibre's 'globe'),
+      // in space (the .map background).
+      style: { ...style, projection: { type: 'globe' } },
+      transformConstrain: (lngLat, zoom) => this.constrain(lngLat, zoom),
       center: center ?? [10, 30],
       zoom: zoom ?? 1.6,
+      minZoom: MIN_ZOOM,
       maxZoom: this.level - 1.5, // one pixel ≈ 180 screen px at max zoom
       attributionControl: { compact: true },
       dragRotate: false,
@@ -248,7 +256,6 @@ export class CanvasMap {
       touchPitch: false,
       fadeDuration: 0,
       renderWorldCopies: false, // one world: keeps chunk maths simple at the antimeridian
-      transformConstrain: (lngLat, zoom) => this.constrain(lngLat, zoom),
     });
     this.map.touchZoomRotate.disableRotation();
     this.map.keyboard.disableRotation();
@@ -294,25 +301,25 @@ export class CanvasMap {
   }
 
   /**
-   * Where the map may look: zoomed out until the whole world fits on screen with room to spare
-   * (MapLibre's own rule would keep the world filling the screen, so it could never all be seen),
-   * and never so far off the world that it leaves the screen, or leaves a gap when it is bigger.
+   * Where the map may look. MapLibre's own rule, with one world and no copies of it, would keep
+   * the globe turned to longitude 0 while the flat world is narrower than the screen: instead the
+   * globe turns freely, and once flat the world never leaves a gap at its edges.
    */
   private constrain(lngLat: LngLat, zoom: number): { center: LngLat; zoom: number } {
-    const { w, h } = this.screen();
     const max = this.map?.getMaxZoom() ?? this.level - 1.5;
-    zoom = Math.max(this.minZoom(), Math.min(max, zoom));
+    zoom = Math.max(MIN_ZOOM, Math.min(max, zoom));
+    if (zoom < FLAT_ZOOM) {
+      const lng = ((((lngLat.lng + 180) % 360) + 360) % 360) - 180;
+      return { center: new LngLat(lng, Math.max(-MAX_LAT, Math.min(MAX_LAT, lngLat.lat))), zoom };
+    }
+    const { w, h } = this.screen();
     const size = 512 * 2 ** zoom;
     let [x, y] = toWorldPx(lngLat.lng, lngLat.lat, size);
     // The center is drawn mid-way between the map's padding (see fitArea), not mid screen.
     const pad = this.padding();
     const cx = pad.left + (w - pad.left - pad.right) / 2;
     const cy = pad.top + (h - pad.top - pad.bottom) / 2;
-    // Smaller than the screen: anywhere on it; bigger: no gap at its edges.
-    const keep = (v: number, before: number, after: number) => {
-      const a = before, b = size - after;
-      return Math.max(Math.min(a, b), Math.min(Math.max(a, b), v));
-    };
+    const keep = (v: number, before: number, after: number) => Math.max(before, Math.min(size - after, v));
     x = keep(x, cx, w - cx);
     y = keep(y, cy, h - cy);
     return { center: new LngLat(...fromWorldPx(x, y, size)), zoom };
@@ -326,12 +333,6 @@ export class CanvasMap {
 
   private screen() {
     return { w: this.container.clientWidth || 512, h: this.container.clientHeight || 512 };
-  }
-
-  /** As far out as the map goes: the whole world at a third of the screen's short side. */
-  private minZoom() {
-    const { w, h } = this.screen();
-    return Math.max(-2, Math.log2(Math.min(w, h) / 512) - 1.5);
   }
 
   /** The part of the screen the leaderboard panel and the bars leave free. */
@@ -562,6 +563,8 @@ export class CanvasMap {
     const b = this.map.getBounds();
     const nw = lngLatToCell(b.getWest(), b.getNorth(), this.level);
     const se = lngLatToCell(b.getEast(), b.getSouth(), this.level);
+    // A globe turned to show the antimeridian: all the way round.
+    if (b.getWest() < -180 || b.getEast() > 180 || b.getWest() > b.getEast()) [nw.x, se.x] = [0, max];
     const a = this.heatArea;
     if (!force && a && a.level === level && clamp(nw.x) >= a.x0 && clamp(nw.y) >= a.y0 && clamp(se.x) <= a.x1 && clamp(se.y) <= a.y1) {
       return;
@@ -1012,8 +1015,8 @@ export class CanvasMap {
 
   /**
    * Fits an area into the part of the screen the leaderboard panel leaves free. The map keeps that
-   * padding (its center drawn mid free area) until unpad: MapLibre never lets the center past the
-   * world's edge, so on a phone the whole world could not otherwise sit above the panel.
+   * padding (its center drawn mid free area) until unpad, so the globe on the world tab can sit
+   * wholly above the panel on a phone.
    */
   fitArea([w, s, e, n]: [number, number, number, number], maxZoom: number) {
     if (!this.ready) return;
@@ -1023,29 +1026,50 @@ export class CanvasMap {
   /** The view before the world tab zoomed out, to go back to (until you move the map yourself). */
   private beforeWorld: { center: [number, number]; zoom: number; padding: Pad } | null = null;
 
-  /** Shows the whole world in the part of the screen the leaderboard panel leaves free. */
-  fitWorld() {
+  /**
+   * Zooms out to the whole globe, turned toward `toward` (where you are), in the part of the screen
+   * the leaderboard panel leaves free.
+   */
+  fitWorld(toward: [number, number] | null) {
     if (!this.ready) return;
     this.beforeWorld ??= { center: this.map.getCenter().toArray(), zoom: this.map.getZoom(), padding: this.padding() };
+    const [lng, lat] = toward ?? this.map.getCenter().toArray();
     const { w, h } = this.screen();
     const padding = this.panelPadding();
     const free = Math.min(w - padding.left - padding.right, h - padding.top - padding.bottom);
-    const zoom = Math.max(this.minZoom(), Math.log2(Math.max(1, free) / 512));
-    this.map.flyTo({ center: [0, 0], zoom, bearing: 0, padding, duration: 900, essential: true });
+    // Seen from the camera, `c` px from the globe's near side, a globe of radius R looks only
+    // r = c·R / √(c² + 2cR) wide: so R for the r that fills the free part.
+    const r = Math.max(30, free * 0.47);
+    const c = (0.5 * h) / Math.tan((this.map.getVerticalFieldOfView() * Math.PI) / 360);
+    const radius = (r * r + r * Math.sqrt(r * r + c * c)) / c;
+    // MapLibre's globe is 512·2^zoom / (π·cos lat) px across, lat being the latitude in the middle.
+    const cos = Math.cos((Math.min(85, Math.abs(lat)) * Math.PI) / 180);
+    const zoom = Math.max(MIN_ZOOM, Math.log2((2 * radius * Math.PI * cos) / 512));
+    this.map.flyTo({ center: [lng, lat], zoom, bearing: 0, padding, duration: 1200, essential: true });
   }
 
   /**
-   * Leaving the world tab: flies back to the view from before it, keeping the panel's room if the
-   * panel is still open. False if there is none to go back to (you moved the map yourself).
+   * Leaving the world tab: flies back to the view from before it (without the panel's room once the
+   * panel is closed). False if there is none to go back to (you moved the map yourself).
    */
   leaveWorld(panelOpen: boolean) {
     const back = this.beforeWorld;
     this.beforeWorld = null;
     if (!this.ready || !back) return false;
-    const center = panelOpen ? back.center : this.unpadded(back.center, back.zoom, back.padding);
+    let { center, padding } = back;
+    if (!panelOpen && back.zoom >= FLAT_ZOOM) {
+      // The same view without the panel's room: centered on what was mid screen.
+      const { w, h } = this.screen();
+      const size = 512 * 2 ** back.zoom;
+      const [x, y] = toWorldPx(center[0], center[1], size);
+      const p = back.padding;
+      center = fromWorldPx(x + w / 2 - (p.left + (w - p.left - p.right) / 2), y + h / 2 - (p.top + (h - p.top - p.bottom) / 2), size);
+    }
+    // (Zoomed out to the globe, the view just comes back to the middle of the screen.)
+    if (!panelOpen) padding = NO_PAD;
     const [lng, lat] = center;
     if (back.zoom - this.map.getZoom() > 1.5) this.prepareFlyIn(lngLatToCell(lng, lat, this.level));
-    this.map.flyTo({ center, zoom: back.zoom, padding: panelOpen ? back.padding : NO_PAD, duration: 1100, essential: true });
+    this.map.flyTo({ center, zoom: back.zoom, padding, duration: 1200, essential: true });
     return true;
   }
 
@@ -1054,23 +1078,14 @@ export class CanvasMap {
     if (!this.ready) return;
     const p = this.padding();
     if (!p.top && !p.bottom && !p.left && !p.right) return;
-    const center = this.unpadded(this.map.getCenter().toArray(), this.map.getZoom(), p);
-    this.map.easeTo({ center, padding: NO_PAD, duration: 450 });
-  }
-
-  /**
-   * The center that shows a view without padding: the place mid screen. Past the world's edge (a
-   * small world on a phone), the world's middle instead, as the center can't go there.
-   */
-  private unpadded([lng, lat]: [number, number], zoom: number, p: Pad): [number, number] {
     const { w, h } = this.screen();
-    const size = 512 * 2 ** zoom;
-    const [cx, cy] = toWorldPx(lng, lat, size);
-    let x = cx + w / 2 - (p.left + (w - p.left - p.right) / 2);
-    let y = cy + h / 2 - (p.top + (h - p.top - p.bottom) / 2);
-    if (x < 0 || x > size) x = size / 2;
-    if (y < 0 || y > size) y = size / 2;
-    return fromWorldPx(x, y, size);
+    const mid = this.map.unproject([w / 2, h / 2]);
+    const back = this.map.project(mid);
+    // The middle of the screen is on the map: center it there, which keeps the view (all but a
+    // few pixels of perspective on the globe). Off the globe (the world tab on a phone), the globe
+    // slides to the middle instead.
+    if (Math.hypot(back.x - w / 2, back.y - h / 2) < 2) this.map.jumpTo({ center: mid, padding: NO_PAD });
+    else this.map.easeTo({ padding: NO_PAD, duration: 450 });
   }
 
   private worldTint: string | null = null;

@@ -684,7 +684,7 @@ export function App() {
     const m = cm.current;
     if (worldOpen) {
       setFollow(false);
-      m?.fitWorld();
+      m?.fitWorld(hereLngLat());
     } else if (!(wasWorld.current && m?.leaveWorld(boardOpen)) && !boardOpen) {
       // The panel's gone: the map's center back mid screen (see CanvasMap.fitArea).
       m?.unpad();

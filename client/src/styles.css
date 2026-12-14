@@ -27,7 +27,8 @@ button:disabled { cursor: default; }
 .center { text-align: center; }
 
 .app { position: fixed; inset: 0; }
-.map { position: absolute; inset: 0; }
+/* Space around the globe when zoomed out (zoomed in, the flat map covers it all). */
+.map { position: absolute; inset: 0; background: radial-gradient(ellipse at 50% 42%, #2a3350 0%, #161b2a 62%, #0e111a 100%); }
 .maplibregl-ctrl-attrib { font-size: 11px; }
 .maplibregl-ctrl-bottom-right { bottom: calc(118px + var(--safe-b)); }
 
@@ -370,7 +371,8 @@ button:disabled { cursor: default; }
 .modal { position: relative; }
 .modal-close { position: absolute; top: 12px; right: 12px; }
 .modal-browse { margin: -6px 0 0; }
-.join-btn { background: var(--ink); color: #fff; }
+/* A faint edge keeps it apart from the dark space around the globe. */
+.join-btn { background: var(--ink); color: #fff; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.22), var(--shadow); }
 .join-btn:hover { background: #333; }
 .guest-bar {
   pointer-events: auto; width: min(560px, 100%); display: flex; align-items: center; gap: 12px;

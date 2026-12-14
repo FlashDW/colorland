@@ -3,8 +3,10 @@
  * bright edge and sparkles, then flashes once as it settles (and "+N" rises for whoever closed it).
  * Drawn on a canvas over the map; the map's own pixels take over when it is done.
  *
- * The map never rotates or tilts, so grid → screen is a scale and a shift: every frame, one cell is
- * projected and the rest follows, which keeps the flood exactly on its pixels while the map moves.
+ * The map never rotates or tilts, so near a shape grid → screen is a scale and a shift: every frame,
+ * a cell in the middle of the shape and two beside it are projected and the rest follows, which
+ * keeps the flood on its pixels while the map moves (on the globe, too, where the scales across and
+ * down differ toward its edge). On the far side of the globe nothing is drawn.
  */
 import type { Map as MLMap } from 'maplibre-gl';
 import { gridToLngLat } from '../../shared/grid';
@@ -147,12 +149,33 @@ export class FillFx {
     this.kick();
   };
 
-  /** Grid → screen (CSS px), anchored at a cell near the shape for precision. */
+  /**
+   * Grid → screen (CSS px) around a cell (anchored there for precision); `s` is the larger of the
+   * two scales (px a cell), and `hidden` says the cell is on the far side of the globe.
+   */
   private projection(ax: number, ay: number) {
-    const a = this.map.project(gridToLngLat(ax, ay, this.level));
-    const b = this.map.project(gridToLngLat(ax + 1024, ay, this.level));
-    const s = (b.x - a.x) / 1024;
-    return { x: (gx: number) => a.x + (gx - ax) * s, y: (gy: number) => a.y + (gy - ay) * s, s };
+    const at = gridToLngLat(ax, ay, this.level);
+    const a = this.map.project(at);
+    // Cells about 50 px away (a whole number of them, at least one), toward the inside of the world.
+    const zoom = this.map.getZoom();
+    const max = 2 ** this.level - 1;
+    const k = Math.max(1, Math.min(2 ** (this.level - 3), 2 ** Math.round(Math.log2((50 * 2 ** this.level) / (512 * 2 ** zoom)))));
+    const dx = ax + k <= max ? k : -k, dy = ay + k <= max ? k : -k;
+    const b = this.map.project(gridToLngLat(ax + dx, ay, this.level));
+    const c = this.map.project(gridToLngLat(ax, ay + dy, this.level));
+    const sx = (b.x - a.x) / dx, sy = (c.y - a.y) / dy;
+    // Seen from the front, the place on screen there is the cell itself; behind the globe it is
+    // whatever is in front of it.
+    const back = this.map.unproject(a);
+    const off = Math.hypot((back.lng - at[0]) * Math.cos((at[1] * Math.PI) / 180), back.lat - at[1]);
+    const perPx = 360 / (512 * 2 ** zoom);
+    const hidden = !(off <= 2 * perPx) || !(sx > 0 && sy > 0);
+    return { x: (gx: number) => a.x + (gx - ax) * sx, y: (gy: number) => a.y + (gy - ay) * sy, s: Math.max(sx, sy), hidden };
+  }
+
+  /** The projection around a shape's middle. */
+  private around(s: Shape) {
+    return this.projection(Math.floor(s.mid[0]), Math.floor(s.mid[1]));
   }
 
   /**
@@ -163,10 +186,10 @@ export class FillFx {
   play(region: FxRegion, label?: string, waitMax = 0): { ms: number; handle: FxHandle } | null {
     const shape = toShape(region);
     if (!shape) return null;
-    const p = this.projection(shape.x0, shape.y0);
+    const p = this.around(shape);
     const w = this.canvas.width / this.dpr, h = this.canvas.height / this.dpr;
     const left = p.x(shape.x0), right = p.x(shape.x1), top = p.y(shape.y0), bottom = p.y(shape.y1);
-    if (right < 0 || left > w || bottom < 0 || top > h || Math.max(right - left, bottom - top) < 3) return null;
+    if (p.hidden || right < 0 || left > w || bottom < 0 || top > h || Math.max(right - left, bottom - top) < 3) return null;
     const ms = Math.round(Math.max(550, Math.min(1400, 380 + 1.1 * shape.reach * p.s)));
     const effect: Effect = { shape, start: performance.now(), ms, label, waitMax, drawnAt: null };
     this.effects.push(effect);
@@ -245,7 +268,8 @@ export class FillFx {
   private drawShape(s: Shape, t: number, ms: number, fadeAt: number) {
     if (t < 0 || t >= fadeAt + FX_FADE) return;
     const g = this.g;
-    const p = this.projection(s.x0, s.y0);
+    const p = this.around(s);
+    if (p.hidden) return;
     const path = this.path(s, p);
     if (!path) return;
     const ox = p.x(s.origin[0]), oy = p.y(s.origin[1]);
@@ -302,7 +326,8 @@ export class FillFx {
   /** Sparkles along the flood's edge, inside the shape, drifting outward. */
   private spawn(s: Shape, progress: number, now: number) {
     if (this.sparks.length >= MAX_SPARKS) return;
-    const p = this.projection(s.x0, s.y0);
+    const p = this.around(s);
+    if (p.hidden) return;
     const r = s.reach * ease(progress);
     const [ox, oy] = s.origin;
     const tries = Math.min(10, 2 + Math.ceil((r * p.s) / 80));
@@ -322,6 +347,7 @@ export class FillFx {
     const anchor = this.sparks[0];
     const p = this.projection(Math.floor(anchor.x), Math.floor(anchor.y));
     this.sparks = this.sparks.filter((k) => now - k.born < k.life);
+    if (p.hidden) return;
     for (const k of this.sparks) {
       const age = now - k.born;
       const fade = (1 - age / k.life) ** 1.5;
@@ -344,7 +370,8 @@ export class FillFx {
   private drawLabel(s: Shape, text: string, t: number) {
     if (t < 0 || t >= LABEL_MS) return;
     const g = this.g;
-    const p = this.projection(s.x0, s.y0);
+    const p = this.around(s);
+    if (p.hidden) return;
     const x = p.x(s.mid[0]), y = p.y(s.mid[1]) - 8 - 34 * ease(t / LABEL_MS);
     const alpha = t < 140 ? t / 140 : t > LABEL_MS - 500 ? (LABEL_MS - t) / 500 : 1;
     const scale = t < 200 ? 0.7 + 0.3 * ease(t / 200) : 1;

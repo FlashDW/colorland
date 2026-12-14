@@ -54,7 +54,8 @@ your level on your profile. The list, XP and levels are in `shared/levels.ts`.
 
 The refresh button at the bottom right asks your device for a fresh location, and the target button
 takes the map back to you (and, while drawing, makes it follow you again after you've moved it).
-Zoomed out, a heat map shows where people have been drawing.
+Zoomed out, the map is a globe you can spin (places at their true size), which flattens into the
+usual flat map as you zoom in to a city, and a heat map shows where people have been drawing.
 
 Leaderboards rank the pixels each player holds right now, for your **neighbourhood**, **city**,
 **country** and the **world**, over the past **day**, **week**, **month** or **year** (pixels you
@@ -64,9 +65,9 @@ township is used, and where OpenStreetMap has neither, the area within about 13 
 OpenStreetMap too, and country borders from [Natural Earth](https://www.naturalearthdata.com/)
 (public domain). While the leaderboard is open, the map shows the borders of every neighbourhood,
 city or country (whichever tab is open), each filled with the color of the team holding the most
-pixels there: tap one to see its leaderboard. The **World** tab zooms out to the whole planet,
-tinted the color of the team holding the most pixels; leaving it flies back to where you were (you
-can also zoom out that far yourself). Neighbourhood borders come from a free, shared map
+pixels there: tap one to see its leaderboard. The **World** tab zooms out to the globe, turned
+toward where you are and tinted the color of the team holding the most pixels; leaving it flies
+back to where you were. Neighbourhood borders come from a free, shared map
 server, so the first look at a brand-new place can take a minute or two (the panel says when it is
 still loading); the server looks them up ahead of time wherever players have been or drawn, and
 after that they are kept and appear at once. The **time-lapse** button replays how the area on
@@ -257,7 +258,9 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
 - **Countries** (`shared/countries.json`): Natural Earth 1:50m country borders, simplified, built
   with `node scripts/build-countries.mjs ne_50m_admin_0_countries.geojson`. The client draws them;
   the server only sends each country's team counts.
-- **Map** (`client/src/canvasMap.ts`): MapLibre GL with the free OpenFreeMap Positron style (no API key).
+- **Map** (`client/src/canvasMap.ts`): MapLibre GL with the free OpenFreeMap Positron style (no API key),
+  in MapLibre's `globe` projection (a globe zoomed out, the flat web-mercator map from zoom 12; the
+  pixel grid is the same either way).
   Zoomed out, the map comes from server-rendered PNG tiles (one tile pixel = one cell at z13,
   nearest-neighbour overzoom; an edit re-renders only the tiles that contain it). Zoomed in, the client loads 256×256-cell chunks for the viewport only,
   subscribes to them over Socket.IO and renders live vector pixels, joining cells of one team into
