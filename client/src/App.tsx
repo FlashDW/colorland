@@ -30,12 +30,13 @@ import { planReplay, type ReplayPlan } from '../../shared/replay';
 import { celebrationText } from './Levels';
 import { IconAlert, IconBoard, IconClose, IconLocate, IconPause, IconPlay, IconRefresh, IconReplay, IconStop, IconWalk, Logo } from './icons';
 import { Onboarding } from './Onboarding';
+import { confirmEmailOnce, ResetPassword, takeEmailLink } from './EmailLinks';
 import { Tutorial, type SavedView } from './Tutorial';
 import { LeaderboardPanel, ProfilePanel, TeamScore, type BoardState } from './Panels';
 import { useLocation, type GeoState } from './useLocation';
 import { askForCompass, useHeading } from './useHeading';
 import { LocationHelp } from './LocationHelp';
-import { clearTrip, holdFix, lateFixes, loadTrip, RESUME_MAX_MS, saveTrip, type Fix, type SavedTrip, type Walk } from './trip';
+import { clearTrip, extendTrail, holdFix, lateFixes, loadTrip, RESUME_MAX_MS, saveTrip, type Fix, type SavedTrip, type Walk } from './trip';
 
 type Panel = null | { kind: 'leaderboard' } | { kind: 'profile'; username: string } | { kind: 'location' };
 type Toast = { id: number; text: string; tone: 'ok' | 'info' | 'error' };
@@ -44,6 +45,8 @@ type Celebration = { id: number; title: string; text: string };
 /** A time-lapse playing: `pos` is how far into it (ms; see shared/replay.ts). */
 type Replay = { plan: ReplayPlan; truncated: boolean; pos: number; playing: boolean };
 const NO_WALK: Walk = { painted: 0, meters: 0, loops: 0 };
+/** A link from one of the game's emails that opened this page (taken out of the address). */
+const EMAIL_LINK = takeEmailLink();
 
 const SIM_KEY = 'colorland.sim';
 const SCOPE_KEY = 'colorland.scope';
@@ -134,6 +137,8 @@ export function App() {
     sessionStorage.setItem(BROWSING_KEY, '1');
   }, []);
   const [me, setMe] = useState<PlayerStats | null>(null);
+  /** A password reset link this page was opened with, until it's used or put away. */
+  const [resetLink, setResetLink] = useState(EMAIL_LINK?.kind === 'reset' ? EMAIL_LINK.link : null);
   const [world, setWorld] = useState<Leaderboard | null>(null);
   const [board, setBoard] = useState<{ key: string; board: Leaderboard } | null>(null);
   /** An area picked on the map (its board shows instead of the one for where you are). */
@@ -163,6 +168,13 @@ export function App() {
   const trip = useRef(resumable?.trip ?? 0);
   const held = useRef<Fix[]>(resumable?.held ?? []);
   const lastSent = useRef<Fix | null>(resumable?.last ?? null);
+  /** The trail being drawn since the last loop closed, highlighted on the map (see extendTrail). */
+  const trail = useRef<number[][]>([]);
+  const [trailVersion, setTrailVersion] = useState(0);
+  const setTrail = (t: number[][]) => {
+    trail.current = t;
+    setTrailVersion((v) => v + 1);
+  };
   /** Set when you come back to Colorland after it was in the background while drawing. */
   const [paused, setPaused] = useState<{ id: number; seconds: number } | null>(null);
   /** Why the last move drew nothing (location too rough), while drawing. */
@@ -275,6 +287,20 @@ export function App() {
     });
   }, [token]);
 
+  // A link to confirm an email: it works whoever is logged in here (or nobody). The account's new
+  // email comes over the socket if it's this one.
+  useEffect(() => {
+    if (EMAIL_LINK?.kind !== 'confirm') return;
+    let gone = false;
+    confirmEmailOnce(EMAIL_LINK.link).then(
+      (r) => !gone && say(`Email confirmed: ${r.email}`, 'ok'),
+      (e: Error) => !gone && say(e.message, 'error'),
+    );
+    return () => {
+      gone = true;
+    };
+  }, [say]);
+
   useEffect(() => localStorage.setItem(SCOPE_KEY, scope), [scope]);
   useEffect(() => localStorage.setItem(PERIOD_KEY, period), [period]);
 
@@ -335,7 +361,7 @@ export function App() {
       if (ev.mine && !document.hidden) navigator.vibrate?.([18, 40, 28]);
     });
     s.on('fillDone', ({ id }: { id: number }) => cm.current?.fillDone(id));
-    s.on('me', (m: PlayerStats) => setMe((prev) => ({ ...m, hasPassword: m.hasPassword ?? prev?.hasPassword })));
+    s.on('me', (m: PlayerStats) => setMe((prev) => ({ ...m, account: m.account ?? prev?.account })));
     s.on('leaderboard', (l: Leaderboard) => setWorld(l));
     s.on('overview', () => cm.current?.refreshOverview());
     s.on('loopFilled', ({ filled }: { filled: number }) => {
@@ -353,7 +379,7 @@ export function App() {
   /** Saves the trip in progress on this device, so it can carry on after a reload (see trip.ts). */
   const persistTrip = useCallback(() => {
     const { me, drawing, walk } = live.current;
-    if (drawing && me) saveTrip({ user: me.username, at: Date.now(), trip: trip.current, walk, held: held.current, last: lastSent.current });
+    if (drawing && me) saveTrip({ user: me.username, at: Date.now(), trip: trip.current, walk, held: held.current, last: lastSent.current, trail: trail.current });
   }, []);
 
   // Report our position to the server. While drawing is on, it colors the trail from the last one.
@@ -407,6 +433,7 @@ export function App() {
   /** Adds what a fix drew to this trip, and says so when it closed a loop. */
   const countDrawn = (drawn: DrawnStep, now: boolean) => {
     const { painted, meters, loops = 0, filled = 0, filling = 0 } = drawn;
+    if (live.current.drawing) setTrail(extendTrail(trail.current, drawn));
     // (A big loop counts once it is filled in: see 'loopFilled'.)
     const smallLoops = filled ? loops - (filling ? 1 : 0) : 0;
     if (painted || meters) setWalk((w) => ({ painted: w.painted + painted, meters: w.meters + meters, loops: w.loops + smallLoops }));
@@ -518,6 +545,11 @@ export function App() {
     );
   }, [geoKey, me?.team, drawing, heading, token, !!replay, config, tour]);
 
+  // The trail you are drawing, highlighted (not during a time-lapse or the tour, which use the map).
+  useEffect(() => {
+    cm.current?.setTrail(drawing && !replay && !tour ? trail.current : null);
+  }, [trailVersion, drawing, !!replay, tour, config]);
+
   // While drawing, the map keeps you in the middle.
   useEffect(() => {
     if (drawing && follow && geo.status === 'ok' && !replay && !tour) cm.current?.follow(geo.lng, geo.lat);
@@ -615,6 +647,7 @@ export function App() {
       held.current = [];
       lastSent.current = null;
     }
+    setTrail(resume?.trail ?? []);
     setResumable(null);
     setDrawing(true);
     // (Carrying on, what was held back and drawn in on opening the page counts too.)
@@ -644,6 +677,7 @@ export function App() {
     setNote('');
     setPaused(null);
     clearTrip();
+    setTrail([]);
     socket.current?.emit('draw', { on: false });
     say(
       walk.painted || walk.meters
@@ -985,7 +1019,9 @@ export function App() {
                 <span className={`me-avatar ${me.team}`}>{me.username[0].toUpperCase()}</span>
                 <span className="me-level" title={`Level ${me.level}`} aria-label={`Level ${me.level}`}>{me.level}</span>
               </span>
-              {me.hasPassword === false && <span className="nudge-dot" title="Set a password to play on your other devices" />}
+              {me.account && !me.account.hasPassword && !me.account.logins.length && (
+                <span className="nudge-dot" title="Set a password to play on your other devices" />
+              )}
               <span className="me-name hide-md">{me.username}</span>
               <span className="me-count" title="Pixels you hold">{me.owned.toLocaleString()}</span>
             </button>
@@ -1241,7 +1277,8 @@ export function App() {
           players={world?.players}
           onClose={() => setPanel(null)}
           onSignOut={signOut}
-          onPasswordSet={() => setMe((m) => m && { ...m, hasPassword: true })}
+          signIn={config?.signIn ?? null}
+          onAccount={(account) => setMe((m) => m && { ...m, account })}
           onTutorial={() => me && startTour(me.team)}
         />
       )}
@@ -1260,10 +1297,26 @@ export function App() {
         />
       )}
 
-      {!token && config && join && (
+      {resetLink && (
+        <ResetPassword
+          link={resetLink}
+          onClose={() => setResetLink(null)}
+          onDone={(r) => {
+            if (token) signOut(); // this device's session ended with the reset, or was someone else's
+            setResetLink(null);
+            setToken(r.token);
+            setTok(r.token);
+            setJoin(null);
+            say(`Password changed. You're logged in as ${r.username}.`, 'ok');
+          }}
+        />
+      )}
+
+      {!token && config && join && !resetLink && (
         <Onboarding
           key={join}
           initialMode={join}
+          signIn={config.signIn}
           onClose={closeJoin}
           onDone={(r, created) => {
             setToken(r.token);

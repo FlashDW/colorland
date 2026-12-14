@@ -15,6 +15,7 @@ import {
   teamOfCode,
   type EditTuple,
   type LeaderboardEntry,
+  type LoginProvider,
   type PixelDTO,
   type PlayerStats,
   type Team,
@@ -44,6 +45,9 @@ export interface Player {
   username: string;
   team: Team;
 }
+
+export type { LoginProvider };
+export type EmailLinkKind = 'confirm' | 'reset';
 
 export interface StoredHood {
   id: string;
@@ -208,10 +212,38 @@ const SCHEMA = `
     key   TEXT PRIMARY KEY,
     value INTEGER NOT NULL
   ) WITHOUT ROWID;
+  -- A player's email address, once they have confirmed it (by a link sent to it): for logging in
+  -- with it and resetting a forgotten password.
+  CREATE TABLE IF NOT EXISTS emails (
+    player_id    INTEGER PRIMARY KEY REFERENCES players(id),
+    email        TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    confirmed_at INTEGER NOT NULL
+  );
+  -- Signing in with Google or Apple: which account each of their accounts opens ('subject': the
+  -- provider's id for it).
+  CREATE TABLE IF NOT EXISTS logins (
+    provider   TEXT NOT NULL CHECK (provider IN ('google', 'apple')),
+    subject    TEXT NOT NULL,
+    player_id  INTEGER NOT NULL REFERENCES players(id),
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (provider, subject)
+  ) WITHOUT ROWID;
+  -- Links sent by email, to confirm an address or reset a password. 'token' holds the SHA-256 of the
+  -- link's secret, never the secret; each works once, until 'expires_at'.
+  CREATE TABLE IF NOT EXISTS email_links (
+    token      TEXT PRIMARY KEY,
+    player_id  INTEGER NOT NULL REFERENCES players(id),
+    kind       TEXT NOT NULL CHECK (kind IN ('confirm', 'reset')),
+    email      TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+  ) WITHOUT ROWID;
 `;
 
 const INDEXES = `
   CREATE INDEX IF NOT EXISTS sessions_player ON sessions (player_id);
+  CREATE INDEX IF NOT EXISTS logins_player ON logins (player_id);
+  CREATE INDEX IF NOT EXISTS email_links_player ON email_links (player_id, kind);
   CREATE INDEX IF NOT EXISTS ownership_rank ON ownership (owned DESC);
   CREATE INDEX IF NOT EXISTS hoods_bbox ON neighbourhoods (west, east, south, north);
   CREATE INDEX IF NOT EXISTS held_hour ON held (hour);
@@ -313,6 +345,23 @@ export class Store {
       teamSizes: p('SELECT team, COUNT(*) AS n FROM players GROUP BY team'),
       playerByName: p('SELECT id, username, team FROM players WHERE username = ?'),
       playerById: p('SELECT id, username, team FROM players WHERE id = ?'),
+      emailOf: p('SELECT email FROM emails WHERE player_id = ?'),
+      playerByEmail: p('SELECT pl.id, pl.username, pl.team FROM emails e JOIN players pl ON pl.id = e.player_id WHERE e.email = ?'),
+      setEmail: p(`INSERT INTO emails (player_id, email, confirmed_at) VALUES (?, ?, ?)
+                   ON CONFLICT (player_id) DO UPDATE SET email = excluded.email, confirmed_at = excluded.confirmed_at`),
+      removeEmail: p('DELETE FROM emails WHERE player_id = ?'),
+      loginsOf: p('SELECT provider FROM logins WHERE player_id = ? ORDER BY provider'),
+      playerByLogin: p('SELECT pl.id, pl.username, pl.team FROM logins l JOIN players pl ON pl.id = l.player_id WHERE l.provider = ? AND l.subject = ?'),
+      addLogin: p('INSERT INTO logins (provider, subject, player_id, created_at) VALUES (?, ?, ?, ?)'),
+      removeLogin: p('DELETE FROM logins WHERE player_id = ? AND provider = ?'),
+      addLink: p('INSERT INTO email_links (token, player_id, kind, email, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)'),
+      dropLinks: p('DELETE FROM email_links WHERE player_id = ? AND kind = ?'),
+      dropOldLinks: p('DELETE FROM email_links WHERE expires_at < ?'),
+      link: p('SELECT player_id, kind, email, expires_at FROM email_links WHERE token = ?'),
+      dropLink: p('DELETE FROM email_links WHERE token = ?'),
+      pendingEmail: p(`SELECT email FROM email_links WHERE player_id = ? AND kind = 'confirm' AND expires_at > ?
+                       ORDER BY created_at DESC LIMIT 1`),
+      deleteAllSessions: p('DELETE FROM sessions WHERE player_id = ?'),
       owned: p('SELECT owned FROM ownership WHERE player_id = ?'),
       rank: p('SELECT COUNT(*) + 1 AS r FROM ownership WHERE owned > ?'),
       top: p(`SELECT pl.username, pl.team, o.owned AS value FROM ownership o JOIN players pl ON pl.id = o.player_id
@@ -606,8 +655,11 @@ export class Store {
     return smallest[Math.floor(Math.random() * smallest.length)];
   }
 
-  /** Creates a player (with an already-hashed password) on the smallest team, and a session for this device. */
-  createPlayer(username: string, passwordHash: string): Player & { token: string } {
+  /**
+   * Creates a player on the smallest team (with an already-hashed password, or none for one who
+   * signs in with Google or Apple), and a session for this device.
+   */
+  createPlayer(username: string, passwordHash: string | null): Player & { token: string } {
     const team = this.smallestTeam();
     const res = this.q.insertPlayer.run(username, passwordHash, team, Date.now());
     const id = Number(res.lastInsertRowid);
@@ -666,6 +718,94 @@ export class Store {
 
   playerByName(username: string): Player | undefined {
     return this.q.playerByName.get(username) as Player | undefined;
+  }
+
+  playerById(id: number): Player | undefined {
+    return this.q.playerById.get(id) as Player | undefined;
+  }
+
+  /** Signs out every device of this player. */
+  deleteAllSessions(playerId: number) {
+    this.q.deleteAllSessions.run(playerId);
+  }
+
+  // ---------- email and other sign-ins ----------
+  /** The player's confirmed email address, if any. */
+  emailOf(playerId: number): string | null {
+    return (this.q.emailOf.get(playerId) as { email: string } | undefined)?.email ?? null;
+  }
+
+  /** The player with this confirmed email address (any letter case). */
+  playerByEmail(email: string): Player | undefined {
+    return this.q.playerByEmail.get(email) as Player | undefined;
+  }
+
+  /** Sets the player's confirmed email (false if another player has it). */
+  setEmail(playerId: number, email: string): boolean {
+    const owner = this.playerByEmail(email);
+    if (owner && owner.id !== playerId) return false;
+    this.q.setEmail.run(playerId, email, Date.now());
+    return true;
+  }
+
+  removeEmail(playerId: number) {
+    this.q.removeEmail.run(playerId);
+    this.q.dropLinks.run(playerId, 'confirm');
+  }
+
+  /** Which of Google and Apple the player can sign in with. */
+  loginsOf(playerId: number): LoginProvider[] {
+    return (this.q.loginsOf.all(playerId) as { provider: LoginProvider }[]).map((r) => r.provider);
+  }
+
+  /** The player a Google or Apple account opens. */
+  playerByLogin(provider: LoginProvider, subject: string): Player | undefined {
+    return this.q.playerByLogin.get(provider, subject) as Player | undefined;
+  }
+
+  /** Lets a Google or Apple account open this player's account (false if it opens another one). */
+  addLogin(provider: LoginProvider, subject: string, playerId: number): boolean {
+    const owner = this.playerByLogin(provider, subject);
+    if (owner) return owner.id === playerId;
+    this.q.addLogin.run(provider, subject, playerId, Date.now());
+    return true;
+  }
+
+  removeLogin(playerId: number, provider: LoginProvider) {
+    this.q.removeLogin.run(playerId, provider);
+  }
+
+  /**
+   * A new link to send by email (its secret: only the hash is stored), replacing the player's
+   * earlier ones of this kind. Expired links are tidied away meanwhile.
+   */
+  createEmailLink(playerId: number, kind: EmailLinkKind, email: string, ttlMs: number): string {
+    const now = Date.now();
+    const token = newToken();
+    this.q.dropOldLinks.run(now);
+    this.q.dropLinks.run(playerId, kind);
+    this.q.addLink.run(hashToken(token), playerId, kind, email, now, now + ttlMs);
+    return token;
+  }
+
+  /** Uses up a link sent by email: whose it is and for which address (null: unknown, used or expired). */
+  useEmailLink(token: string, kind: EmailLinkKind): { playerId: number; email: string } | null {
+    if (!token) return null;
+    const hash = hashToken(token);
+    const row = this.q.link.get(hash) as { player_id: number; kind: EmailLinkKind; email: string; expires_at: number } | undefined;
+    if (!row || row.kind !== kind) return null;
+    this.q.dropLink.run(hash);
+    return row.expires_at > Date.now() ? { playerId: row.player_id, email: row.email } : null;
+  }
+
+  /** An address the player has been sent a confirmation link for, not yet confirmed. */
+  pendingEmail(playerId: number): string | null {
+    return (this.q.pendingEmail.get(playerId, Date.now()) as { email: string } | undefined)?.email ?? null;
+  }
+
+  /** Forgets the player's unconfirmed address. */
+  cancelPendingEmail(playerId: number) {
+    this.q.dropLinks.run(playerId, 'confirm');
   }
 
   // ---------- stats & leaderboards ----------

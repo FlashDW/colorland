@@ -23,7 +23,9 @@ in about 5 seconds and takes about 1 MB on disk, history included. When a loop c
 color floods out across the map from where you closed it, with a glowing edge and sparkles, then
 flashes once as it settles (and "+N pixels" rises for you); everyone watching that spot sees the flood.
 
-While you draw, the map follows you and a dark beam from your dot shows which way you're facing,
+While you draw, a white line over your trail shows the part you've walked since your last loop
+closed, so you can see the ring you're making; it starts again from where you are each time a loop
+closes, and goes when you press Stop. The map follows you and a dark beam from your dot shows which way you're facing,
 from the phone's compass (there's no beam without one, e.g. on a computer). On iPhone the compass
 needs permission, asked the first time you press Start drawing or the target button. The bar at the bottom counts the pixels you have colored, the distance and the loops, and the
 screen stays on. **Keep Colorland open while you draw:** phones pause web pages that are in the
@@ -89,7 +91,16 @@ back to where you were. Neighbourhood borders come from a free, shared map
 server, so the first look at a brand-new place can take a minute or two (the panel says when it is
 still loading); the server looks them up ahead of time wherever players have been or drawn, and
 after that they are kept and appear at once. The **time-lapse** button replays how the area on
-screen was colored: trails pixel by pixel, and each filled-in loop as one flood from where it closed. Accounts have a username and password, so you can log in on several devices.
+screen was colored: trails pixel by pixel, and each filled-in loop as one flood from where it closed.
+
+**Accounts.** Make one with a username and password, or with **Continue with Google** or **Continue
+with Apple** (the first time, you pick the username other players see). Adding an email (when making
+the account, or later in your profile) lets you **reset a forgotten password**: "Forgot password?"
+on the Log in tab emails a link, good for an hour, to set a new one. You can also log in with that
+email instead of your username. Your profile's **Logging in** section shows your email, connects or
+disconnects Google and Apple, and sets or changes your password; the last way in can't be removed.
+Signing in with Google or Apple whose email is already confirmed on an account opens that account.
+Each of these needs setting up on the server first (see [Sign-in](#sign-in-email-google-apple)).
 
 **Upgrading from the two-canvas version** starts the game afresh: accounts, passwords and signed-in
 devices are kept (everyone is dealt out evenly to the four teams, at random), while all pixels, history,
@@ -178,6 +189,47 @@ The Play launchers still work for trying changes locally; they use their own sep
 Namecheap (usually $10–15 a year), then in Railway **Settings → Networking → Custom Domain**, type
 it in and add the DNS record Railway shows at your registrar. Railway sets up HTTPS by itself.
 
+### Sign-in: email, Google, Apple
+
+Usernames and passwords always work. The rest turn on when their settings are in Railway's
+**Variables** tab (the server log's `Sign-in:` line says which are on); any can be left out.
+
+**Email** (for confirming addresses and "Forgot password?"), with [Resend](https://resend.com)
+(free for 3,000 emails a month):
+
+1. Sign up at resend.com, **Domains → Add domain**, and add the DNS records it shows at your
+   registrar (a domain of your own is needed: emails can't come from `railway.app`).
+2. **API Keys → Create API key** (sending access is enough).
+3. In Railway add `RESEND_API_KEY` (the key) and `MAIL_FROM`, e.g.
+   `Colorland <hello@colorland.fun>` (an address on that domain).
+
+The links in emails go to the site's Railway address; with your own domain, also set `PUBLIC_URL`
+(e.g. `https://colorland.fun`). In development, without Resend, the links are printed in the server
+window instead of being sent.
+
+**Google** (free):
+
+1. In the [Google Cloud console](https://console.cloud.google.com), create a project and set up its
+   **OAuth consent screen** (called **Google Auth Platform** in newer consoles): an External app
+   with its name, a support email and your domain.
+2. **Credentials → Create credentials → OAuth client ID**, type **Web application**. Under
+   **Authorized JavaScript origins** add the site's address (e.g. `https://colorland.fun` and the
+   Railway one). No redirect URI is needed.
+3. In Railway add `GOOGLE_CLIENT_ID` (the client ID, ending `.apps.googleusercontent.com`).
+
+**Apple** needs a paid [Apple Developer Program](https://developer.apple.com/programs/) membership
+($99 a year):
+
+1. In **Certificates, Identifiers & Profiles → Identifiers**, make an **App ID** with **Sign in with
+   Apple** ticked, then a **Services ID** (e.g. `fun.colorland.web`). Tick **Sign in with Apple** on
+   the Services ID, **Configure**, pick the App ID, and add your domain (e.g. `colorland.fun`) and
+   the return URL `https://colorland.fun/` (the site's address with a `/` at the end; Apple doesn't
+   accept `localhost`, so try it on the real site).
+2. People who choose "Hide My Email" get an `@privaterelay.appleid.com` address; for your emails to
+   reach them, add your sending domain under **Services → Sign in with Apple for Email
+   Communication**.
+3. In Railway add `APPLE_CLIENT_ID` (the Services ID).
+
 **Other hosts:** the `Dockerfile` runs anywhere that keeps a disk (Fly.io, Render with a paid
 instance and a disk, a VPS). Point `DB_PATH` at the disk, run a single instance (the database is
 one SQLite file), and set `CLIENT_IP_HEADER` to the header your host's proxy sets to the visitor's
@@ -234,12 +286,22 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
   one team, `shared/runs.ts`), with their team only, never who drew them.
 - **Accounts**: passwords are hashed with scrypt; each device gets its own session token, stored
   only as a SHA-256 hash. Log-in and sign-up attempts are rate-limited; changing a password signs out
-  your other devices.
+  your other devices. Google and Apple sign-in happen in their own windows (Google's button and
+  Apple's JS); the ID token they give is checked on the server (`server/oauth.ts`): its RS256
+  signature against the provider's published keys (cached, refetched for a new key), issuer,
+  audience (the client ID) and expiry. An account is found by the provider's account ID; an email
+  is used only if the provider says it is verified, and links an account only when it matches that
+  account's confirmed email. A first sign-in gets a 15-minute ticket to pick a username with.
+  Emails (`server/mail.ts`, sent through Resend's HTTP API) carry single-use links, stored as
+  SHA-256 hashes: confirming an address (a day) and resetting a password (an hour, which signs out
+  every device). "Forgot password?" answers the same whether or not the account exists, and sending
+  is rate-limited per account and per IP.
 - **Launchers** (`scripts/launch.mjs`): rebuild the client only when its files changed, start or
   share the production server (`--local-tools`) on port 5173, and for phones run a Cloudflare quick
   tunnel and print its QR code.
 - **Storage** (`server/db.ts`, schema version 5): `players` (scrypt-hashed passwords, team),
-  `sessions` (one per device), `progress` and `progress_marks` (each player's counts for
+  `sessions` (one per device), `emails` (each account's confirmed address), `logins` (Google and
+  Apple account IDs), `email_links` (hashed links waiting to be opened), `progress` and `progress_marks` (each player's counts for
   achievements, and the different days and places behind two of them), the caches of neighbourhood,
   city and country lookups, and the map itself in three compact tables, all updated in the same
   transaction as each change:

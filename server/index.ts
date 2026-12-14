@@ -21,8 +21,12 @@ if (copyDatabaseOnce(LEGACY_DB_PATH, config.dbPath)) {
   console.log(`Moved the game data to ${config.dbPath} (the old copy in ${LEGACY_DB_PATH} is kept as a backup).`);
 }
 
+const { logMailer, resendMailer } = await import('./mail.js');
+// Email goes through Resend when it is set up; in development the links are written to this log.
+const mailer = config.resendApiKey && config.mailFrom ? resendMailer(config.resendApiKey, config.mailFrom) : config.isProd ? null : logMailer;
 const app = createApp({
   ...config,
+  mailer,
   hoodProvider: config.neighbourhoods ? overpassProvider() : null,
   ...(config.places && (({ place, shape }) => ({ placeProvider: place, shapeProvider: shape }))(nominatim())),
   staticDir: 'dist',
@@ -35,6 +39,15 @@ console.log(
     })`,
 );
 console.log(`Game data: ${resolve(config.dbPath)}`);
+console.log(
+  `Sign-in: email ${
+    mailer && (config.publicUrl || !config.isProd)
+      ? `on (${config.resendApiKey ? 'Resend' : 'links written to this log'})`
+      : config.resendApiKey && config.mailFrom
+        ? 'off (set PUBLIC_URL, for the links in emails)'
+        : 'off (set RESEND_API_KEY and MAIL_FROM)'
+  }, Google ${config.googleClientId ? 'on' : 'off'}, Apple ${config.appleClientId ? 'on' : 'off'}`,
+);
 const testers = config.locationTesters.map((u) => u.trim()).filter(Boolean);
 if (testers.length) console.log(`Setting the location by hand is allowed for: ${testers.join(', ')}`);
 if (onRailway && !process.env.RAILWAY_VOLUME_MOUNT_PATH && !process.env.DB_PATH) {

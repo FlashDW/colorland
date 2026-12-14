@@ -3,9 +3,11 @@ import { createServer } from 'node:http';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { Server, type Socket } from 'socket.io';
-import { Store, type Painted, type Player } from './db.js';
+import { Store, type LoginProvider, type Painted, type Player } from './db.js';
+import { IdTokens, SignInError, type Identity } from './oauth.js';
+import { confirmMail, resetMail, type Mailer } from './mail.js';
 import { TileRenderer } from './tiles.js';
-import { hashPassword, hashToken, PASSWORD_MIN, Throttle, validPassword, verifyPassword } from './auth.js';
+import { hashPassword, hashToken, newToken, PASSWORD_MIN, Throttle, validPassword, verifyPassword } from './auth.js';
 import { readFileSync } from 'node:fs';
 import { hoodOutline, Neighbourhoods, pointInRings, TILE_LEVEL as HOOD_TILE_LEVEL, type Hood, type HoodProvider } from './neighbourhoods.js';
 import { Places, PLACE_TILE_LEVEL, type PlaceProvider, type ShapeProvider } from './places.js';
@@ -40,9 +42,11 @@ import {
   type LeaderboardEntry,
   type LocationPayload,
   type LocationStatus,
+  type Account,
   type Period,
   type PlayerStats,
   type ServerConfig,
+  type SignInReply,
   type Team,
 } from '../shared/protocol.js';
 import { runsOf } from '../shared/runs.js';
@@ -93,6 +97,15 @@ export interface AppOptions {
    * Without it, every visitor would look like the proxy, and share one sign-up/log-in limit.
    */
   clientIpHeader?: string;
+  /** Sends email (confirming addresses, password resets); null or missing: email is off. */
+  mailer?: Mailer | null;
+  /** The site's address for links in emails (development: the address a request came to). */
+  publicUrl?: string;
+  /** Sign in with Google / Apple: this game's client ids (missing: off). */
+  googleClientId?: string;
+  appleClientId?: string;
+  /** Checks Google and Apple sign-ins (tests give one with their own keys). */
+  idTokens?: IdTokens;
 }
 
 /** Server-side knowledge of where a connected player is. Never sent to other players. */
@@ -105,6 +118,11 @@ interface PlayerLocation {
 }
 
 const USERNAME_RE = /^[A-Za-z0-9_\-.]{3,20}$/;
+/** A plausible email address (trimmed), or null. */
+const emailAddress = (v: string) => {
+  const e = v.trim();
+  return e.length <= 254 && /^[^\s@<>()",;:]+@[^\s@<>()",;:]+\.[^\s@<>()",;:]{2,}$/.test(e) ? e : null;
+};
 
 const isLoopback = (addr?: string) => addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
 type Headers = Record<string, string | string[] | undefined>;
@@ -328,6 +346,11 @@ export function createApp(opts: AppOptions) {
     devLocationAllowed: false,
     maxAccuracyMeters: opts.maxAccuracyMeters,
     nearbyRadius: opts.nearbyRadius,
+    signIn: {
+      email: !!opts.mailer && (!!opts.publicUrl || opts.devLocationAllowed),
+      google: opts.googleClientId ?? null,
+      apple: opts.appleClientId ?? null,
+    },
   };
   const n = 2 ** L;
   const maxChunk = n / CHUNK_SIZE;
@@ -344,6 +367,24 @@ export function createApp(opts: AppOptions) {
   const passwordByPlayer = new Throttle(10, 15 * 60_000);
   const tooMany = (res: Response, ms: number) =>
     res.status(429).json({ error: `Too many attempts. Try again in ${Math.max(1, Math.ceil(ms / 60_000))} min.` });
+  // Emails: at most a few an hour to any one account, and from any one address.
+  const mailByPlayer = new Throttle(5, 60 * 60_000);
+  const mailByIp = new Throttle(20, 60 * 60_000);
+  const mailer = opts.mailer ?? null;
+  const emailOn = publicConfig.signIn.email;
+  /** Where links in emails lead: the site's address (in development, the address the request came to). */
+  const siteUrl = (req: Request) =>
+    opts.publicUrl ?? (opts.devLocationAllowed ? String(req.headers.origin ?? `${req.protocol}://${req.headers.host}`) : null);
+  const idTokens = opts.idTokens ?? new IdTokens({ google: opts.googleClientId, apple: opts.appleClientId });
+  /** How the player can sign in (sent to them only). */
+  const accountOf = (id: number): Account => ({
+    hasPassword: store.hasPassword(id),
+    email: store.emailOf(id),
+    pendingEmail: store.pendingEmail(id),
+    logins: store.loginsOf(id),
+  });
+  /** Tells the player's open devices how they can sign in now. */
+  const accountChanged = (id: number) => io.to(`p:${id}`).emit('me', { ...ownStats(id), account: accountOf(id) });
 
   /** Ends the live connections of signed-out devices so they stop drawing immediately. */
   const disconnectSessions = (playerId: number, keep?: string) => {
@@ -381,7 +422,14 @@ export function createApp(opts: AppOptions) {
       return res.status(400).json({ error: 'Use 3–20 letters, numbers, dots, dashes or underscores.' });
     }
     if (!validPassword(password)) return res.status(400).json({ error: `Use a password of at least ${PASSWORD_MIN} characters.` });
+    // An email is optional (and only taken where email is set up): a link is sent to confirm it.
+    const rawEmail = emailOn ? String(req.body?.email ?? '').trim() : '';
+    const email = rawEmail ? emailAddress(rawEmail) : null;
+    if (rawEmail && !email) return res.status(400).json({ error: "That email address doesn't look right.", field: 'email' });
     if (store.playerByName(username)) return res.status(409).json({ error: 'That name is taken.' });
+    if (email && store.playerByEmail(email)) {
+      return res.status(409).json({ error: 'That email is already used by another account.', field: 'email' });
+    }
     // Sign-ups from the computer running the server are never limited; visitors are.
     const local = isDirectLocal(req.socket.remoteAddress, req.headers);
     const ip = clientIp(req.socket.remoteAddress, req.headers, opts.clientIpHeader);
@@ -391,6 +439,7 @@ export function createApp(opts: AppOptions) {
       const hash = await hashPassword(password);
       const p = store.createPlayer(username, hash);
       if (!local) signupByIp.record(ip);
+      if (email) await sendConfirm(req, p, email).catch(() => {});
       res.json(authResult(p, p.token));
     } catch {
       res.status(409).json({ error: 'That name is taken.' });
@@ -398,18 +447,21 @@ export function createApp(opts: AppOptions) {
   });
 
   app.post('/api/login', async (req, res) => {
+    // A username, or the account's confirmed email.
     const username = String(req.body?.username ?? '').trim();
     const password = String(req.body?.password ?? '');
+    const byEmail = username.includes('@');
     const ip = clientIp(req.socket.remoteAddress, req.headers, opts.clientIpHeader);
     const nameKey = username.toLowerCase();
     const wait = Math.max(loginByName.retryAfter(nameKey), loginByIp.retryAfter(ip));
     if (wait) return tooMany(res, wait);
-    const row = store.authRow(username);
+    const named = byEmail ? store.playerByEmail(username)?.username : username;
+    const row = named ? store.authRow(named) : undefined;
     const ok = !!row && (await verifyPassword(password, row.password_hash));
     if (!ok || !row) {
       loginByName.record(nameKey);
       loginByIp.record(ip);
-      return res.status(401).json({ error: 'Wrong username or password.' });
+      return res.status(401).json({ error: byEmail ? 'Wrong email or password.' : 'Wrong username or password.' });
     }
     loginByName.reset(nameKey);
     res.json(authResult(row, store.createSession(row.id)));
@@ -449,13 +501,237 @@ export function createApp(opts: AppOptions) {
       store.deleteOtherSessions(player.id, token);
       disconnectSessions(player.id, token);
     }
+    accountChanged(player.id);
     res.json({ ok: true, signedOutOthers: !!existing });
+  });
+
+  // ---------- email: confirming an address, and resetting a forgotten password ----------
+  /** Asks the player to confirm an address: a link to it, for a day. */
+  const sendConfirm = async (req: Request, p: Player, email: string) => {
+    const site = siteUrl(req);
+    if (!mailer || !site) throw new Error('email is off');
+    const token = store.createEmailLink(p.id, 'confirm', email, 24 * 3600_000);
+    try {
+      await mailer(confirmMail(email, p.username, `${site}/?confirm=${token}`));
+    } catch (e) {
+      console.warn(`[mail] could not send a confirmation link: ${(e as Error).message}`);
+      store.cancelPendingEmail(p.id);
+      throw e;
+    }
+  };
+
+  /** Add or change your email (a link to confirm it is sent), or remove it (email: null). */
+  app.post('/api/email', async (req, res) => {
+    const player = playerOf(req);
+    if (!player) return res.status(401).json({ error: 'Unknown player' });
+    if (req.body?.email === null || req.body?.email === '') {
+      store.removeEmail(player.id);
+      accountChanged(player.id);
+      return res.json({ ok: true, account: accountOf(player.id) });
+    }
+    if (!emailOn) return res.status(503).json({ error: 'Email is not set up on this server.' });
+    const email = emailAddress(String(req.body?.email ?? ''));
+    if (!email) return res.status(400).json({ error: "That email address doesn't look right." });
+    const owner = store.playerByEmail(email);
+    if (owner?.id === player.id) {
+      store.cancelPendingEmail(player.id);
+      return res.json({ ok: true, account: accountOf(player.id) });
+    }
+    if (owner) return res.status(409).json({ error: 'That email is already used by another account.' });
+    const wait = mailByPlayer.retryAfter(String(player.id));
+    if (wait) return tooMany(res, wait);
+    mailByPlayer.record(String(player.id));
+    try {
+      await sendConfirm(req, player, email);
+    } catch {
+      return res.status(502).json({ error: "Couldn't send the email. Try again later." });
+    }
+    accountChanged(player.id);
+    res.json({ ok: true, account: accountOf(player.id) });
+  });
+
+  /** Forget an address that hasn't been confirmed yet. */
+  app.post('/api/email/cancel', (req, res) => {
+    const player = playerOf(req);
+    if (!player) return res.status(401).json({ error: 'Unknown player' });
+    store.cancelPendingEmail(player.id);
+    accountChanged(player.id);
+    res.json({ ok: true, account: accountOf(player.id) });
+  });
+
+  /** The link in a confirmation email (it works without being signed in on this device). */
+  app.post('/api/email/confirm', (req, res) => {
+    const link = store.useEmailLink(String(req.body?.token ?? ''), 'confirm');
+    if (!link) return res.status(400).json({ error: 'This link has expired or was already used. Ask for a new one in your profile.' });
+    if (!store.setEmail(link.playerId, link.email)) return res.status(409).json({ error: 'That email is already used by another account.' });
+    store.cancelPendingEmail(link.playerId);
+    accountChanged(link.playerId);
+    res.json({ ok: true, email: link.email });
+  });
+
+  /**
+   * Forgot your password: a link to reset it goes to the account's confirmed email (by username or
+   * email). The answer is the same either way, so it doesn't tell who has an account.
+   */
+  app.post('/api/password/forgot', async (req, res) => {
+    if (!emailOn) return res.status(503).json({ error: 'Resetting a password by email is not set up on this server.' });
+    const ip = clientIp(req.socket.remoteAddress, req.headers, opts.clientIpHeader);
+    const wait = mailByIp.retryAfter(ip);
+    if (wait) return tooMany(res, wait);
+    mailByIp.record(ip);
+    const login = String(req.body?.login ?? '').trim().slice(0, 254);
+    const p = login.includes('@') ? store.playerByEmail(login) : login ? store.playerByName(login) : undefined;
+    const email = p && store.emailOf(p.id);
+    const site = siteUrl(req);
+    if (p && email && site && !mailByPlayer.retryAfter(String(p.id))) {
+      mailByPlayer.record(String(p.id));
+      const token = store.createEmailLink(p.id, 'reset', email, 3600_000);
+      // Not waited for, so the answer takes as long whether or not the account exists.
+      void mailer!(resetMail(email, p.username, `${site}/?reset=${token}`)).catch((e: Error) =>
+        console.warn(`[mail] could not send a password reset link: ${e.message}`),
+      );
+    }
+    res.json({ ok: true });
+  });
+
+  /** The link in a reset email: sets the new password, signs out every device and signs in this one. */
+  app.post('/api/password/reset', async (req, res) => {
+    const password = req.body?.password;
+    if (!validPassword(password)) return res.status(400).json({ error: `Use a password of at least ${PASSWORD_MIN} characters.` });
+    const link = store.useEmailLink(String(req.body?.token ?? ''), 'reset');
+    const player = link && store.playerById(link.playerId);
+    // (Only while the address it went to is still the account's.)
+    if (!link || !player || store.emailOf(player.id)?.toLowerCase() !== link.email.toLowerCase()) {
+      return res.status(400).json({ error: 'This link has expired or was already used. Ask for a new one.' });
+    }
+    store.setPasswordHash(player.id, await hashPassword(password));
+    store.deleteAllSessions(player.id);
+    disconnectSessions(player.id);
+    res.json(authResult(player, store.createSession(player.id)));
+  });
+
+  // ---------- Google and Apple ----------
+  /** Google and Apple accounts signing in for the first time, waiting for a username (by ticket). */
+  const newcomers = new Map<string, { id: Identity; until: number }>();
+  const providerOf = (v: string): LoginProvider | null => (v === 'google' || v === 'apple' ? v : null);
+  const nameFor = (id: Identity, hint: unknown) => {
+    const from = (typeof hint === 'string' && hint.trim()) || id.name || id.email?.split('@')[0] || '';
+    let base = from.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Za-z0-9_.-]+/g, '').slice(0, 15);
+    if (base.length < 3) base = `player${base}`.slice(0, 15);
+    if (!store.playerByName(base)) return base;
+    for (let i = 0; i < 50; i++) {
+      const name = `${base}${1000 + Math.floor(Math.random() * 9000)}`;
+      if (!store.playerByName(name)) return name;
+    }
+    return '';
+  };
+  /** An address a provider vouches for becomes the account's email, if it has none and nobody else has it. */
+  const adoptEmail = (playerId: number, email: string | null) => {
+    if (email && !store.emailOf(playerId) && !store.playerByEmail(email)) store.setEmail(playerId, email);
+  };
+  const verifyIdentity = async (req: Request, res: Response, provider: LoginProvider | null) => {
+    if (!provider) {
+      res.status(404).json({ error: 'Unknown sign-in.' });
+      return null;
+    }
+    const ip = clientIp(req.socket.remoteAddress, req.headers, opts.clientIpHeader);
+    const wait = loginByIp.retryAfter(ip);
+    if (wait) {
+      tooMany(res, wait);
+      return null;
+    }
+    try {
+      return await idTokens.verify(provider, req.body?.token);
+    } catch (e) {
+      loginByIp.record(ip);
+      res.status(e instanceof SignInError ? 401 : 500).json({ error: e instanceof SignInError ? e.message : 'Sign-in failed.' });
+      return null;
+    }
+  };
+
+  /** A first sign-in with Google or Apple, with the username picked: makes the account. */
+  app.post('/api/signin/finish', async (req, res) => {
+    const pending = newcomers.get(String(req.body?.ticket ?? ''));
+    if (!pending || pending.until < Date.now()) return res.status(400).json({ error: 'That took too long. Sign in again.' });
+    const username = String(req.body?.username ?? '').trim();
+    if (!USERNAME_RE.test(username)) return res.status(400).json({ error: 'Use 3–20 letters, numbers, dots, dashes or underscores.' });
+    if (store.playerByName(username)) return res.status(409).json({ error: 'That name is taken.' });
+    const local = isDirectLocal(req.socket.remoteAddress, req.headers);
+    const ip = clientIp(req.socket.remoteAddress, req.headers, opts.clientIpHeader);
+    const wait = local ? 0 : signupByIp.retryAfter(ip);
+    if (wait) return tooMany(res, wait);
+    // (Signed in some other way meanwhile, e.g. in another tab: that account.)
+    const already = store.playerByLogin(pending.id.provider, pending.id.subject);
+    if (already) {
+      newcomers.delete(String(req.body.ticket));
+      return res.json(authResult(already, store.createSession(already.id)));
+    }
+    let p: ReturnType<Store['createPlayer']>;
+    try {
+      p = store.createPlayer(username, null);
+    } catch {
+      return res.status(409).json({ error: 'That name is taken.' });
+    }
+    newcomers.delete(String(req.body.ticket));
+    if (!local) signupByIp.record(ip);
+    store.addLogin(pending.id.provider, pending.id.subject, p.id);
+    adoptEmail(p.id, pending.id.email);
+    res.json({ ...authResult(p, p.token), created: true });
+  });
+
+  /** Sign in with Google or Apple: the account it opens, or (the first time) a username to pick. */
+  app.post('/api/signin/:provider', async (req, res) => {
+    const id = await verifyIdentity(req, res, providerOf(req.params.provider));
+    if (!id) return;
+    let p = store.playerByLogin(id.provider, id.subject);
+    // An account with that confirmed email: the same person, so it opens that one from now on.
+    if (!p && id.email) {
+      p = store.playerByEmail(id.email);
+      if (p) store.addLogin(id.provider, id.subject, p.id);
+    }
+    if (p) return res.json(authResult(p, store.createSession(p.id)) satisfies SignInReply);
+    const now = Date.now();
+    for (const [k, v] of newcomers) if (v.until < now) newcomers.delete(k);
+    if (newcomers.size > 10_000) newcomers.clear(); // memory guard
+    const ticket = newToken();
+    newcomers.set(ticket, { id, until: now + 15 * 60_000 });
+    res.json({ needsName: true, ticket, suggestion: nameFor(id, req.body?.name), email: id.email } satisfies SignInReply);
+  });
+
+  /** Lets your Google or Apple account open this account too. */
+  app.post('/api/signin/:provider/link', async (req, res) => {
+    const player = playerOf(req);
+    if (!player) return res.status(401).json({ error: 'Unknown player' });
+    const id = await verifyIdentity(req, res, providerOf(req.params.provider));
+    if (!id) return;
+    const label = id.provider === 'google' ? 'Google' : 'Apple';
+    if (!store.addLogin(id.provider, id.subject, player.id)) {
+      return res.status(409).json({ error: `That ${label} account already opens another Colorland account.` });
+    }
+    adoptEmail(player.id, id.email);
+    accountChanged(player.id);
+    res.json({ ok: true, account: accountOf(player.id) });
+  });
+
+  /** Stops your Google or Apple account opening this one (not the last way to sign in). */
+  app.post('/api/signin/:provider/unlink', (req, res) => {
+    const player = playerOf(req);
+    if (!player) return res.status(401).json({ error: 'Unknown player' });
+    const provider = providerOf(req.params.provider);
+    if (!provider) return res.status(404).json({ error: 'Unknown sign-in.' });
+    const others = store.loginsOf(player.id).filter((l) => l !== provider);
+    if (!store.hasPassword(player.id) && !others.length) {
+      return res.status(400).json({ error: 'Set a password first, so you can still log in.' });
+    }
+    store.removeLogin(player.id, provider);
+    accountChanged(player.id);
+    res.json({ ok: true, account: accountOf(player.id) });
   });
 
   app.get('/api/me', (req, res) => {
     const player = playerOf(req);
     if (!player) return res.status(401).json({ error: 'Unknown player' });
-    res.json({ ...ownStats(player.id), hasPassword: store.hasPassword(player.id) });
+    res.json({ ...ownStats(player.id), account: accountOf(player.id) });
   });
 
   app.get('/api/players/:username', (req, res) => {
@@ -955,7 +1231,7 @@ export function createApp(opts: AppOptions) {
       return;
     }
     socket.join(`p:${player.id}`);
-    socket.emit('me', { ...ownStats(player.id), hasPassword: store.hasPassword(player.id) });
+    socket.emit('me', { ...ownStats(player.id), account: accountOf(player.id) });
     const perks = socket.data.perks as ReturnType<typeof perksFor>;
 
     /** Where this device last was (never sent to other players). */
@@ -1111,6 +1387,7 @@ export function createApp(opts: AppOptions) {
       const prev = trail;
       let walked = [here.cell];
       let meters = 0;
+      let restart = !prev;
       if (prev) {
         const dist = haversine(prev.lat, prev.lng, here.lat, here.lng);
         const ms = here.at - prev.at;
@@ -1120,6 +1397,7 @@ export function createApp(opts: AppOptions) {
           meters = dist;
         } else {
           restartTrail();
+          restart = true;
         }
       }
       trail = here;
@@ -1155,6 +1433,8 @@ export function createApp(opts: AppOptions) {
         meters: Math.round(meters),
         ...(loops.count && { loops: loops.count, filled }),
         ...(filling && { filling }),
+        path: walked.filter(onGrid).flatMap((c) => [c.x, c.y]),
+        ...(restart && { restart: true }),
       };
     };
 

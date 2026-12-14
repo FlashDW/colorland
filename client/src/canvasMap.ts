@@ -8,6 +8,7 @@ import {
   setWorkerUrl,
   LngLat,
   Map as MLMap,
+  type ExpressionSpecification,
   type GeoJSONSource,
   type MapSourceDataEvent,
   type RasterTileSource,
@@ -38,6 +39,13 @@ const HOME_ZOOM = 17.5;
 const MIN_ZOOM = -0.5;
 /** From here in, the globe has flattened into the flat map (MapLibre's 'globe' projection). */
 const FLAT_ZOOM = 12;
+/** The trail highlight shows from this zoom on. */
+const TRAIL_MIN_ZOOM = 11;
+/** The trail highlight's width (CSS pixels) by zoom: about a quarter of a pixel's width, within limits. */
+const trailWidth = (extra: number): ExpressionSpecification => [
+  'interpolate', ['exponential', 1.6], ['zoom'],
+  TRAIL_MIN_ZOOM, 1.4 + extra, 14, 2.4 + extra, 16, 4 + extra, 18, 7 + extra, 21, 14 + extra,
+];
 const MAX_LIVE_CHUNKS = 64;
 /** While flying in from far away, the live pixels (loaded up front) are drawn from this zoom on. */
 const FLY_PIXELS_MIN_ZOOM = 12; // a cell is one screen pixel here
@@ -206,6 +214,7 @@ export class CanvasMap {
   private visible: string[] = [];
   private renderQueued = false;
   private me: MePosition | null = null;
+  private trail: number[][] | null = null;
   private overviewVersion = Date.now();
   private pendingOverview = false;
   private ready = false;
@@ -308,6 +317,7 @@ export class CanvasMap {
     this.updateViewport();
     this.ev.onZoom(this.map.getZoom());
     this.setMe(this.me);
+    this.setTrail(this.trail);
     if (this.pendingFly) this.flyTo(...this.pendingFly);
     this.pendingFly = null;
   }
@@ -474,6 +484,25 @@ export class CanvasMap {
       source: 'replay',
       layout: { visibility: 'none' },
       paint: { 'fill-color': ['get', 'c'], 'fill-antialias': false },
+    });
+    // This trip's trail since the last loop closed, through the middle of its pixels: a white line
+    // with a dark edge, so the loop you are making shows on your team's own color too.
+    m.addSource('trail', { type: 'geojson', data: fc() });
+    m.addLayer({
+      id: 'trail-edge',
+      type: 'line',
+      source: 'trail',
+      minzoom: TRAIL_MIN_ZOOM,
+      layout: { 'line-join': 'round', 'line-cap': 'round' },
+      paint: { 'line-color': '#111111', 'line-opacity': 0.45, 'line-width': trailWidth(2.5) },
+    });
+    m.addLayer({
+      id: 'trail',
+      type: 'line',
+      source: 'trail',
+      minzoom: TRAIL_MIN_ZOOM,
+      layout: { 'line-join': 'round', 'line-cap': 'round' },
+      paint: { 'line-color': '#ffffff', 'line-opacity': 0.95, 'line-width': trailWidth(0) },
     });
     // You: how precise your location is, the pixel you are on, which way you face, and a dot.
     m.addSource('me', { type: 'geojson', data: fc() });
@@ -912,6 +941,25 @@ export class CanvasMap {
     src.setData(fc([{ type: 'Feature', properties: {}, geometry: { type: 'MultiLineString', coordinates: lines } }]));
   }
 
+  /**
+   * Highlights the trail you are drawing (null: none): its stretches, each the pixels it went through
+   * in order, as x, y, x, y…
+   */
+  setTrail(stretches: number[][] | null) {
+    this.trail = stretches;
+    if (!this.ready) return;
+    const lines: [number, number][][] = [];
+    for (const s of stretches ?? []) {
+      if (s.length < 4) continue; // a single pixel: you are standing on it
+      const line: [number, number][] = [];
+      for (let i = 0; i < s.length; i += 2) line.push(this.cellToLngLat(s[i] + 0.5, s[i + 1] + 0.5));
+      lines.push(line);
+    }
+    (this.map.getSource('trail') as GeoJSONSource).setData(
+      fc(lines.length ? [{ type: 'Feature', properties: {}, geometry: { type: 'MultiLineString', coordinates: lines } }] : []),
+    );
+  }
+
   /** Shows where you are (null: hidden). */
   setMe(me: MePosition | null) {
     this.me = me;
@@ -1161,7 +1209,7 @@ export class CanvasMap {
     this.replayShown = 0;
     this.replayClock = 0;
     this.replayDrawn.clear();
-    for (const id of ['pixels', 'overview', 'heat']) this.map.setLayoutProperty(id, 'visibility', 'none');
+    for (const id of ['pixels', 'overview', 'heat', 'trail', 'trail-edge']) this.map.setLayoutProperty(id, 'visibility', 'none');
     this.map.setLayoutProperty('replay', 'visibility', 'visible');
     this.drawReplay(0);
   }
@@ -1269,7 +1317,7 @@ export class CanvasMap {
     clearTimeout(this.replayTimer);
     this.replayTimer = 0;
     this.fx?.clear();
-    for (const id of ['pixels', 'overview', 'heat']) this.map.setLayoutProperty(id, 'visibility', 'visible');
+    for (const id of ['pixels', 'overview', 'heat', 'trail', 'trail-edge']) this.map.setLayoutProperty(id, 'visibility', 'visible');
     this.map.setLayoutProperty('replay', 'visibility', 'none');
     (this.map.getSource('replay') as GeoJSONSource).setData(fc());
     this.replayPlan = null;

@@ -36,8 +36,8 @@ export interface PlayerStats {
    * shared/levels.ts). Only present for your own account.
    */
   progress?: Counts;
-  /** Only present for your own account. */
-  hasPassword?: boolean;
+  /** How you can sign in to your account: only present for your own. */
+  account?: Account;
   /** Your account may set its location by hand (LOCATION_TESTERS): only present, and true, if so. */
   canSetLocation?: true;
 }
@@ -123,13 +123,40 @@ export interface ServerConfig {
   maxAccuracyMeters: number;
   /** Half-width, in cells, of the "nearby" leaderboard area. */
   nearbyRadius: number;
+  /**
+   * Ways to sign in that are set up on this server: email (confirming addresses, logging in with
+   * them, resetting passwords), and the client ids for Google and Apple sign-in (null: off).
+   */
+  signIn: { email: boolean; google: string | null; apple: string | null };
 }
 
 export interface AuthResult {
   token: string;
   username: string;
   team: Team;
+  /** A new account was made (signing in with Google or Apple for the first time). */
+  created?: boolean;
 }
+
+/** Ways to sign in besides a username and password. */
+export type LoginProvider = 'google' | 'apple';
+
+/** How a player can sign in to their account (shown to them only). */
+export interface Account {
+  hasPassword: boolean;
+  /** The confirmed email: for logging in with it and resetting a forgotten password. */
+  email: string | null;
+  /** An address a confirmation link was sent to, not confirmed yet. */
+  pendingEmail: string | null;
+  /** Google and Apple accounts that open this one. */
+  logins: LoginProvider[];
+}
+
+/**
+ * Answer to signing in with Google or Apple: signed in, or (the first time) a username to pick:
+ * finish with the ticket (for 15 minutes).
+ */
+export type SignInReply = AuthResult | { needsName: true; ticket: string; suggestion: string; email: string | null };
 
 export interface LocationPayload {
   lat: number;
@@ -163,6 +190,10 @@ export interface DrawnStep {
   filling?: number;
   /** Why this fix drew nothing (too imprecise), to show the player. */
   note?: string;
+  /** The cells the trail went through on this move, in order: x, y, x, y… (for the trail highlight). */
+  path?: number[];
+  /** This move started a new stretch of trail (no line from the last one). */
+  restart?: boolean;
 }
 
 export type LocationStatus =

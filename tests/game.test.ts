@@ -246,7 +246,7 @@ test('log in on another device with username and password', async () => {
   assert.equal(r.body.team, 'red');
   const me = await (await fetch(`${url}/api/me`, { headers: { authorization: `Bearer ${r.body.token}` } })).json();
   assert.equal(me.username, 'alice');
-  assert.equal(me.hasPassword, true);
+  assert.deepEqual(me.account, { hasPassword: true, email: null, pendingEmail: null, logins: [] });
   // Logging out one device leaves the other signed in.
   await post('/api/logout', {}, r.body.token);
   assert.equal((await fetch(`${url}/api/me`, { headers: { authorization: `Bearer ${r.body.token}` } })).status, 401);
@@ -369,9 +369,10 @@ test('while drawing, each step colors the line walked in your team color, 1 pixe
   const a = at(0, 10);
   await startAt(s, a);
   const first = await step(s, a);
-  assert.deepEqual(first, { painted: 1, meters: 0 }, 'the pixel you stand on');
+  assert.deepEqual(first, { painted: 1, meters: 0, path: [a.x, a.y], restart: true }, 'the pixel you stand on');
   const east = await step(s, at(1, 10));
   assert.equal(east.painted, 1);
+  assert.deepEqual(east.path, [a.x, a.y, a.x + 1, a.y], 'the cells the trail went through');
   assert.ok(east.meters >= 10 && east.meters <= 16, `a pixel is ~13 m here (${east.meters})`);
   // Two east and one south at once: the cells in between are colored too.
   assert.equal((await step(s, at(3, 11))).painted, 3);
@@ -456,7 +457,8 @@ test('Stop drawing stops coloring; starting again does not join up with where yo
   assert.equal(off.drawn, undefined);
   assert.equal(app.store.pixel(c.x + 2, c.y), undefined);
   await setDrawing(s, true);
-  assert.deepEqual(await step(s, at(3, 50)), { painted: 1, meters: 0 });
+  const p3 = at(3, 50);
+  assert.deepEqual(await step(s, p3), { painted: 1, meters: 0, path: [p3.x, p3.y], restart: true });
   assert.equal(app.store.pixel(c.x + 2, c.y), undefined);
 });
 
@@ -480,16 +482,21 @@ test('after a long pause or a jump of over 1 km a new stretch starts, with no li
     };
     await setDrawing(s, true);
     const a = at(0, 60);
-    assert.deepEqual(await sim(a), { painted: 1, meters: 0 });
+    assert.deepEqual(await sim(a), { painted: 1, meters: 0, path: [a.x, a.y], restart: true });
     // ~1.3 km away at once (simulated locations are not checked for jumps).
-    assert.deepEqual(await sim(at(100, 60)), { painted: 1, meters: 0 });
+    const b = at(100, 60);
+    assert.deepEqual(await sim(b), { painted: 1, meters: 0, path: [b.x, b.y], restart: true });
     assert.equal(dev.store.chunk(a.x, a.y, a.x + 100, a.y).length, 2);
     // A step after more than two minutes without a location: no line, no distance.
     later = 121_000;
-    assert.deepEqual(await sim(at(102, 60)), { painted: 1, meters: 0 });
+    const c = at(102, 60);
+    assert.deepEqual(await sim(c), { painted: 1, meters: 0, path: [c.x, c.y], restart: true });
     assert.equal(dev.store.pixel(a.x + 101, a.y), undefined);
     const next = await sim(at(103, 60));
     assert.ok(next.painted === 1 && next.meters > 0, 'and joined up again after that');
+    // The path of a joined-up move runs from the last cell to this one.
+    assert.deepEqual(next.path, [c.x, c.y, c.x + 1, c.y]);
+    assert.equal(next.restart, undefined);
   } finally {
     await dev.close();
   }

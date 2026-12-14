@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
-import type { BoardScope, Leaderboard, Period, PlayerStats, Team } from '../../shared/protocol';
+import type { Account, BoardScope, Leaderboard, LoginProvider, Period, PlayerStats, ServerConfig, Team } from '../../shared/protocol';
 import { TEAMS, TEAM_NAMES } from '../../shared/protocol';
 import { formatDistance } from '../../shared/levels';
 import { api } from './api';
 import { IconClose, IconHelp } from './icons';
 import { AchievementList, LevelCard, levelLine } from './Levels';
+import { AppleButton, GoogleButton } from './SignInButtons';
 
 const fmt = (n: number) => n.toLocaleString();
 
@@ -252,11 +253,14 @@ export function LeaderboardPanel({
 function PasswordForm({
   token,
   hasPassword,
+  nudge,
   onDone,
   onCancel,
 }: {
   token: string;
   hasPassword: boolean;
+  /** Say why to set one (there is no other way to log in to this account). */
+  nudge?: boolean;
   onDone: (message: string) => void;
   onCancel?: () => void;
 }) {
@@ -285,7 +289,7 @@ function PasswordForm({
   };
   return (
     <form className="pw-form" onSubmit={submit}>
-      {!hasPassword && <p className="small notice">Set a password so you can log in to this account on your other devices.</p>}
+      {nudge && <p className="small notice">Set a password so you can log in to this account on your other devices.</p>}
       {hasPassword && (
         <input type="password" placeholder="Current password" value={current} onChange={(e) => setCurrent(e.target.value)} autoComplete="current-password" />
       )}
@@ -311,6 +315,179 @@ function PasswordForm({
   );
 }
 
+const PROVIDER_NAMES: Record<LoginProvider, string> = { google: 'Google', apple: 'Apple' };
+
+/** Your ways to log in: email (for resetting the password), Google, Apple, and the password. */
+function LoginMethods({
+  token,
+  account,
+  signIn,
+  onAccount,
+}: {
+  token: string;
+  account: Account;
+  signIn: ServerConfig['signIn'] | null;
+  onAccount: (a: Account) => void;
+}) {
+  const [note, setNote] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [editingEmail, setEditingEmail] = useState(false);
+  const [draft, setDraft] = useState('');
+  const [showPw, setShowPw] = useState(false);
+  const act = async (work: () => Promise<{ account: Account }>, done: string, after?: () => void) => {
+    setBusy(true);
+    setError('');
+    setNote('');
+    try {
+      onAccount((await work()).account);
+      setNote(done);
+      after?.();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const sendLink = (email: string) =>
+    act(() => api.setEmail(token, email), `We sent a link to ${email}. Open it to confirm your email.`, () => setEditingEmail(false));
+  const connect = (p: LoginProvider, idToken: string) =>
+    act(() => api.linkLogin(token, p, idToken), `${PROVIDER_NAMES[p]} is connected. You can log in with it on any device.`);
+  const providers = (['google', 'apple'] as const).filter((p) => account.logins.includes(p) || signIn?.[p]);
+  const emailShown = !!(signIn?.email || account.email || account.pendingEmail);
+  const noWayIn = !account.hasPassword && !account.logins.length;
+  return (
+    <div className="logins">
+      <h4>Logging in</h4>
+      {note && <p className="small ok-note" role="status">{note}</p>}
+      {error && <p className="small error" role="alert">{error}</p>}
+
+      {emailShown && (
+        <div className="login-row">
+          <div className="login-head">
+            <span className="login-name">Email</span>
+            {!editingEmail && (
+              <span className="login-actions">
+                {signIn?.email && (
+                  <button className="link small-link" disabled={busy} onClick={() => { setDraft(account.pendingEmail ?? ''); setEditingEmail(true); setNote(''); setError(''); }}>
+                    {account.email || account.pendingEmail ? 'Change' : 'Add'}
+                  </button>
+                )}
+                {account.email && (
+                  <button className="link small-link" disabled={busy} onClick={() => act(() => api.setEmail(token, null), 'Your email is removed.')}>
+                    Remove
+                  </button>
+                )}
+              </span>
+            )}
+          </div>
+          <span className="small muted login-what">
+            {account.email ?? 'None yet. Add one so you can reset your password if you forget it.'}
+          </span>
+          {account.pendingEmail && !editingEmail && (
+            <p className="small notice login-pending">
+              Waiting for you to confirm <b>{account.pendingEmail}</b>: open the link we sent there.{' '}
+              <button className="link inline" disabled={busy} onClick={() => sendLink(account.pendingEmail!)}>Send again</button>
+              {' · '}
+              <button className="link inline" disabled={busy} onClick={() => act(() => api.cancelEmail(token), 'Cancelled.')}>Cancel</button>
+            </p>
+          )}
+          {editingEmail && (
+            <form
+              className="pw-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                sendLink(draft.trim());
+              }}
+            >
+              <input
+                type="email"
+                autoFocus
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                placeholder="you@example.com"
+                maxLength={254}
+                autoComplete="email"
+                autoCapitalize="off"
+                spellCheck={false}
+              />
+              <div className="pw-actions">
+                <button className="secondary" disabled={busy || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(draft.trim())}>
+                  {busy ? 'Sending…' : 'Send confirmation link'}
+                </button>
+                <button type="button" className="link" onClick={() => setEditingEmail(false)}>
+                  Cancel
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      )}
+
+      {providers.map((p) => {
+        const on = account.logins.includes(p);
+        const id = signIn?.[p];
+        return (
+          <div className="login-row" key={p}>
+            <div className="login-head">
+              <span className="login-name">{PROVIDER_NAMES[p]}</span>
+              {on && (
+                <span className="login-actions">
+                  <button
+                    className="link small-link"
+                    disabled={busy}
+                    onClick={() => act(() => api.unlinkLogin(token, p), `${PROVIDER_NAMES[p]} is disconnected.`)}
+                  >
+                    Disconnect
+                  </button>
+                </span>
+              )}
+            </div>
+            <span className="small muted login-what">{on ? 'Connected' : `Log in with ${PROVIDER_NAMES[p]} on any device.`}</span>
+            {!on && id && (
+              <div className={`login-connect${busy ? ' busy' : ''}`}>
+                {p === 'google' ? (
+                  <GoogleButton clientId={id} text="continue_with" onToken={(t) => connect('google', t)} />
+                ) : (
+                  <AppleButton clientId={id} onToken={(t) => connect('apple', t)} onError={setError} />
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })}
+
+      <div className="login-row">
+        <div className="login-head">
+          <span className="login-name">Password</span>
+          {!noWayIn && !showPw && (
+            <span className="login-actions">
+              <button className="link small-link" onClick={() => { setShowPw(true); setNote(''); setError(''); }}>
+                {account.hasPassword ? 'Change' : 'Set one'}
+              </button>
+            </span>
+          )}
+        </div>
+        {!noWayIn && !showPw && <span className="small muted login-what">{account.hasPassword ? 'Set' : 'None'}</span>}
+        {(noWayIn || showPw) && (
+          <PasswordForm
+            token={token}
+            hasPassword={account.hasPassword}
+            nudge={noWayIn}
+            onCancel={noWayIn ? undefined : () => setShowPw(false)}
+            onDone={(n) => {
+              setShowPw(false);
+              setNote(n);
+              setError('');
+              onAccount({ ...account, hasPassword: true });
+            }}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function ProfilePanel({
   username,
   me,
@@ -318,7 +495,8 @@ export function ProfilePanel({
   players,
   onClose,
   onSignOut,
-  onPasswordSet,
+  signIn,
+  onAccount,
   onTutorial,
 }: {
   username: string;
@@ -327,15 +505,16 @@ export function ProfilePanel({
   players: number | undefined;
   onClose: () => void;
   onSignOut: () => void;
-  onPasswordSet: () => void;
+  /** The ways to log in this server offers. */
+  signIn: ServerConfig['signIn'] | null;
+  /** Your ways to log in changed. */
+  onAccount: (a: Account) => void;
   /** Shows how to play again. */
   onTutorial: () => void;
 }) {
   const isMe = me?.username === username;
   const [other, setOther] = useState<PlayerStats | null>(null);
   const [err, setErr] = useState('');
-  const [showPw, setShowPw] = useState(false);
-  const [pwNote, setPwNote] = useState('');
   useEffect(() => {
     if (isMe) return;
     setOther(null);
@@ -390,21 +569,7 @@ export function ProfilePanel({
           )}
           {isMe && token && (
             <div className="account">
-              {pwNote && <p className="small ok-note" role="status">{pwNote}</p>}
-              {!me?.hasPassword || showPw ? (
-                <PasswordForm
-                  token={token}
-                  hasPassword={!!me?.hasPassword}
-                  onCancel={me?.hasPassword ? () => setShowPw(false) : undefined}
-                  onDone={(note) => {
-                    setShowPw(false);
-                    setPwNote(note);
-                    onPasswordSet();
-                  }}
-                />
-              ) : (
-                <button className="link" onClick={() => { setShowPw(true); setPwNote(''); }}>Change password</button>
-              )}
+              {me?.account && <LoginMethods token={token} account={me.account} signIn={signIn} onAccount={onAccount} />}
               <button className="link danger" onClick={onSignOut}>Log out on this device</button>
             </div>
           )}

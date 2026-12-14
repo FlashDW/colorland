@@ -63,6 +63,40 @@ export interface SavedTrip {
   walk: Walk;
   held: Fix[];
   last: Fix | null;
+  /** The trail since the last loop closed (see extendTrail). */
+  trail: number[][];
+}
+
+/** The trail highlight keeps at most this many pixels (the newest). */
+export const TRAIL_MAX = 6000;
+
+/**
+ * The trail you are drawing, since the last loop closed: stretches of pixels (x, y, x, y…), a new
+ * one after a gap. A move that closes a loop starts it afresh from where you are.
+ */
+export function extendTrail(trail: number[][], step: { path?: number[]; restart?: boolean; loops?: number }): number[][] {
+  const path = step.path ?? [];
+  if (!path.length) return trail;
+  if (step.loops) return [path.slice(-2)];
+  // A fresh start (after a gap) is a new stretch, unless it starts where the last one ended.
+  const last = trail[trail.length - 1];
+  const joins = !!last && last[last.length - 2] === path[0] && last[last.length - 1] === path[1];
+  const next = (step.restart && !joins) || !trail.length ? [...trail, []] : trail.slice();
+  const cur = (next[next.length - 1] = next[next.length - 1].slice());
+  for (let i = 0; i < path.length; i += 2) {
+    const n = cur.length;
+    if (n && cur[n - 2] === path[i] && cur[n - 1] === path[i + 1]) continue; // (each move starts where the last ended)
+    cur.push(path[i], path[i + 1]);
+  }
+  // Too long: the oldest go.
+  let total = next.reduce((n, s) => n + s.length / 2, 0);
+  while (total > TRAIL_MAX && next.length) {
+    const drop = Math.min(next[0].length / 2, total - TRAIL_MAX);
+    if (drop === next[0].length / 2) next.shift();
+    else next[0] = next[0].slice(drop * 2);
+    total -= drop;
+  }
+  return next;
 }
 
 const TRIP_KEY = 'colorland.trip';
@@ -108,7 +142,9 @@ export function parseTrip(raw: string | null, now: number): SavedTrip | null {
     if (typeof t?.user !== 'string' || !isNum(t.at) || !isNum(t.trip) || !w || !isNum(w.painted) || !isNum(w.meters) || !isNum(w.loops)) return null;
     if (!Array.isArray(t.held) || !t.held.every(isFix) || (t.last !== null && !isFix(t.last))) return null;
     if (now - t.at > RESUME_MAX_MS || t.at > now + 60_000) return null;
-    return { user: t.user, at: t.at, trip: t.trip, walk: { painted: w.painted, meters: w.meters, loops: w.loops }, held: t.held, last: t.last };
+    // (Trips saved before the trail highlight have none.)
+    const trail = Array.isArray(t.trail) && t.trail.every((s) => Array.isArray(s) && s.length % 2 === 0 && s.every(isNum)) ? t.trail : [];
+    return { user: t.user, at: t.at, trip: t.trip, walk: { painted: w.painted, meters: w.meters, loops: w.loops }, held: t.held, last: t.last, trail };
   } catch {
     return null;
   }

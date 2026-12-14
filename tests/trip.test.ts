@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { HELD_MAX, RESUME_MAX_MS, holdFix, lateFixes, parseTrip, type Fix, type SavedTrip } from '../client/src/trip.js';
+import { HELD_MAX, RESUME_MAX_MS, TRAIL_MAX, extendTrail, holdFix, lateFixes, parseTrip, type Fix, type SavedTrip } from '../client/src/trip.js';
 import { LATE_FIX_MAX_MS } from '../shared/protocol.js';
 
 const fix = (t: number, trip = 7): Fix => ({ lat: 41.39 + t / 1e9, lng: 2.16, accuracy: 6, simulated: false, t, trip });
@@ -37,8 +37,11 @@ test('back online, the held fixes are sent after the last one the server had, le
 
 test('a saved trip is read back while it can still be carried on', () => {
   const now = 1_800_000_000_000;
-  const trip: SavedTrip = { user: 'wbk', at: now - 60_000, trip: 5, walk: { painted: 40, meters: 512, loops: 1 }, held: [fix(now - 70_000, 5)], last: fix(now - 80_000, 5) };
+  const trip: SavedTrip = { user: 'wbk', at: now - 60_000, trip: 5, walk: { painted: 40, meters: 512, loops: 1 }, held: [fix(now - 70_000, 5)], last: fix(now - 80_000, 5), trail: [[1, 2, 2, 2]] };
   assert.deepEqual(parseTrip(JSON.stringify(trip), now), trip);
+  // Saved before the trail highlight: none.
+  const { trail: _, ...older } = trip;
+  assert.deepEqual(parseTrip(JSON.stringify(older), now), { ...trip, trail: [] });
   assert.deepEqual(parseTrip(JSON.stringify({ ...trip, last: null, held: [] }), now), { ...trip, last: null, held: [] });
   // Too old, from the future, missing or broken.
   assert.equal(parseTrip(JSON.stringify({ ...trip, at: now - RESUME_MAX_MS - 1 }), now), null);
@@ -47,4 +50,29 @@ test('a saved trip is read back while it can still be carried on', () => {
   assert.equal(parseTrip('{not json', now), null);
   assert.equal(parseTrip(JSON.stringify({ ...trip, walk: { painted: '40' } }), now), null);
   assert.equal(parseTrip(JSON.stringify({ ...trip, held: [{ lat: 1 }] }), now), null);
+});
+
+test('the trail highlight follows the moves, starts a new stretch after a gap and afresh when a loop closes', () => {
+  let t: number[][] = [];
+  t = extendTrail(t, { path: [5, 5], restart: true });
+  t = extendTrail(t, { path: [5, 5, 6, 5, 7, 6] });
+  t = extendTrail(t, { path: [7, 6, 7, 7] });
+  assert.deepEqual(t, [[5, 5, 6, 5, 7, 6, 7, 7]]);
+  // A rough fix draws nothing: no change.
+  assert.equal(extendTrail(t, { path: [] }), t);
+  // A gap: a new stretch, no line across.
+  t = extendTrail(t, { path: [40, 40], restart: true });
+  assert.deepEqual(t, [[5, 5, 6, 5, 7, 6, 7, 7], [40, 40]]);
+  // A fresh start where the trail ended (a reload, then Resume, standing still): it carries on.
+  t = extendTrail(t, { path: [40, 40], restart: true });
+  t = extendTrail(t, { path: [40, 40, 40, 41] });
+  assert.deepEqual(t, [[5, 5, 6, 5, 7, 6, 7, 7], [40, 40, 40, 41]]);
+  // A loop closed: what is left is where you are.
+  t = extendTrail(t, { path: [40, 41, 41, 40], loops: 1 });
+  assert.deepEqual(t, [[41, 40]]);
+  // Only so long: the oldest pixels go.
+  let long: number[][] = [];
+  for (let i = 0; i < TRAIL_MAX + 10; i++) long = extendTrail(long, { path: [i, 0] });
+  assert.equal(long[0].length / 2, TRAIL_MAX);
+  assert.deepEqual(long[0].slice(0, 2), [10, 0]);
 });

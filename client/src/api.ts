@@ -1,4 +1,18 @@
-import type { AreaMap, AreaScope, AuthResult, BoardScope, ChunkRuns, EditTuple, Leaderboard, Period, PlayerStats, ServerConfig } from '../../shared/protocol';
+import type {
+  Account,
+  AreaMap,
+  AreaScope,
+  AuthResult,
+  BoardScope,
+  ChunkRuns,
+  EditTuple,
+  Leaderboard,
+  LoginProvider,
+  Period,
+  PlayerStats,
+  ServerConfig,
+  SignInReply,
+} from '../../shared/protocol';
 
 const TOKEN_KEY = 'colorland.token';
 
@@ -9,8 +23,9 @@ export const clearToken = () => localStorage.removeItem(TOKEN_KEY);
 async function json<T>(r: Response): Promise<T> {
   if (!r.ok) {
     const body = await r.json().catch(() => ({}));
-    const err = new Error((body as { error?: string }).error ?? `Request failed (${r.status})`);
-    throw Object.assign(err, { status: r.status });
+    const { error, field } = body as { error?: string; field?: string };
+    const err = new Error(error ?? `Request failed (${r.status})`);
+    throw Object.assign(err, { status: r.status, field });
   }
   // A reply cut short (e.g. its request was cancelled) is an error, not an empty answer.
   return (await r.json()) as T;
@@ -28,8 +43,30 @@ const box = (a: Area) => `x0=${a.x0}&y0=${a.y0}&x1=${a.x1}&y1=${a.y1}`;
 
 export const api = {
   config: () => fetch('/api/config').then((r) => json<ServerConfig>(r)),
-  register: (username: string, password: string) => post('/api/register', { username, password }).then((r) => json<AuthResult>(r)),
+  /** A new account; with an email, a link to confirm it is sent there. */
+  register: (username: string, password: string, email?: string) =>
+    post('/api/register', { username, password, ...(email ? { email } : {}) }).then((r) => json<AuthResult>(r)),
+  /** Log in with a username, or with an account's confirmed email. */
   login: (username: string, password: string) => post('/api/login', { username, password }).then((r) => json<AuthResult>(r)),
+  /** Emails a link to set a new password, if the account has a confirmed email. Always answers ok. */
+  forgotPassword: (login: string) => post('/api/password/forgot', { login }).then((r) => json<{ ok: true }>(r)),
+  /** Sets a new password with an emailed link: logs out everywhere else and in here. */
+  resetPassword: (link: string, password: string) =>
+    post('/api/password/reset', { token: link, password }).then((r) => json<AuthResult>(r)),
+  confirmEmail: (link: string) => post('/api/email/confirm', { token: link }).then((r) => json<{ ok: true; email: string }>(r)),
+  /** Sends a link to confirm a new email (null removes the account's email). */
+  setEmail: (token: string, email: string | null) =>
+    post('/api/email', { email }, token).then((r) => json<{ ok: true; account: Account }>(r)),
+  cancelEmail: (token: string) => post('/api/email/cancel', {}, token).then((r) => json<{ ok: true; account: Account }>(r)),
+  /** Sign in with a Google or Apple ID token. A first sign-in asks for a username (`needsName`). */
+  signIn: (provider: LoginProvider, idToken: string, name?: string) =>
+    post(`/api/signin/${provider}`, { token: idToken, ...(name ? { name } : {}) }).then((r) => json<SignInReply>(r)),
+  finishSignIn: (ticket: string, username: string) =>
+    post('/api/signin/finish', { ticket, username }).then((r) => json<AuthResult>(r)),
+  linkLogin: (token: string, provider: LoginProvider, idToken: string) =>
+    post(`/api/signin/${provider}/link`, { token: idToken }, token).then((r) => json<{ ok: true; account: Account }>(r)),
+  unlinkLogin: (token: string, provider: LoginProvider) =>
+    post(`/api/signin/${provider}/unlink`, {}, token).then((r) => json<{ ok: true; account: Account }>(r)),
   logout: (token: string) => post('/api/logout', {}, token).catch(() => undefined),
   setPassword: (token: string, password: string, current?: string) =>
     post('/api/password', { password, current }, token).then((r) => json<{ ok: true; signedOutOthers: boolean }>(r)),
