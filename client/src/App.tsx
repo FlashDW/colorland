@@ -12,6 +12,7 @@ import {
   type BoardScope,
   type ChunkRuns,
   type DrawStatus,
+  type DrawnStep,
   type FillEvent,
   type Leaderboard,
   type LocationStatus,
@@ -33,15 +34,15 @@ import { Tutorial, type SavedView } from './Tutorial';
 import { LeaderboardPanel, ProfilePanel, TeamScore, type BoardState } from './Panels';
 import { useLocation, type GeoState } from './useLocation';
 import { askForCompass, useHeading } from './useHeading';
+import { LocationHelp } from './LocationHelp';
+import { clearTrip, holdFix, lateFixes, loadTrip, RESUME_MAX_MS, saveTrip, type Fix, type SavedTrip, type Walk } from './trip';
 
-type Panel = null | { kind: 'leaderboard' } | { kind: 'profile'; username: string };
+type Panel = null | { kind: 'leaderboard' } | { kind: 'profile'; username: string } | { kind: 'location' };
 type Toast = { id: number; text: string; tone: 'ok' | 'info' | 'error' };
 /** Achievements just earned, or a new level. */
 type Celebration = { id: number; title: string; text: string };
 /** A time-lapse playing: `pos` is how far into it (ms; see shared/replay.ts). */
 type Replay = { plan: ReplayPlan; truncated: boolean; pos: number; playing: boolean };
-/** What you have drawn since pressing Start drawing. */
-type Walk = { painted: number; meters: number; loops: number };
 const NO_WALK: Walk = { painted: 0, meters: 0, loops: 0 };
 
 const SIM_KEY = 'colorland.sim';
@@ -155,6 +156,13 @@ export function App() {
   /** Drawing is on: every move you make colors your trail. */
   const [drawing, setDrawing] = useState(false);
   const [walk, setWalk] = useState<Walk>(NO_WALK);
+  /** A trip that was being drawn when the page went away (phones reload pages they put away): it can carry on. */
+  const [resumable, setResumable] = useState<SavedTrip | null>(loadTrip);
+  // Fixes taken while drawing that the server hasn't had (the connection was down), and the last one
+  // it did have: once back online they are sent, so the whole route is drawn (see trip.ts).
+  const trip = useRef(resumable?.trip ?? 0);
+  const held = useRef<Fix[]>(resumable?.held ?? []);
+  const lastSent = useRef<Fix | null>(resumable?.last ?? null);
   /** Set when you come back to Colorland after it was in the background while drawing. */
   const [paused, setPaused] = useState<{ id: number; seconds: number } | null>(null);
   /** Why the last move drew nothing (location too rough), while drawing. */
@@ -187,8 +195,8 @@ export function App() {
   const flewHome = useRef(false);
 
   // Latest values for map and socket callbacks.
-  const live = useRef({ here, me, geo, replay, drawing, zoom });
-  live.current = { here, me, geo, replay, drawing, zoom };
+  const live = useRef({ here, me, geo, replay, drawing, zoom, walk });
+  live.current = { here, me, geo, replay, drawing, zoom, walk };
 
   const say = useCallback((text: string, tone: Toast['tone'] = 'info') => setToast({ id: Date.now(), text, tone }), []);
   useEffect(() => {
@@ -248,6 +256,10 @@ export function App() {
     setTok(null);
     setMe(null);
     setDrawing(false);
+    clearTrip();
+    setResumable(null);
+    held.current = [];
+    lastSent.current = null;
     setPanel(null);
     setHere(null);
     setHereError('');
@@ -301,9 +313,10 @@ export function App() {
       if (connectedBefore) cm.current?.reload(); // we may have missed changes while offline
       else if (subs.current.length) s.emit('subscribe', { keys: subs.current });
       connectedBefore = true;
-      // The server forgets drawing with the old connection: turn it back on (the location effect
-      // sends where you are as soon as `connected` is set, and the trail starts again from there).
+      // The server forgets drawing with the old connection: turn it back on, and send what it missed
+      // (the location effect then sends where you are, as soon as `connected` is set).
       if (live.current.drawing) s.emit('draw', { on: true });
+      if (sendHeld(s) > 1 && live.current.drawing) say('Back online. Drawing in the way you went while offline.', 'ok');
     });
     s.on('disconnect', (reason) => {
       setConnected(false);
@@ -337,30 +350,50 @@ export function App() {
     };
   }, [token, config]);
 
+  /** Saves the trip in progress on this device, so it can carry on after a reload (see trip.ts). */
+  const persistTrip = useCallback(() => {
+    const { me, drawing, walk } = live.current;
+    if (drawing && me) saveTrip({ user: me.username, at: Date.now(), trip: trip.current, walk, held: held.current, last: lastSent.current });
+  }, []);
+
   // Report our position to the server. While drawing is on, it colors the trail from the last one.
-  const sendLocation = useCallback(
-    (g: GeoState) =>
+  // `late`: a fix held back while offline (see trip.ts), sent now with how long ago it was taken.
+  const sendFix = useCallback(
+    (fix: Fix, late: boolean) =>
       new Promise<LocationStatus | null>((resolve) => {
         const s = socket.current;
-        if (!s?.connected || g.status !== 'ok') return resolve(null);
+        // A fix from the trip being drawn that the server didn't get is held, for when it's back.
+        const keep = () => {
+          if (!fix.trip || fix.trip !== trip.current) return;
+          held.current = holdFix(held.current, fix, lastSent.current?.t ?? 0);
+          persistTrip();
+        };
+        if (!s?.connected) {
+          keep();
+          return resolve(null);
+        }
         s.timeout(15_000).emit(
           'location',
-          { lat: g.lat, lng: g.lng, accuracy: g.accuracy, simulated: g.simulated || undefined },
+          { lat: fix.lat, lng: fix.lng, accuracy: fix.accuracy, simulated: fix.simulated || undefined, ...(late && { age: Math.max(0, Date.now() - fix.t) }) },
           (err: Error | null, r: LocationStatus) => {
-            if (err) return resolve(null);
+            if (err) {
+              keep();
+              return resolve(null);
+            }
+            if (r.ok && fix.trip && fix.trip === trip.current && fix.t > (lastSent.current?.t ?? 0)) {
+              lastSent.current = fix;
+              held.current = held.current.filter((h) => h.t > fix.t);
+              persistTrip();
+            }
+            // (Where you were a while ago is not news: only what it drew is.)
+            if (late) {
+              if (r.ok && r.drawn) countDrawn(r.drawn, false);
+              return resolve(r);
+            }
             if (r.ok) {
               setHere((prev) => (prev && prev.x === r.x && prev.y === r.y ? prev : { x: r.x, y: r.y }));
               setHereError('');
-              if (r.drawn) {
-                const { painted, meters, loops = 0, filled = 0, filling = 0 } = r.drawn;
-                // (A big loop counts once it is filled in: see 'loopFilled'.)
-                const smallLoops = filled ? loops - (filling ? 1 : 0) : 0;
-                if (painted || meters) setWalk((w) => ({ painted: w.painted + painted, meters: w.meters + meters, loops: w.loops + smallLoops }));
-                setNote(r.drawn.note ?? '');
-                if (filling) say(`Big loop closed! Filling in about ${plural(filling, 'pixel')}…`, 'ok');
-                else if (filled) say(`Loop closed! ${plural(filled, 'pixel')} filled in.`, 'ok');
-                else if (loops) say('Loop closed. Everything inside was already your team’s.');
-              }
+              if (r.drawn) countDrawn(r.drawn, true);
             } else {
               setHere(null);
               setHereError(r.reason);
@@ -371,12 +404,45 @@ export function App() {
       }),
     [],
   );
+  /** Adds what a fix drew to this trip, and says so when it closed a loop. */
+  const countDrawn = (drawn: DrawnStep, now: boolean) => {
+    const { painted, meters, loops = 0, filled = 0, filling = 0 } = drawn;
+    // (A big loop counts once it is filled in: see 'loopFilled'.)
+    const smallLoops = filled ? loops - (filling ? 1 : 0) : 0;
+    if (painted || meters) setWalk((w) => ({ painted: w.painted + painted, meters: w.meters + meters, loops: w.loops + smallLoops }));
+    if (now) setNote(drawn.note ?? '');
+    if (filling) say(`Big loop closed! Filling in about ${plural(filling, 'pixel')}…`, 'ok');
+    else if (filled) say(`Loop closed! ${plural(filled, 'pixel')} filled in.`, 'ok');
+    else if (loops) say('Loop closed. Everything inside was already your team’s.');
+  };
+  const sendLocation = useCallback(
+    (g: GeoState) =>
+      g.status !== 'ok'
+        ? Promise.resolve(null)
+        : sendFix({ lat: g.lat, lng: g.lng, accuracy: g.accuracy, simulated: g.simulated, t: Date.now(), trip: live.current.drawing ? trip.current : 0 }, false),
+    [],
+  );
+  /**
+   * Sends the fixes held back while offline, from the last one the server had: what was walked
+   * meanwhile is drawn. (If you stopped drawing meanwhile, drawing is on just for them.) How many.
+   */
+  const sendHeld = (s: Socket) => {
+    const drawingNow = live.current.drawing;
+    const late = lateFixes(held.current, lastSent.current, Date.now(), drawingNow);
+    held.current = [];
+    if (!late.length) return 0;
+    if (!drawingNow) s.emit('draw', { on: true });
+    for (const f of late) void sendFix(f, true);
+    if (!drawingNow) s.emit('draw', { on: false });
+    return late.length;
+  };
   const geoKey = geo.status === 'ok' ? `${geo.lat},${geo.lng},${geo.accuracy},${geo.simulated}` : geo.status;
   useEffect(() => {
-    if (!connected || geo.status !== 'ok') {
-      if (geo.status !== 'ok') setHere(null);
+    if (geo.status !== 'ok') {
+      setHere(null);
       return;
     }
+    // (Offline, a fix taken while drawing is held for when the connection is back.)
     const send = () => void sendLocation(geo);
     send();
     // Keep the server's idea of where you are fresh (and, while drawing, the trail joined up when
@@ -393,7 +459,7 @@ export function App() {
     const g = await refreshGeo();
     if (g.status !== 'ok') {
       setRefreshing(false);
-      if (g.status === 'denied') say('Allow location access to draw where you go.', 'error');
+      if (g.status === 'denied') setPanel({ kind: 'location' });
       else if (g.status === 'locating') say("Couldn't get a fresh location yet. Try again in a moment (it is quicker outdoors).", 'error');
       else say('Location is unavailable on this device.', 'error');
       return;
@@ -406,6 +472,30 @@ export function App() {
     cm.current?.flyTo(g.lng, g.lat);
     say('Location updated.', 'ok');
   };
+
+  /** Location help's Try again: a fresh fix (which also asks again, where the browser still may). */
+  const retryLocation = async () => {
+    const g = await refreshGeo();
+    if (g.status !== 'ok') return false;
+    void sendLocation(g);
+    return true;
+  };
+  // Once location works (from the help, or turned on in the settings meanwhile), the help goes.
+  const helpOpen = panel?.kind === 'location';
+  useEffect(() => {
+    if (!helpOpen || geo.status !== 'ok') return;
+    setPanel(null);
+    setFollow(true);
+    cm.current?.flyTo(geo.lng, geo.lat);
+    say(live.current.drawing ? 'Location is on. Drawing where you go.' : 'Location is on. Tap Start drawing to draw where you go.', 'ok');
+  }, [helpOpen, geo.status]);
+  // Coming back from the phone's settings with the help open, look again.
+  useEffect(() => {
+    if (!helpOpen) return;
+    const back = () => document.visibilityState === 'visible' && void refreshGeo();
+    document.addEventListener('visibilitychange', back);
+    return () => document.removeEventListener('visibilitychange', back);
+  }, [helpOpen]);
 
   // The first time we know where you are, the map flies there.
   // (Not while the tutorial plays on the map: it flies there when it ends.)
@@ -464,8 +554,10 @@ export function App() {
     if (!drawing) return;
     let hiddenAt = 0;
     const onVisibility = () => {
-      if (document.visibilityState === 'hidden') hiddenAt = Date.now();
-      else if (hiddenAt) {
+      if (document.visibilityState === 'hidden') {
+        hiddenAt = Date.now();
+        persistTrip(); // the phone may close the page while it is away
+      } else if (hiddenAt) {
         const seconds = Math.round((Date.now() - hiddenAt) / 1000);
         hiddenAt = 0;
         if (seconds >= 3) setPaused({ id: Date.now(), seconds });
@@ -490,24 +582,55 @@ export function App() {
   }, [paused]);
 
   // ---- drawing ----
-  const startDrawing = () => {
+  // The trip in progress is saved on this device as it goes (see trip.ts).
+  useEffect(() => {
+    if (drawing) persistTrip();
+  }, [drawing, walk]);
+  // A trip cut off by a reload can be carried on for a while, then the offer goes.
+  useEffect(() => {
+    if (!resumable) return;
+    const t = setTimeout(() => {
+      setResumable(null);
+      clearTrip();
+    }, Math.max(0, resumable.at + RESUME_MAX_MS - Date.now()));
+    return () => clearTimeout(t);
+  }, [resumable]);
+  // (Only for the account that was drawing it.)
+  useEffect(() => {
+    if (me && resumable && resumable.user !== me.username) {
+      setResumable(null);
+      clearTrip();
+    }
+  }, [me?.username]);
+
+  /** Starts drawing: a new trip, or (`resume`) carrying on one a reload cut off. */
+  const startDrawing = (resume?: SavedTrip) => {
     askForCompass(); // iPhones ask first, and only from a tap
     if (!token) return setJoin('create');
     const s = socket.current;
     if (!s?.connected) return say('Reconnecting… try again in a moment.', 'error');
-    if (geo.status === 'denied') return say('Allow location access to draw where you go.', 'error');
-    if (geo.status === 'unavailable') return say('Location is unavailable on this device.', 'error');
+    if (geo.status === 'denied' || geo.status === 'unavailable') return setPanel({ kind: 'location' });
+    if (!resume) {
+      trip.current = Date.now();
+      held.current = [];
+      lastSent.current = null;
+    }
+    setResumable(null);
     setDrawing(true);
-    setWalk(NO_WALK);
+    // (Carrying on, what was held back and drawn in on opening the page counts too.)
+    setWalk((w) => (resume ? { painted: resume.walk.painted + w.painted, meters: resume.walk.meters + w.meters, loops: resume.walk.loops + w.loops } : NO_WALK));
     setPaused(null);
     setNote('');
     setFollow(true);
     s.timeout(10_000).emit('draw', { on: true }, (err: Error | null, r: DrawStatus) => {
       if (err || !r.ok) {
         setDrawing(false);
+        if (resume) setResumable(resume);
         return say(err ? 'No answer from the server. Try again.' : r.ok ? '' : r.error, 'error');
       }
-      // Start the trail where you are now (pixels under you turn your color straight away).
+      // Carry on from where the trip got to (drawing in anything held back), then start the trail
+      // where you are now (pixels under you turn your color straight away).
+      if (resume) sendHeld(s);
       const g = live.current.geo;
       if (g.status === 'ok') {
         void sendLocation(g);
@@ -520,6 +643,7 @@ export function App() {
     setDrawing(false);
     setNote('');
     setPaused(null);
+    clearTrip();
     socket.current?.emit('draw', { on: false });
     say(
       walk.painted || walk.meters
@@ -782,7 +906,7 @@ export function App() {
     if (geo.status === 'ok' && cm.current) {
       setFollow(true);
       cm.current.flyTo(geo.lng, geo.lat);
-    } else if (geo.status === 'denied') say('Allow location access to find where you are.', 'error');
+    } else if (geo.status === 'denied' || geo.status === 'unavailable') setPanel({ kind: 'location' });
     else say(hereError || 'Still finding your location…');
   };
 
@@ -807,8 +931,10 @@ export function App() {
   // ---- status line ----
   let status: { text: string; action?: () => void } | null = null;
   if (token && config && !replay) {
-    if (geo.status === 'denied') status = { text: 'Location is off — allow it to draw' };
-    else if (geo.status === 'unavailable') status = { text: 'Location unavailable on this device' };
+    const help = () => setPanel({ kind: 'location' });
+    if (geo.status === 'denied') status = { text: 'Location is off. Tap to turn it on', action: help };
+    else if (geo.status === 'unavailable') status = { text: 'Can’t find your location. Tap for help', action: help };
+    else if (!connected && drawing) status = { text: 'No connection. Keep going: your route is saved and drawn in when you’re back online' };
     else if (!connected) status = { text: 'Connecting…' };
     else if (geo.status !== 'ok') status = { text: 'Finding your location…' };
     else if (hereError) status = { text: devEnabled ? `${hereError} Try “Simulate location”.` : hereError };
@@ -972,6 +1098,31 @@ export function App() {
           </div>
         ) : (
           <>
+            {!drawing && resumable && (
+              <div className="keep-open resume" role="status">
+                <IconWalk />
+                <span>
+                  <b>Drawing stopped</b> when Colorland closed {awayText(Math.max(1, Math.round((Date.now() - resumable.at) / 1000)))} ago
+                  {resumable.walk.painted || resumable.walk.meters
+                    ? ` (${plural(resumable.walk.painted, 'pixel')} · ${formatDistance(resumable.walk.meters)} so far)`
+                    : ''}
+                  . Carry on with this trip?
+                </span>
+                <button className="resume-btn" onClick={() => startDrawing(resumable)}>
+                  Resume
+                </button>
+                <button
+                  className="keep-open-close"
+                  onClick={() => {
+                    setResumable(null);
+                    clearTrip();
+                  }}
+                  aria-label="Dismiss"
+                >
+                  <IconClose />
+                </button>
+              </div>
+            )}
             {drawing &&
               (paused ? (
                 <div key={paused.id} className="keep-open paused" role="alert">
@@ -1028,7 +1179,7 @@ export function App() {
                   Stop
                 </button>
               ) : (
-                <button className={`draw-btn start ${me?.team ?? ''}`} onClick={startDrawing} disabled={!me}>
+                <button className={`draw-btn start ${me?.team ?? ''}`} onClick={() => startDrawing()} disabled={!me}>
                   <IconWalk />
                   Start drawing
                 </button>
@@ -1073,6 +1224,13 @@ export function App() {
           me={me}
           onClose={() => setPanel(null)}
           onOpenPlayer={(u) => setPanel({ kind: 'profile', username: u })}
+        />
+      )}
+      {panel?.kind === 'location' && (
+        <LocationHelp
+          status={geo.status === 'unavailable' ? 'unavailable' : 'denied'}
+          onRetry={retryLocation}
+          onClose={() => setPanel(null)}
         />
       )}
       {panel?.kind === 'profile' && (

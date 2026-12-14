@@ -29,7 +29,17 @@ needs permission, asked the first time you press Start drawing or the target but
 screen stays on. **Keep Colorland open while you draw:** phones pause web pages that are in the
 background or behind a locked screen, so drawing pauses too. A notice above the bar says so the whole
 time you draw; coming back after the page was in the background, it says for how long drawing was
-paused, and closing the page while drawing asks first. A few rules keep trails honest:
+paused, and closing the page while drawing asks first.
+
+**No signal on the way?** Keep walking: the places you pass are kept on the phone and drawn in as
+soon as the connection is back (up to 30 minutes later), joined up as you walked them, loops
+included. **The page reloaded?** Phones sometimes reload a page that was put away. Coming back
+within 30 minutes, a card offers to **Resume** the trip, with its count so far; the line carries on
+from where it stopped. **Location off?** The notice at the top opens step-by-step help for your
+device (browsers don't ask a second time once location was refused); once it is allowed, the game
+picks it up by itself.
+
+A few rules keep trails honest:
 
 - a rough location (worse than ±40 m, e.g. indoors) draws nothing until a precise one comes;
 - after more than two minutes without a location, or a jump of more than 1 km, the trail starts
@@ -43,8 +53,8 @@ you: your team's color fills the screen, then the map dives down to where you ar
 draws a trail, cuts through another team's pixels and closes a loop that floods in, before the
 leaderboard, safety tips and the Start drawing button are pointed out. The demo is only on your
 screen (nothing is drawn for real) and is gone when the tour ends; without a location yet it plays on
-an example street. **How to play** in your profile shows it again; arrows step through it and Esc
-skips it.
+an example street. The **?** at the top of your profile shows it again; arrows step through it and
+Esc skips it.
 
 You don't need an account to look around: close the sign-up window (the × or Esc) and the whole map,
 time-lapse and leaderboards are open, with pixels appearing live as people draw. The **Sign up**
@@ -212,7 +222,12 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
   reaches them, and fades once the map has drawn the new pixels (zoomed out: the new overview tiles).
   It rejects imprecise (`MAX_ACCURACY_M`, 150 m) and
   implausible fixes (faster than `MAX_SPEED_MPS`, 120 m/s, over more than 250 m), draws nothing from
-  fixes worse than `DRAW_ACCURACY_M` (40 m), and starts a new stretch after a 2-minute or 1 km gap. Simulated locations and Wi-Fi-grade precision (`RELAXED_ACCURACY_M`, 5 km) are allowed only in
+  fixes worse than `DRAW_ACCURACY_M` (40 m), and starts a new stretch after a 2-minute or 1 km gap.
+  A fix may say how long ago it was taken (`age`, up to 30 minutes): the client holds fixes taken
+  while the connection is down (or whose answer timed out) and sends them once it is back, starting
+  with the last one the server had, so gaps are timed by when they were walked; a fix older than
+  the last one the connection had draws nothing (`client/src/trip.ts`). The trip in progress is also
+  saved on the device, so it can be resumed after a reload. Simulated locations and Wi-Fi-grade precision (`RELAXED_ACCURACY_M`, 5 km) are allowed only in
   development or, with `--local-tools`, for a browser on the host computer that is not coming through
   a tunnel or proxy; simulated locations also for the accounts in `LOCATION_TESTERS`. Locations are kept in memory per connection and never sent to other players;
   changes go out per 256×256 chunk, only to chunks someone is looking at (`runs`: runs of cells of

@@ -23,6 +23,7 @@ import {
 } from '../shared/grid.js';
 import {
   BOARD_SCOPES,
+  LATE_FIX_MAX_MS,
   PERIODS,
   PERIOD_MS,
   TEAM_CODE,
@@ -1165,6 +1166,15 @@ export function createApp(opts: AppOptions) {
       if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 85.05 || Math.abs(lng) > 180) {
         return reply({ ok: false, reason: 'Invalid location.' });
       }
+      // A fix held back while the connection was down is timed by when it was taken. (The device's
+      // own clock only measures how late it is, so the two clocks needn't agree.)
+      const age = loc?.age === undefined ? 0 : Number(loc.age);
+      if (!Number.isFinite(age) || age < 0) return reply({ ok: false, reason: 'Invalid location.' });
+      if (age > LATE_FIX_MAX_MS + 60_000) return reply({ ok: false, reason: 'Location too old.' });
+      const at = clock() - age;
+      // Taken before the last fix this connection had (a held-back one that came too late): it is
+      // where the player was, not where they are, and the trail has already moved on.
+      if (location && at < location.at) return reply({ ok: true, x: location.cell.x, y: location.cell.y });
       const simulated = loc?.simulated === true;
       if (simulated && !perks.simulate) {
         location = null;
@@ -1177,7 +1187,7 @@ export function createApp(opts: AppOptions) {
         }
         const prev = location;
         if (prev && !prev.simulated) {
-          const dt = Math.max(1, (clock() - prev.at) / 1000);
+          const dt = Math.max(1, (at - prev.at) / 1000);
           const dist = haversine(prev.lat, prev.lng, lat, lng);
           // Allow jitter within the reported accuracy but reject implausible teleports.
           if (dist / dt > opts.maxSpeedMps && dist > 250 + accuracy) {
@@ -1186,7 +1196,7 @@ export function createApp(opts: AppOptions) {
         }
       }
       const cell = lngLatToCell(lng, lat, L);
-      location = { lat, lng, cell, at: clock(), simulated };
+      location = { lat, lng, cell, at, simulated };
       // Look up the city and country here before the player draws (once per ~1 km tile), and the
       // neighbourhoods around them before they open the map (once per ~30 km area).
       void places.ensure(cell.x, cell.y);

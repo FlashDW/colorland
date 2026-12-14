@@ -136,7 +136,15 @@ export interface LocationPayload {
   lng: number;
   accuracy: number;
   simulated?: boolean;
+  /**
+   * How long ago (ms) the device took this fix, for fixes held back while the connection was down
+   * and sent once it is back (up to LATE_FIX_MAX_MS late). Missing: just now.
+   */
+  age?: number;
 }
+
+/** Fixes held back while offline are still drawn when they arrive up to this late. */
+export const LATE_FIX_MAX_MS = 30 * 60_000;
 
 /** What one location update drew, while drawing is on. */
 export interface DrawnStep {

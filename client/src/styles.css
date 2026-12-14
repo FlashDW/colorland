@@ -110,6 +110,20 @@ button:disabled { cursor: default; }
 @keyframes sheet-in { from { opacity: 0; transform: translateY(-4px); } }
 .sheet-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 10px 6px 18px; }
 .sheet-head h2 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: -0.01em; }
+.sheet-actions { display: flex; align-items: center; gap: 2px; }
+.help-btn { color: var(--ink-2); }
+.help-btn:hover { color: var(--ink); }
+.help-btn svg { width: 22px; height: 22px; }
+/* Turning location on */
+.location-help > p { margin: 0 0 8px; }
+.help-steps { margin: 10px 0 16px; padding-left: 20px; display: grid; gap: 8px; font-size: 13.5px; line-height: 1.45; }
+.help-steps li::marker { font-weight: 650; }
+.help-retry { width: 100%; }
+.help-failed { margin: 10px 0 0; color: var(--danger); }
+.help-other { margin-top: 16px; font-size: 13px; }
+.help-other summary { cursor: pointer; color: var(--ink-2); font-weight: 600; }
+.help-other h4 { margin: 12px 0 0; font-size: 13px; }
+.help-other .help-steps { margin: 6px 0 4px; font-size: 13px; }
 .sheet-body { padding: 4px 18px 18px; overflow-y: auto; }
 /* tabs */ .tabs { display: grid; grid-template-columns: 1fr 1fr; background: var(--surface-2); border-radius: 10px; padding: 3px; margin: 6px 0 10px; }
 .tabs button { height: 32px; border-radius: 8px; font-size: 13px; font-weight: 600; color: var(--ink-2); }
@@ -252,6 +266,15 @@ button:disabled { cursor: default; }
 }
 .keep-open-close:hover { background: rgba(0,0,0,0.06); }
 .keep-open-close svg { width: 16px; height: 16px; }
+/* After a reload cut a trip off: carry on with it. */
+.keep-open.resume { align-items: center; background: #eaf2fd; border-color: #b8d3f4; color: #10345e; animation: keep-open-in 260ms ease-out; }
+.keep-open.resume > svg { margin-top: 0; color: #1e6fe5; }
+.resume-btn {
+  flex: none; height: 32px; padding: 0 14px; border-radius: 9px; background: var(--ink); color: #fff;
+  font-size: 13px; font-weight: 650; white-space: nowrap;
+}
+.resume-btn:hover { background: #333; }
+.keep-open.resume .keep-open-close { margin: -5px -6px -5px 0; }
 
 .sheet-sub { margin: 2px 0 0; font-size: 12.5px; color: var(--ink-2); }
 .area-name { margin: 0 0 10px; font-size: 14px; }

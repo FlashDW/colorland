@@ -3,12 +3,25 @@ import type { BoardScope, Leaderboard, Period, PlayerStats, Team } from '../../s
 import { TEAMS, TEAM_NAMES } from '../../shared/protocol';
 import { formatDistance } from '../../shared/levels';
 import { api } from './api';
-import { IconClose } from './icons';
+import { IconClose, IconHelp } from './icons';
 import { AchievementList, LevelCard, levelLine } from './Levels';
 
 const fmt = (n: number) => n.toLocaleString();
 
-export function Sheet({ title, subtitle, onClose, children }: { title: string; subtitle?: string; onClose: () => void; children: React.ReactNode }) {
+export function Sheet({
+  title,
+  subtitle,
+  onClose,
+  actions,
+  children,
+}: {
+  title: string;
+  subtitle?: string;
+  onClose: () => void;
+  /** More buttons in the header, before Close. */
+  actions?: React.ReactNode;
+  children: React.ReactNode;
+}) {
   useEffect(() => {
     const k = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
     window.addEventListener('keydown', k);
@@ -21,9 +34,12 @@ export function Sheet({ title, subtitle, onClose, children }: { title: string; s
           <h2>{title}</h2>
           {subtitle && <p className="sheet-sub">{subtitle}</p>}
         </div>
-        <button className="icon-btn ghost" onClick={onClose} aria-label="Close">
-          <IconClose />
-        </button>
+        <div className="sheet-actions">
+          {actions}
+          <button className="icon-btn ghost" onClick={onClose} aria-label="Close">
+            <IconClose />
+          </button>
+        </div>
       </header>
       <div className="sheet-body">{children}</div>
     </aside>
@@ -327,7 +343,18 @@ export function ProfilePanel({
   }, [username, isMe]);
   const s = isMe ? me : other;
   return (
-    <Sheet title={isMe ? 'Your profile' : 'Player'} onClose={onClose}>
+    <Sheet
+      title={isMe ? 'Your profile' : 'Player'}
+      onClose={onClose}
+      actions={
+        isMe &&
+        token && (
+          <button className="icon-btn ghost help-btn" onClick={onTutorial} aria-label="How to play" title="How to play">
+            <IconHelp />
+          </button>
+        )
+      }
+    >
       {err && <p className="muted">{err}</p>}
       {s && (
         <div className="profile">
@@ -378,7 +405,6 @@ export function ProfilePanel({
               ) : (
                 <button className="link" onClick={() => { setShowPw(true); setPwNote(''); }}>Change password</button>
               )}
-              <button className="link" onClick={onTutorial}>How to play</button>
               <button className="link danger" onClick={onSignOut}>Log out on this device</button>
             </div>
           )}

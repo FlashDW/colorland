@@ -16,6 +16,7 @@ import { gridToLngLat, lineCells, lngLatToCell, loopInterior, loopSpans, type Ce
 import { applyRuns } from '../shared/runs.js';
 import { planReplay } from '../shared/replay.js';
 import {
+  LATE_FIX_MAX_MS,
   TEAMS,
   TEAM_CODE,
   TEAM_COLORS,
@@ -492,6 +493,44 @@ test('after a long pause or a jump of over 1 km a new stretch starts, with no li
   } finally {
     await dev.close();
   }
+});
+
+test('fixes held back while offline are drawn when they arrive, joined up by when they were taken', async () => {
+  const { body } = await register('tunnel');
+  const s = await joinGame(body.token);
+  const a = at(0, 600);
+  const late = (c: Cell, age: number, on = s) => goTo(on, c, { accuracy: 5, age });
+  await setDrawing(s, true);
+  // A walk through a dead zone, sent in one go when the connection came back: fixes taken
+  // seconds apart join up, even though they all arrive at once.
+  const first = await late(a, 100_000);
+  assert.ok(first.ok && first.drawn?.painted === 1, JSON.stringify(first));
+  const second = await late({ x: a.x + 3, y: a.y }, 95_000);
+  assert.ok(second.ok && second.drawn?.painted === 3 && second.drawn.meters > 0, JSON.stringify(second));
+  assert.equal(drawnIn(a.x, a.y, a.x + 3, a.y).length, 4);
+  // The fix from just now joins on too (95 s after the last held-back one).
+  const back = await goTo(s, { x: a.x + 5, y: a.y });
+  assert.ok(back.ok && back.drawn?.painted === 2 && back.drawn.meters > 0, JSON.stringify(back));
+  // One taken before the last fix (it came too late): where the player was, so nothing is drawn
+  // and the trail carries on from the newer one.
+  const stale = await late({ x: a.x + 5, y: a.y + 9 }, 60_000);
+  assert.ok(stale.ok && !stale.drawn && stale.x === a.x + 5 && stale.y === a.y, JSON.stringify(stale));
+  assert.equal(app.store.pixel(a.x + 5, a.y + 9), undefined);
+  assert.equal((await goTo(s, { x: a.x + 7, y: a.y })).ok, true);
+  assert.ok(app.store.pixel(a.x + 6, a.y), 'still joined up from the newer fix');
+  // On another connection (the next time it comes back): more than two minutes between two held-back
+  // fixes, by when they were taken, starts a new stretch with no line across.
+  const s2 = await joinGame(body.token);
+  await setDrawing(s2, true);
+  const b = at(0, 610);
+  assert.ok((await late(b, 1_000_000, s2)).ok);
+  const gap = await late({ x: b.x + 3, y: b.y }, 800_000, s2);
+  assert.ok(gap.ok && gap.drawn?.painted === 1 && gap.drawn.meters === 0, JSON.stringify(gap));
+  assert.equal(app.store.pixel(b.x + 1, b.y), undefined);
+  // Too late, or a nonsense age.
+  assert.deepEqual(await late(b, LATE_FIX_MAX_MS + 120_000, s2), { ok: false, reason: 'Location too old.' });
+  assert.deepEqual(await late(b, -5, s2), { ok: false, reason: 'Invalid location.' });
+  assert.deepEqual(await goTo(s2, b, { accuracy: 5, age: 'soon' }), { ok: false, reason: 'Invalid location.' });
 });
 
 test('the trail stays 1 pixel wide at every level', async () => {

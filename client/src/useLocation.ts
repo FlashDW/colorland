@@ -44,6 +44,28 @@ export function useLocation(
     };
   }, [enabled, simulated === null, watchRun]);
 
+  // Once location is allowed again (in the browser's or the phone's settings), start again without
+  // waiting for a tap. (Only on a change, so a refusal is never asked about again unprompted.)
+  const blocked = real.status === 'denied' || real.status === 'unavailable';
+  useEffect(() => {
+    if (!enabled || simulated || !blocked || !navigator.permissions?.query) return;
+    let perm: PermissionStatus | null = null;
+    let stopped = false;
+    const onChange = () => perm?.state !== 'denied' && setWatchRun((n) => n + 1);
+    navigator.permissions.query({ name: 'geolocation' }).then(
+      (p) => {
+        if (stopped) return;
+        perm = p;
+        p.addEventListener('change', onChange);
+      },
+      () => {},
+    );
+    return () => {
+      stopped = true;
+      perm?.removeEventListener('change', onChange);
+    };
+  }, [enabled, simulated === null, blocked]);
+
   /**
    * A fresh, precise fix (no cached one), taken as it is: small moves the watch would ignore as
    * wander go through. The watch is paused meanwhile (Chrome holds a fresh fix back while a watch

@@ -6,6 +6,9 @@ export const IconLocate = () => (
 export const IconBoard = () => (
   <svg {...base}><path d="M6 20V11M12 20V4M18 20v-6" /></svg>
 );
+export const IconHelp = () => (
+  <svg {...base}><circle cx="12" cy="12" r="9" /><path d="M9.6 9.3a2.5 2.5 0 0 1 4.85.8c0 1.7-2.45 2.2-2.45 3.9" /><circle cx="12" cy="17.1" r="0.6" fill="currentColor" /></svg>
+);
 export const IconClose = () => (
   <svg {...base}><path d="M6 6l12 12M18 6L6 18" /></svg>
 );
