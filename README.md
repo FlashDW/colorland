@@ -284,7 +284,8 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
   A heat map, built from the blocks' pixel counts (`/api/heat`), shows where people draw: a wide glow
   on the globe, fading out between z7.5 and z11 as the pixels themselves come into view. Your
   own position is a dot in your team's color with the pixel you're on outlined (dashed while drawing
-  is off) and a dark beam turned to the compass heading (`client/src/useHeading.ts`).
+  is off) and a dark beam turned to the compass heading (`client/src/useHeading.ts`), shown once the
+  globe has flattened into the flat map (from zoom 12).
 - **Tour** (`client/src/Tutorial.tsx`, `client/src/tutorialDemo.ts`): the demo is a made-up
   time-lapse plan (trail pixels, then one fill) played with the time-lapse's own layer and flood
   effect, with your dot moved along it; the card's steps play their stretch of it.

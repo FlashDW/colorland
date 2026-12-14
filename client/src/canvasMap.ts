@@ -494,6 +494,9 @@ export class CanvasMap {
       type: 'symbol',
       source: 'me',
       filter: ['==', ['get', 'k'], 'heading'],
+      // Only once the globe has flattened into the map (on a tilted globe it looks wrong), fading in.
+      minzoom: FLAT_ZOOM,
+      paint: { 'icon-opacity': ['interpolate', ['linear'], ['zoom'], FLAT_ZOOM, 0, FLAT_ZOOM + 1, 1] },
       layout: {
         'icon-image': 'heading',
         'icon-rotate': ['get', 'heading'],
