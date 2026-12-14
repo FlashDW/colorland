@@ -3,7 +3,7 @@
  * PostgreSQL/PostGIS without touching game logic.
  */
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { hashToken, newToken } from './auth.js';
 import { STAT_KEYS, levelOf, xpOf, type Counts, type StatKey } from '../shared/levels.js';
@@ -75,6 +75,17 @@ export interface Painted {
  * converted (a copy of the database is saved in "backups" first).
  */
 const SCHEMA_VERSION = 5;
+
+/**
+ * Raise this to clear the map once, the next time the server starts: every pixel, trail, filled
+ * loop, leaderboard count, time-lapse stroke, level and achievement is erased. Accounts, teams,
+ * signed-in devices and the looked-up places and borders stay. A copy of the database is saved in
+ * "backups" first (and nothing is erased if it cannot be). The number done is kept in game_state.
+ * 1: December 2026, clearing test drawing made with the location simulator.
+ */
+export const MAP_RESET = 1;
+/** What a map reset erases. */
+const MAP_TABLES = ['blocks', 'held', 'strokes', 'ownership', 'progress', 'progress_marks'];
 
 const TEAM_CHECK = `CHECK (team IN (${TEAMS.map((t) => `'${t}'`).join(', ')}))`;
 const PLAYERS = (name: string) => `
@@ -191,6 +202,11 @@ const SCHEMA = `
     geometry   TEXT,
     fetched_at INTEGER NOT NULL
   );
+  -- Settings of the game itself, such as 'map_reset': the last MAP_RESET done.
+  CREATE TABLE IF NOT EXISTS game_state (
+    key   TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
+  ) WITHOUT ROWID;
 `;
 
 const INDEXES = `
@@ -397,7 +413,22 @@ export class Store {
     } else if (before === 4 && hasTable('pixels')) {
       this.saveCopy('before-blocks', 'the map is being converted to a more compact format; a copy of it as it was is saved in');
     }
+    // A map reset is due (see MAP_RESET). Databases older than this version have nothing to clear.
+    const mapResetDone = () =>
+      hasTable('game_state')
+        ? ((this.db.prepare("SELECT value FROM game_state WHERE key = 'map_reset'").get() as { value: number } | undefined)?.value ?? 0)
+        : 0;
+    // The copy is marked as reset already, so putting it back in place brings the old map back
+    // rather than clearing it again.
+    const backedUp =
+      before === SCHEMA_VERSION && mapResetDone() < MAP_RESET
+        ? this.saveCopy(`before-map-reset-${MAP_RESET}`, 'the map is being cleared; a copy of it as it was is saved in', (copy) =>
+            copy.exec(`CREATE TABLE IF NOT EXISTS game_state (key TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;
+                       INSERT OR REPLACE INTO game_state (key, value) VALUES ('map_reset', ${MAP_RESET});`),
+          )
+        : true;
     let converted = false;
+    let cleared = false;
     // Foreign-key checks are off while tables are swapped (SQLite's advice for schema changes; it
     // only works outside a transaction) and back on afterwards.
     this.db.exec('PRAGMA foreign_keys = OFF');
@@ -416,6 +447,20 @@ export class Store {
         this.convertPixels();
         converted = true;
       }
+      if (mapResetDone() < MAP_RESET) {
+        if (version === SCHEMA_VERSION && !backedUp) {
+          console.warn('[reset] the map was not cleared, as no copy of it could be saved; trying again at the next start');
+        } else {
+          if (version === SCHEMA_VERSION) {
+            for (const t of MAP_TABLES) this.db.exec(`DELETE FROM ${t}`);
+            cleared = true;
+            console.log(`[reset] the map was cleared (reset ${MAP_RESET}); accounts and teams are kept`);
+          }
+          this.db
+            .prepare("INSERT INTO game_state (key, value) VALUES ('map_reset', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
+            .run(MAP_RESET);
+        }
+      }
       this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       this.db.exec('COMMIT');
     } catch (e) {
@@ -424,8 +469,8 @@ export class Store {
     } finally {
       this.db.exec('PRAGMA foreign_keys = ON');
     }
-    if (converted) {
-      // Hand the space the old pixel rows took back to the disk (the game works either way).
+    if (converted || cleared) {
+      // Hand the space the old rows took back to the disk (the game works either way).
       try {
         this.db.exec('VACUUM');
       } catch (e) {
@@ -517,18 +562,36 @@ export class Store {
     this.db.exec('ALTER TABLE players_new RENAME TO players; ALTER TABLE sessions_new RENAME TO sessions;');
   }
 
-  /** Saves a copy of the database as it is, in "backups" next to it (once per `suffix`). */
-  private saveCopy(suffix: string, saying: string) {
-    if (this.path === ':memory:' || this.path === '') return;
+  /**
+   * Saves a copy of the database as it is, in "backups" next to it (once per `suffix`), then lets
+   * `finish` change the copy. Returns whether there is a copy (true for a database in memory, which
+   * has nothing to keep).
+   */
+  private saveCopy(suffix: string, saying: string, finish?: (copy: DatabaseSync) => void): boolean {
+    if (this.path === ':memory:' || this.path === '') return true;
     const dir = join(dirname(this.path), 'backups');
     const file = join(dir, `${basename(this.path).replace(/\.db$/, '')}-${suffix}.db`);
-    if (existsSync(file)) return;
+    if (existsSync(file)) return true;
+    const tmp = `${file}.tmp`;
     try {
       mkdirSync(dir, { recursive: true });
-      this.db.exec(`VACUUM INTO '${file.replaceAll("'", "''")}'`);
+      rmSync(tmp, { force: true });
+      this.db.exec(`VACUUM INTO '${tmp.replaceAll("'", "''")}'`);
+      if (finish) {
+        const copy = new DatabaseSync(tmp);
+        try {
+          finish(copy);
+        } finally {
+          copy.close();
+        }
+      }
+      renameSync(tmp, file); // only a whole copy gets the name
       console.log(`[upgrade] ${saying} ${file}`);
+      return true;
     } catch (e) {
+      rmSync(tmp, { force: true });
       console.warn(`[upgrade] could not save a copy of the database: ${(e as Error).message}`);
+      return false;
     }
   }
 

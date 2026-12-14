@@ -29,6 +29,7 @@ import { planReplay, type ReplayPlan } from '../../shared/replay';
 import { celebrationText } from './Levels';
 import { IconAlert, IconBoard, IconClose, IconLocate, IconPause, IconPlay, IconRefresh, IconReplay, IconStop, IconWalk, Logo } from './icons';
 import { Onboarding } from './Onboarding';
+import { Tutorial, type SavedView } from './Tutorial';
 import { LeaderboardPanel, ProfilePanel, TeamScore, type BoardState } from './Panels';
 import { useLocation, type GeoState } from './useLocation';
 import { askForCompass, useHeading } from './useHeading';
@@ -161,6 +162,10 @@ export function App() {
   /** While drawing, the map keeps you in the middle (until you move the map yourself). */
   const [follow, setFollow] = useState(true);
   const [replay, setReplay] = useState<Replay | null>(null);
+  /** How to play, running (for this team): right after making an account, or from your profile. */
+  const [tour, setTour] = useState<Team | null>(null);
+  /** Whether the game's buttons show while it runs (they make way for its demo). */
+  const [tourChrome, setTourChrome] = useState(true);
   const [sim, setSim] = useState<{ lat: number; lng: number } | null>(() => {
     try {
       return JSON.parse(sessionStorage.getItem(SIM_KEY) ?? 'null');
@@ -403,27 +408,30 @@ export function App() {
   };
 
   // The first time we know where you are, the map flies there.
+  // (Not while the tutorial plays on the map: it flies there when it ends.)
   useEffect(() => {
-    if (here && !flewHome.current && cm.current && geo.status === 'ok') {
+    if (here && !flewHome.current && cm.current && geo.status === 'ok' && !tour) {
       flewHome.current = true;
       const { lng, lat } = geo;
       setTimeout(() => cm.current?.flyTo(lng, lat), 300);
     }
-  }, [here]);
+  }, [here, tour]);
 
   // You, on the map: your position, the pixel you are on, and which way you are facing.
+  // (The tutorial moves the dot itself while it runs.)
   useEffect(() => {
+    if (tour) return;
     cm.current?.setMe(
       token && me && geo.status === 'ok' && !replay
         ? { lat: geo.lat, lng: geo.lng, accuracy: geo.accuracy, team: me.team, drawing, heading }
         : null,
     );
-  }, [geoKey, me?.team, drawing, heading, token, !!replay, config]);
+  }, [geoKey, me?.team, drawing, heading, token, !!replay, config, tour]);
 
   // While drawing, the map keeps you in the middle.
   useEffect(() => {
-    if (drawing && follow && geo.status === 'ok' && !replay) cm.current?.follow(geo.lng, geo.lat);
-  }, [drawing, follow, geoKey, !!replay]);
+    if (drawing && follow && geo.status === 'ok' && !replay && !tour) cm.current?.follow(geo.lng, geo.lat);
+  }, [drawing, follow, geoKey, !!replay, tour]);
 
   // Keep the screen on while drawing: phones stop sending your location once it goes dark.
   useEffect(() => {
@@ -519,6 +527,26 @@ export function App() {
         : 'Stopped drawing.',
       'ok',
     );
+  };
+
+  // ---- how to play ----
+  const startTour = (team: Team) => {
+    setPanel(null);
+    if (replay) stopReplay();
+    setTourChrome(false);
+    setTour(team);
+  };
+  const finishTour = (start: boolean, back: SavedView | null) => {
+    setTour(null);
+    setTourChrome(true);
+    const g = live.current.geo;
+    const m = cm.current;
+    if (m && g.status === 'ok') {
+      flewHome.current = true;
+      setFollow(true);
+      m.flyTo(g.lng, g.lat);
+    } else if (m && back) m.restoreView(back);
+    if (start) startDrawing();
   };
 
   // ---- leaderboards, and the areas they rank drawn on the map ----
@@ -803,7 +831,7 @@ export function App() {
   }
 
   return (
-    <div className={`app${drawing ? ' is-drawing' : ''}`}>
+    <div className={`app${drawing ? ' is-drawing' : ''}${tour && !tourChrome ? ' touring' : ''}`}>
       <div ref={mapEl} className="map" />
 
       <header className="topbar">
@@ -1056,6 +1084,21 @@ export function App() {
           onClose={() => setPanel(null)}
           onSignOut={signOut}
           onPasswordSet={() => setMe((m) => m && { ...m, hasPassword: true })}
+          onTutorial={() => me && startTour(me.team)}
+        />
+      )}
+
+      {tour && config && (
+        <Tutorial
+          team={tour}
+          map={cm.current}
+          level={config.gridLevel}
+          where={() => {
+            const g = live.current.geo;
+            return g.status === 'ok' ? { lng: g.lng, lat: g.lat } : null;
+          }}
+          onChrome={setTourChrome}
+          onFinish={finishTour}
         />
       )}
 
@@ -1064,10 +1107,11 @@ export function App() {
           key={join}
           initialMode={join}
           onClose={closeJoin}
-          onDone={(r) => {
+          onDone={(r, created) => {
             setToken(r.token);
             setTok(r.token);
             setJoin(null);
+            if (created) startTour(r.team);
           }}
         />
       )}

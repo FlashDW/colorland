@@ -38,6 +38,14 @@ paused, and closing the page while drawing asks first. A few rules keep trails h
 Other players never see where you are or which pixels are yours: tapping a pixel shows only its
 team. The leaderboards say how many pixels each player holds.
 
+**How to play.** Right after you make an account, a short tour shows the game on the map around
+you: your team's color fills the screen, then the map dives down to where you are and a demo walk
+draws a trail, cuts through another team's pixels and closes a loop that floods in, before the
+leaderboard, safety tips and the Start drawing button are pointed out. The demo is only on your
+screen (nothing is drawn for real) and is gone when the tour ends; without a location yet it plays on
+an example street. **How to play** in your profile shows it again; arrows step through it and Esc
+skips it.
+
 You don't need an account to look around: close the sign-up window (the × or Esc) and the whole map,
 time-lapse and leaderboards are open, with pixels appearing live as people draw. The **Sign up**
 button at the top, or **Sign up** / **Log in** at the bottom, brings the window back. It stays closed
@@ -128,6 +136,14 @@ a database that is in use). Elsewhere: `data/colorland.db` in the project folder
 choose another place. The server prints the location when it starts. Each day it also saves a copy
 in a `backups` folder next to the database and keeps the newest 3 (`BACKUPS=0` turns this off,
 `BACKUPS=7` keeps a week).
+
+**Clearing the map** (say, after test drawing on the live site): raise `MAP_RESET` in
+`server/db.ts` and deploy. The next time the server starts it erases every pixel, trail, loop,
+leaderboard count, time-lapse stroke, level and achievement, once; accounts, teams, signed-in devices
+and the looked-up places and borders are kept. A copy of the map as it was is saved first, in
+`backups` (`colorland-before-map-reset-N.db`); to undo the reset, stop the server and put that copy
+in the database's place (it is marked so it is not cleared again). Reset 1 (December 2026) cleared
+the drawing made while trying out the location simulator.
 
 ## Put it online
 
@@ -269,3 +285,6 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
   on the globe, fading out between z7.5 and z11 as the pixels themselves come into view. Your
   own position is a dot in your team's color with the pixel you're on outlined (dashed while drawing
   is off) and a dark beam turned to the compass heading (`client/src/useHeading.ts`).
+- **Tour** (`client/src/Tutorial.tsx`, `client/src/tutorialDemo.ts`): the demo is a made-up
+  time-lapse plan (trail pixels, then one fill) played with the time-lapse's own layer and flood
+  effect, with your dot moved along it; the card's steps play their stretch of it.

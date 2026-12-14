@@ -1268,6 +1268,41 @@ export class CanvasMap {
     return { lat: c.lat, lng: c.lng };
   }
 
+  // ---------- the tutorial's demo (see Tutorial.tsx) ----------
+  /** Whether the map has loaded and can show things. */
+  isReady() {
+    return this.ready;
+  }
+
+  /** A grid position (in pixels; + 0.5 is a pixel's middle) as [lng, lat]. */
+  cellToLngLat(x: number, y: number): [number, number] {
+    return gridToLngLat(x, y, this.level) as [number, number];
+  }
+
+  /** Where a grid position is on screen (CSS pixels from the map's top left). */
+  cellToScreen(x: number, y: number) {
+    const p = this.map.project(this.cellToLngLat(x, y));
+    return { x: p.x, y: p.y };
+  }
+
+  /** Turns the map to show a box of pixels inside the screen less `pad`, north up. */
+  showCells(box: { x0: number; y0: number; x1: number; y1: number }, pad: Pad, duration: number) {
+    if (!this.ready) return;
+    const [w, n] = this.cellToLngLat(box.x0, box.y0);
+    const [e, s] = this.cellToLngLat(box.x1 + 1, box.y1 + 1);
+    this.map.fitBounds([[w, s], [e, n]], { padding: pad, maxZoom: Math.min(18, this.level - 3), bearing: 0, pitch: 0, duration, essential: true });
+  }
+
+  /** The view now, to come back to (see restoreView). */
+  view() {
+    const c = this.map.getCenter();
+    return { center: [c.lng, c.lat] as [number, number], zoom: this.map.getZoom() };
+  }
+
+  restoreView(v: { center: [number, number]; zoom: number }) {
+    if (this.ready) this.map.flyTo({ center: v.center, zoom: v.zoom, bearing: 0, duration: 1400, essential: true });
+  }
+
   destroy() {
     this.destroyed = true;
     for (const f of this.liveFills.values()) clearTimeout(f.timer);
@@ -1287,5 +1322,5 @@ function fromWorldPx(x: number, y: number, size: number): [number, number] {
   return [(x / size) * 360 - 180, (Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / size))) * 180) / Math.PI];
 }
 
-type Pad = { top: number; bottom: number; left: number; right: number };
+export type Pad = { top: number; bottom: number; left: number; right: number };
 const NO_PAD: Pad = { top: 0, bottom: 0, left: 0, right: 0 };

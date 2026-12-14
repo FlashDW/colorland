@@ -1,18 +1,19 @@
 import { useEffect, useState } from 'react';
-import { TEAM_NAMES, type AuthResult } from '../../shared/protocol';
+import type { AuthResult } from '../../shared/protocol';
 import { api } from './api';
 import { IconClose, Logo } from './icons';
 
 /**
  * Sign up or log in. `onClose` (the × or Escape) puts it away so the map can be looked around
- * without an account; the game offers it again whenever they want to draw.
+ * without an account; the game offers it again whenever they want to draw. A new account goes
+ * straight on to the tutorial (`created`), which shows the team they joined.
  */
 export function Onboarding({
   onDone,
   onClose,
   initialMode = 'create',
 }: {
-  onDone: (r: AuthResult) => void;
+  onDone: (r: AuthResult, created: boolean) => void;
   onClose: () => void;
   initialMode?: 'create' | 'login';
 }) {
@@ -22,13 +23,11 @@ export function Onboarding({
   const [error, setError] = useState('');
   const [taken, setTaken] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [joined, setJoined] = useState<AuthResult | null>(null);
   useEffect(() => {
-    if (joined) return; // the account exists: "Let's go" is the way on
     const k = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
     window.addEventListener('keydown', k);
     return () => window.removeEventListener('keydown', k);
-  }, [joined, onClose]);
+  }, [onClose]);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -36,8 +35,8 @@ export function Onboarding({
     setError('');
     setTaken(false);
     try {
-      if (mode === 'create') setJoined(await api.register(name.trim(), password));
-      else onDone(await api.login(name.trim(), password));
+      if (mode === 'create') onDone(await api.register(name.trim(), password), true);
+      else onDone(await api.login(name.trim(), password), false);
     } catch (err) {
       setError((err as Error).message);
       setTaken(mode === 'create' && (err as { status?: number }).status === 409);
@@ -45,27 +44,6 @@ export function Onboarding({
       setBusy(false);
     }
   };
-
-  if (joined) {
-    return (
-      <div className="modal-backdrop">
-        <div className="modal team-reveal">
-          <div className={`team-swatch ${joined.team}`} />
-          <h2>You're on Team {TEAM_NAMES[joined.team]}</h2>
-          <p className="lead">
-            Four teams, Red, Blue, Green and Yellow, race to color the world. Press <b>Start drawing</b> and get
-            moving, on foot, by bike or as a passenger: your trail turns {TEAM_NAMES[joined.team]}, including pixels other
-            teams drew before you. Close a loop and everything inside it turns {TEAM_NAMES[joined.team]} too.
-          </p>
-          <p className="small muted">
-            New players join the team with the fewest players. Other players only see which team drew each pixel,
-            never who.
-          </p>
-          <button className="primary" onClick={() => onDone(joined)}>Let's go</button>
-        </div>
-      </div>
-    );
-  }
 
   const switchTo = (m: 'create' | 'login') => {
     setMode(m);

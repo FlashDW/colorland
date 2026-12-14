@@ -5,13 +5,14 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { PNG } from 'pngjs';
 import { BLOCK_PIXELS, Reader, Writer, decodeBlock, eachRun, emptyBlock, encodeBlock, type BlockPixels } from '../server/blocks.js';
-import { Store } from '../server/db.js';
+import { hashToken } from '../server/auth.js';
+import { MAP_RESET, Store } from '../server/db.js';
 import { TileRenderer } from '../server/tiles.js';
 import { lngLatToCell, type Span } from '../shared/grid.js';
 import { TEAM_COLORS, type Team } from '../shared/protocol.js';
@@ -319,4 +320,63 @@ test('storage: a huge filled-in area takes a few bytes a block, a trail a few by
   assert.ok(perPixel < 24, `${perPixel.toFixed(1)} bytes per trail pixel`);
   assert.equal(store.edits(c.x - 100, c.y - 100, c.x, c.y, 100_000).at(-1)!.slice(0, 2).join(), `${c.x},${c.y}`);
   store.close();
+});
+
+test('a map reset clears the map once, keeping accounts, teams and the place lookups, after saving a copy', () => {
+  const folder = join(dir, 'reset');
+  mkdirSync(folder, { recursive: true });
+  const path = join(folder, 'game.db');
+  const store = new Store(path);
+  const ann = store.createPlayer('ann', 'scrypt$a$b');
+  const ben = store.createPlayer('ben', 'scrypt$c$d');
+  store.paintCells([p0, { x: p0.x + 1, y: p0.y }], ann.team, ann.id);
+  store.recordProgress(ann.id, { painted: 2, loops: 1 }, [{ kind: 'days', mark: 1 }]);
+  store.savePlaceTile(tileOf(p0), { city: 1, country: 2 });
+  assert.equal(store.statsById(ann.id).owned, 2);
+  store.close();
+  const marker = (db: DatabaseSync) =>
+    (db.prepare("SELECT value FROM game_state WHERE key = 'map_reset'").get() as { value: number } | undefined)?.value;
+
+  // A new database is already up to date: opening it again clears nothing.
+  const reopened = new Store(path);
+  assert.equal(reopened.pixel(p0.x, p0.y)?.team, ann.team);
+  assert.equal(marker(dbOf(reopened)), MAP_RESET);
+  // Made before this reset: the map is cleared at the next start.
+  dbOf(reopened).exec("DELETE FROM game_state WHERE key = 'map_reset'");
+  reopened.close();
+
+  const cleared = new Store(path);
+  assert.equal(cleared.pixel(p0.x, p0.y), undefined);
+  assert.deepEqual(cleared.blocks(p0.x - 64, p0.y - 64, p0.x + 64, p0.y + 64, false), []);
+  assert.deepEqual(cleared.boardRows(0), []);
+  assert.equal(cleared.edits(p0.x - 1, p0.y - 1, p0.x + 2, p0.y + 1, 100).length, 0, 'no time-lapse history');
+  const stats = cleared.statsById(ann.id);
+  assert.equal(stats.owned, 0);
+  assert.equal(stats.level, 1);
+  assert.deepEqual(cleared.progress(ann.id), { painted: 0, distance: 0, loops: 0, days: 0, captured: 0, owned: 0 });
+  // Accounts, teams, sign-ins and lookups are kept.
+  assert.equal(cleared.playerByName('ann')?.team, ann.team);
+  assert.equal(cleared.playerByName('ben')?.team, ben.team);
+  assert.equal(cleared.passwordHash(ann.id), 'scrypt$a$b');
+  assert.equal(cleared.playerByTokenHash(hashToken(ann.token))?.username, 'ann');
+  assert.deepEqual(
+    (({ city, country }) => ({ city, country }))(cleared.placeTile(tileOf(p0))!),
+    { city: 1, country: 2 },
+  );
+  // Drawing works as before.
+  assert.ok(cleared.paint(p0.x, p0.y, ben.team, ben.id));
+  cleared.close();
+
+  // The copy holds the old map, and is marked so that putting it back does not clear it again.
+  const copyPath = join(folder, 'backups', `game-before-map-reset-${MAP_RESET}.db`);
+  assert.ok(existsSync(copyPath));
+  const copy = new Store(copyPath);
+  assert.equal(copy.pixel(p0.x, p0.y)?.team, ann.team);
+  assert.equal(copy.statsById(ann.id).owned, 2);
+  copy.close();
+
+  // Only once.
+  const again = new Store(path);
+  assert.equal(again.pixel(p0.x, p0.y)?.team, ben.team);
+  again.close();
 });

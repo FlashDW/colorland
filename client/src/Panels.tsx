@@ -303,6 +303,7 @@ export function ProfilePanel({
   onClose,
   onSignOut,
   onPasswordSet,
+  onTutorial,
 }: {
   username: string;
   me: PlayerStats | null;
@@ -311,6 +312,8 @@ export function ProfilePanel({
   onClose: () => void;
   onSignOut: () => void;
   onPasswordSet: () => void;
+  /** Shows how to play again. */
+  onTutorial: () => void;
 }) {
   const isMe = me?.username === username;
   const [other, setOther] = useState<PlayerStats | null>(null);
@@ -375,6 +378,7 @@ export function ProfilePanel({
               ) : (
                 <button className="link" onClick={() => { setShowPw(true); setPwNote(''); }}>Change password</button>
               )}
+              <button className="link" onClick={onTutorial}>How to play</button>
               <button className="link danger" onClick={onSignOut}>Log out on this device</button>
             </div>
           )}
