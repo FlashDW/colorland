@@ -153,7 +153,7 @@ leaderboard count, time-lapse stroke, level and achievement, once; accounts, tea
 and the looked-up places and borders are kept. A copy of the map as it was is saved first, in
 `backups` (`colorland-before-map-reset-N.db`); to undo the reset, stop the server and put that copy
 in the database's place (it is marked so it is not cleared again). Reset 1 (December 2026) cleared
-the drawing made while trying out the location simulator.
+the drawing made while trying out the location simulator; reset 2 (December 2026) cleared it again.
 
 ## Put it online
 

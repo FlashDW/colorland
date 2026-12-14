@@ -82,8 +82,9 @@ const SCHEMA_VERSION = 5;
  * signed-in devices and the looked-up places and borders stay. A copy of the database is saved in
  * "backups" first (and nothing is erased if it cannot be). The number done is kept in game_state.
  * 1: December 2026, clearing test drawing made with the location simulator.
+ * 2: December 2026, a fresh map again, asked for by the game's owner.
  */
-export const MAP_RESET = 1;
+export const MAP_RESET = 2;
 /** What a map reset erases. */
 const MAP_TABLES = ['blocks', 'held', 'strokes', 'ownership', 'progress', 'progress_marks'];
 
