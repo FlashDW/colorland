@@ -265,6 +265,7 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
   nearest-neighbour overzoom; an edit re-renders only the tiles that contain it). Zoomed in, the client loads 256×256-cell chunks for the viewport only,
   subscribes to them over Socket.IO and renders live vector pixels, joining cells of one team into
   rectangles (`chunkRects`), so a filled area is a handful of shapes however many pixels it covers.
-  Below z15 a heat map, built from the blocks' pixel counts (`/api/heat`), shows where people draw. Your
+  A heat map, built from the blocks' pixel counts (`/api/heat`), shows where people draw: a wide glow
+  on the globe, fading out between z7.5 and z11 as the pixels themselves come into view. Your
   own position is a dot in your team's color with the pixel you're on outlined (dashed while drawing
   is off) and a dark beam turned to the compass heading (`client/src/useHeading.ts`).

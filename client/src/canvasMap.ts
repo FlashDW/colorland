@@ -25,7 +25,7 @@ import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 setWorkerUrl(workerUrl);
 
 /** The heat map shows where people draw while pixels are too small to see, fading out by this zoom. */
-const HEAT_MAX_ZOOM = 15;
+const HEAT_MAX_ZOOM = 11;
 /** Below this map zoom the map is drawn from server-rendered overview tiles only. */
 export const LIVE_MIN_ZOOM = 13.5;
 const GRID_MIN_ZOOM = 16.5;
@@ -382,9 +382,11 @@ export class CanvasMap {
         // out). Weighted by log n: a lone pixel is a soft yellow glow, a few dozen go orange-red,
         // only hundreds go purple.
         'heatmap-weight': ['interpolate', ['linear'], ['ln', ['get', 'n']], 0, 0.3, Math.log(1000), 1.35],
-        'heatmap-intensity': ['interpolate', ['linear'], ['zoom'], 0, 1, 9, 1.3, 14, 1.8],
-        'heatmap-radius': ['interpolate', ['linear'], ['zoom'], 0, 14, 9, 24, 14, 34],
-        'heatmap-opacity': ['interpolate', ['linear'], ['zoom'], 12, 0.85, HEAT_MAX_ZOOM, 0],
+        // Wide and strong on the globe, where a whole city is a few screen pixels, so play shows from
+        // across the world; faded out by HEAT_MAX_ZOOM, where the pixels themselves show.
+        'heatmap-intensity': ['interpolate', ['linear'], ['zoom'], 0, 1.7, 6, 1.4, 9, 1.3],
+        'heatmap-radius': ['interpolate', ['linear'], ['zoom'], 0, 22, 4, 30, 9, 28, HEAT_MAX_ZOOM, 32],
+        'heatmap-opacity': ['interpolate', ['linear'], ['zoom'], 7.5, 0.9, HEAT_MAX_ZOOM, 0],
         'heatmap-color': [
           'interpolate', ['linear'], ['heatmap-density'],
           0, 'rgba(255, 214, 53, 0)',
@@ -564,7 +566,8 @@ export class CanvasMap {
     const nw = lngLatToCell(b.getWest(), b.getNorth(), this.level);
     const se = lngLatToCell(b.getEast(), b.getSouth(), this.level);
     // A globe turned to show the antimeridian: all the way round.
-    if (b.getWest() < -180 || b.getEast() > 180 || b.getWest() > b.getEast()) [nw.x, se.x] = [0, max];
+    const lngs = b.getEast() - b.getWest();
+    if (lngs >= 360 || lngs < 0 || b.getWest() < -180 || b.getEast() > 180) [nw.x, se.x] = [0, max];
     const a = this.heatArea;
     if (!force && a && a.level === level && clamp(nw.x) >= a.x0 && clamp(nw.y) >= a.y0 && clamp(se.x) <= a.x1 && clamp(se.y) <= a.y1) {
       return;
