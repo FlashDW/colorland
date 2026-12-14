@@ -18,6 +18,7 @@ import { TEAMS, TEAM_CODE, TEAM_COLORS, teamOfCode, type ChunkRuns, type FillEve
 import { FILL_SETTLE_MS, type ReplayFill, type ReplayPlan } from '../../shared/replay';
 import { CHUNK_PIXELS, applyRuns as writeRuns, chunkRects } from '../../shared/runs';
 import { api } from './api';
+import { buttonAt, settlePage } from './pageFix';
 import { FX_FADE, FX_HOLD, FillFx, type FxRegion, type ReplayFx } from './fillFx';
 // MapLibre 6 ships its worker as a separate ES module; let Vite bundle it.
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
@@ -286,6 +287,17 @@ export class CanvasMap {
       if (e.originalEvent) this.beforeWorld = null;
     });
     this.map.on('click', (e) => {
+      // A tap meant for one of the game's buttons that reached the map instead (the page had
+      // shifted on the phone; see pageFix.ts): press the button, and put the page back.
+      const tap = e.originalEvent;
+      const meant = tap && 'clientX' in tap ? buttonAt(tap.clientX, tap.clientY) : null;
+      if (meant) {
+        console.warn('[colorland] a tap meant for a button reached the map; putting the page back in place');
+        settlePage();
+        if (meant.tagName === 'INPUT') meant.focus();
+        else meant.click();
+        return;
+      }
       const area = this.areaAt(e.point);
       if (area && this.ev.onAreaClick) return this.ev.onAreaClick(area);
       this.ev.onCellClick(lngLatToCell(e.lngLat.lng, e.lngLat.lat, this.level), this.map.getZoom());

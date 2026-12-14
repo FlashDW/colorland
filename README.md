@@ -289,3 +289,8 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
 - **Tour** (`client/src/Tutorial.tsx`, `client/src/tutorialDemo.ts`): the demo is a made-up
   time-lapse plan (trail pixels, then one fill) played with the time-lapse's own layer and flood
   effect, with your dot moved along it; the card's steps play their stretch of it.
+- **Phones** (`client/src/pageFix.ts`): the page itself is pinned and never scrolls or zooms (the map
+  pans and zooms on its own), and it is put back in place whenever the keyboard closes, the phone
+  turns or the browser comes back from the background. Mobile Safari can otherwise leave it shifted,
+  with taps landing on the map behind the buttons. If a tap still reaches the map where a button is
+  drawn, that button is pressed.
