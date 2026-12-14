@@ -6,13 +6,14 @@
  */
 import {
   setWorkerUrl,
+  LngLat,
   Map as MLMap,
   type GeoJSONSource,
   type MapSourceDataEvent,
   type RasterTileSource,
   type StyleSpecification,
 } from 'maplibre-gl';
-import { CHUNK_SIZE, cellRing, chunkKey, colorToHex, gridToLngLat, lngLatToCell, type Cell } from '../../shared/grid';
+import { CHUNK_SIZE, MAX_LAT, cellRing, chunkKey, colorToHex, gridToLngLat, lngLatToCell, type Cell } from '../../shared/grid';
 import { TEAMS, TEAM_CODE, TEAM_COLORS, teamOfCode, type ChunkRuns, type FillEvent, type ServerConfig, type Team } from '../../shared/protocol';
 import { FILL_SETTLE_MS, type ReplayFill, type ReplayPlan } from '../../shared/replay';
 import { CHUNK_PIXELS, applyRuns as writeRuns, chunkRects } from '../../shared/runs';
@@ -247,6 +248,7 @@ export class CanvasMap {
       touchPitch: false,
       fadeDuration: 0,
       renderWorldCopies: false, // one world: keeps chunk maths simple at the antimeridian
+      transformConstrain: (lngLat, zoom) => this.constrain(lngLat, zoom),
     });
     this.map.touchZoomRotate.disableRotation();
     this.map.keyboard.disableRotation();
@@ -272,6 +274,10 @@ export class CanvasMap {
     this.map.on('zoom', () => this.ev.onZoom(this.map.getZoom()));
     // Dragging the map (not zooming it) stops it following you.
     this.map.on('dragstart', () => this.ev.onUserMove?.());
+    // Moving the map yourself on the world tab: leaving it then keeps your view (see leaveWorld).
+    this.map.on('movestart', (e) => {
+      if (e.originalEvent) this.beforeWorld = null;
+    });
     this.map.on('click', (e) => {
       const area = this.areaAt(e.point);
       if (area && this.ev.onAreaClick) return this.ev.onAreaClick(area);
@@ -287,6 +293,54 @@ export class CanvasMap {
     this.pendingFly = null;
   }
 
+  /**
+   * Where the map may look: zoomed out until the whole world fits on screen with room to spare
+   * (MapLibre's own rule would keep the world filling the screen, so it could never all be seen),
+   * and never so far off the world that it leaves the screen, or leaves a gap when it is bigger.
+   */
+  private constrain(lngLat: LngLat, zoom: number): { center: LngLat; zoom: number } {
+    const { w, h } = this.screen();
+    const max = this.map?.getMaxZoom() ?? this.level - 1.5;
+    zoom = Math.max(this.minZoom(), Math.min(max, zoom));
+    const size = 512 * 2 ** zoom;
+    let [x, y] = toWorldPx(lngLat.lng, lngLat.lat, size);
+    // The center is drawn mid-way between the map's padding (see fitArea), not mid screen.
+    const pad = this.padding();
+    const cx = pad.left + (w - pad.left - pad.right) / 2;
+    const cy = pad.top + (h - pad.top - pad.bottom) / 2;
+    // Smaller than the screen: anywhere on it; bigger: no gap at its edges.
+    const keep = (v: number, before: number, after: number) => {
+      const a = before, b = size - after;
+      return Math.max(Math.min(a, b), Math.min(Math.max(a, b), v));
+    };
+    x = keep(x, cx, w - cx);
+    y = keep(y, cy, h - cy);
+    return { center: new LngLat(...fromWorldPx(x, y, size)), zoom };
+  }
+
+  /** The map's padding (see fitArea), every side a number. */
+  private padding(): Pad {
+    const p = this.map?.getPadding();
+    return { top: p?.top ?? 0, bottom: p?.bottom ?? 0, left: p?.left ?? 0, right: p?.right ?? 0 };
+  }
+
+  private screen() {
+    return { w: this.container.clientWidth || 512, h: this.container.clientHeight || 512 };
+  }
+
+  /** As far out as the map goes: the whole world at a third of the screen's short side. */
+  private minZoom() {
+    const { w, h } = this.screen();
+    return Math.max(-2, Math.log2(Math.min(w, h) / 512) - 1.5);
+  }
+
+  /** The part of the screen the leaderboard panel and the bars leave free. */
+  private panelPadding() {
+    return window.innerWidth <= 720
+      ? { top: 80, bottom: Math.round(window.innerHeight * 0.56) + 16, left: 24, right: 24 }
+      : { top: 90, bottom: 150, left: 60, right: 400 };
+  }
+
   private addLayers() {
     const m = this.map;
     const world = cellRing(0, 0, this.level, 2 ** this.level, 2 ** this.level);
@@ -299,6 +353,20 @@ export class CanvasMap {
         'fill-color': '#ffffff',
         'fill-antialias': false,
         'fill-opacity': ['interpolate', ['linear'], ['zoom'], 3, 0.05, 12, 0.3, 16, 0.45, 19, 0.5],
+      },
+    });
+    // The whole world in the color of the team winning it (the world leaderboard: setWorldTint).
+    m.addSource('world-tint', { type: 'geojson', data: fc([{ type: 'Feature', properties: {}, geometry: { type: 'Polygon', coordinates: [world] } }]) });
+    m.addLayer({
+      id: 'world-tint',
+      type: 'fill',
+      source: 'world-tint',
+      paint: {
+        'fill-color': '#ffffff',
+        'fill-opacity': 0,
+        'fill-opacity-transition': { duration: 700, delay: 0 },
+        'fill-color-transition': { duration: 700, delay: 0 },
+        'fill-antialias': false,
       },
     });
     // Under the overview tiles: where the pixels are big enough to see, they draw over the glow.
@@ -942,14 +1010,78 @@ export class CanvasMap {
     return [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()];
   }
 
-  /** Shows a whole area, leaving room for the panel that covers part of the map. */
+  /**
+   * Fits an area into the part of the screen the leaderboard panel leaves free. The map keeps that
+   * padding (its center drawn mid free area) until unpad: MapLibre never lets the center past the
+   * world's edge, so on a phone the whole world could not otherwise sit above the panel.
+   */
   fitArea([w, s, e, n]: [number, number, number, number], maxZoom: number) {
     if (!this.ready) return;
-    const phone = window.innerWidth <= 720;
-    const padding = phone
-      ? { top: 80, bottom: Math.round(window.innerHeight * 0.56) + 16, left: 24, right: 24 }
-      : { top: 90, bottom: 150, left: 60, right: 400 };
-    this.map.fitBounds([[w, s], [e, n]], { padding, maxZoom, duration: 900 });
+    this.map.fitBounds([[w, s], [e, n]], { padding: this.panelPadding(), absolutePadding: true, maxZoom, duration: 900 });
+  }
+
+  /** The view before the world tab zoomed out, to go back to (until you move the map yourself). */
+  private beforeWorld: { center: [number, number]; zoom: number; padding: Pad } | null = null;
+
+  /** Shows the whole world in the part of the screen the leaderboard panel leaves free. */
+  fitWorld() {
+    if (!this.ready) return;
+    this.beforeWorld ??= { center: this.map.getCenter().toArray(), zoom: this.map.getZoom(), padding: this.padding() };
+    const { w, h } = this.screen();
+    const padding = this.panelPadding();
+    const free = Math.min(w - padding.left - padding.right, h - padding.top - padding.bottom);
+    const zoom = Math.max(this.minZoom(), Math.log2(Math.max(1, free) / 512));
+    this.map.flyTo({ center: [0, 0], zoom, bearing: 0, padding, duration: 900, essential: true });
+  }
+
+  /**
+   * Leaving the world tab: flies back to the view from before it, keeping the panel's room if the
+   * panel is still open. False if there is none to go back to (you moved the map yourself).
+   */
+  leaveWorld(panelOpen: boolean) {
+    const back = this.beforeWorld;
+    this.beforeWorld = null;
+    if (!this.ready || !back) return false;
+    const center = panelOpen ? back.center : this.unpadded(back.center, back.zoom, back.padding);
+    const [lng, lat] = center;
+    if (back.zoom - this.map.getZoom() > 1.5) this.prepareFlyIn(lngLatToCell(lng, lat, this.level));
+    this.map.flyTo({ center, zoom: back.zoom, padding: panelOpen ? back.padding : NO_PAD, duration: 1100, essential: true });
+    return true;
+  }
+
+  /** Back to the map's center mid screen once the panel is gone, keeping the view where it can. */
+  unpad() {
+    if (!this.ready) return;
+    const p = this.padding();
+    if (!p.top && !p.bottom && !p.left && !p.right) return;
+    const center = this.unpadded(this.map.getCenter().toArray(), this.map.getZoom(), p);
+    this.map.easeTo({ center, padding: NO_PAD, duration: 450 });
+  }
+
+  /**
+   * The center that shows a view without padding: the place mid screen. Past the world's edge (a
+   * small world on a phone), the world's middle instead, as the center can't go there.
+   */
+  private unpadded([lng, lat]: [number, number], zoom: number, p: Pad): [number, number] {
+    const { w, h } = this.screen();
+    const size = 512 * 2 ** zoom;
+    const [cx, cy] = toWorldPx(lng, lat, size);
+    let x = cx + w / 2 - (p.left + (w - p.left - p.right) / 2);
+    let y = cy + h / 2 - (p.top + (h - p.top - p.bottom) / 2);
+    if (x < 0 || x > size) x = size / 2;
+    if (y < 0 || y > size) y = size / 2;
+    return fromWorldPx(x, y, size);
+  }
+
+  private worldTint: string | null = null;
+
+  /** Tints the whole world in a team's color (null: none), fading in and out. */
+  setWorldTint(color: string | null) {
+    if (!this.ready || color === this.worldTint) return;
+    const m = this.map;
+    if (color) m.setPaintProperty('world-tint', 'fill-color', color);
+    m.setPaintProperty('world-tint', 'fill-opacity', color ? 0.32 : 0);
+    this.worldTint = color;
   }
 
   /** Cell rectangle currently on screen (for time-lapse requests). */
@@ -1126,3 +1258,16 @@ export class CanvasMap {
     this.map?.remove();
   }
 }
+
+/** Web-mercator pixel position of a place on a world `size` pixels across. */
+function toWorldPx(lng: number, lat: number, size: number): [number, number] {
+  const sin = Math.sin((Math.max(-MAX_LAT, Math.min(MAX_LAT, lat)) * Math.PI) / 180);
+  return [((lng + 180) / 360) * size, (0.5 - Math.log((1 + sin) / (1 - sin)) / (4 * Math.PI)) * size];
+}
+
+function fromWorldPx(x: number, y: number, size: number): [number, number] {
+  return [(x / size) * 360 - 180, (Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / size))) * 180) / Math.PI];
+}
+
+type Pad = { top: number; bottom: number; left: number; right: number };
+const NO_PAD: Pad = { top: 0, bottom: 0, left: 0, right: 0 };

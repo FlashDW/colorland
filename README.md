@@ -64,7 +64,9 @@ township is used, and where OpenStreetMap has neither, the area within about 13 
 OpenStreetMap too, and country borders from [Natural Earth](https://www.naturalearthdata.com/)
 (public domain). While the leaderboard is open, the map shows the borders of every neighbourhood,
 city or country (whichever tab is open), each filled with the color of the team holding the most
-pixels there: tap one to see its leaderboard. Neighbourhood borders come from a free, shared map
+pixels there: tap one to see its leaderboard. The **World** tab zooms out to the whole planet,
+tinted the color of the team holding the most pixels; leaving it flies back to where you were (you
+can also zoom out that far yourself). Neighbourhood borders come from a free, shared map
 server, so the first look at a brand-new place can take a minute or two (the panel says when it is
 still loading); the server looks them up ahead of time wherever players have been or drawn, and
 after that they are kept and appear at once. The **time-lapse** button replays how the area on

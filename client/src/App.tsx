@@ -676,6 +676,24 @@ export function App() {
       ? board.board
       : null;
   const shownState: BoardState = liveWorld ? (world ? 'ready' : 'loading') : boardState;
+  // The world tab: the map shows the whole world, in the color of the team winning it.
+  const worldOpen = boardOpen && scope === 'world';
+  const worldTint = worldOpen && shownBoard?.scope === 'world' ? leaderFill(shownBoard.teams) || null : null;
+  const wasWorld = useRef(false);
+  useEffect(() => {
+    const m = cm.current;
+    if (worldOpen) {
+      setFollow(false);
+      m?.fitWorld();
+    } else if (!(wasWorld.current && m?.leaveWorld(boardOpen)) && !boardOpen) {
+      // The panel's gone: the map's center back mid screen (see CanvasMap.fitArea).
+      m?.unpad();
+    }
+    wasWorld.current = worldOpen;
+  }, [worldOpen, boardOpen]);
+  useEffect(() => {
+    cm.current?.setWorldTint(worldTint);
+  }, [worldTint]);
 
   // ---- time-lapse ----
   const startReplay = async () => {
