@@ -24,6 +24,7 @@ import { FX_FADE, FX_HOLD, FillFx, type FxRegion, type ReplayFx } from './fillFx
 // MapLibre 6 ships its worker as a separate ES module; let Vite bundle it.
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 import { SERVER } from './native';
+import { startupMark } from './startupLog';
 
 setWorkerUrl(workerUrl);
 
@@ -253,6 +254,7 @@ export class CanvasMap {
 
   async init(center?: [number, number], zoom?: number) {
     const style = await loadStyle();
+    startupMark(style === BLANK_STYLE ? 'map style not reached (blank map)' : 'map style loaded');
     if (this.destroyed) return;
     this.map = new MLMap({
       container: this.container,
@@ -274,6 +276,8 @@ export class CanvasMap {
     this.map.touchZoomRotate.disableRotation();
     this.map.keyboard.disableRotation();
     await new Promise<void>((res) => this.map.once('load', () => res()));
+    startupMark('map loaded');
+    this.map.once('idle', () => startupMark('map drawn'));
     if (this.destroyed) return;
     this.addLayers();
     this.fx = new FillFx(this.map, this.level);

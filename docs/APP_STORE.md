@@ -24,8 +24,9 @@ costs Apple's **$99 a year** for the Apple Developer Program; GitHub's Macs are 
   Log in tab says so, with a link to the website).
 - **The build** (`.github/workflows/ios.yml`): every change to the game is built for the iPhone
   simulator on GitHub's Macs and opened there on the biggest iPhone, so an app that doesn't build,
-  closes by itself or comes up blank shows up as a red ✗ on GitHub. Each run keeps a screenshot
-  of the app's first screen (open the run → **Artifacts** → `simulator`). Run by hand with
+  closes by itself, never finishes drawing its map or doesn't show the sign-up card shows up as a
+  red ✗ on GitHub. Each run keeps two screenshots of the app's first screen (open the run →
+  **Artifacts** → `simulator`). Run by hand with
   **upload** ticked, it builds the real, signed app and sends it to Apple.
 
 ## 1. Join the Apple Developer Program

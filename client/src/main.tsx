@@ -6,6 +6,10 @@ import { App } from './App';
 import { ErrorBoundary } from './ErrorBoundary';
 import { isApp } from './native';
 import { keepPageInPlace } from './pageFix';
+import { startupMark, startupWatch } from './startupLog';
+
+startupMark('page script running');
+startupWatch();
 
 keepPageInPlace();
 // The iPhone app behaves like an app, not a page (see .native-app in styles.css).

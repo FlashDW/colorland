@@ -1,4 +1,5 @@
 import { Capacitor } from '@capacitor/core';
+import { startupMark } from './startupLog';
 
 /**
  * The game as an iPhone app (Capacitor: these same pages, in an app), not in a browser. The app
@@ -66,5 +67,6 @@ export function keepScreenOn(): () => void {
 
 /** Once the game is on screen, the app's launch screen gives way to it. */
 export function appReady() {
+  startupMark('game on screen');
   if (isApp) import('@capacitor/splash-screen').then(({ SplashScreen }) => SplashScreen.hide()).catch(() => {});
 }

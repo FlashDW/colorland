@@ -54,6 +54,10 @@ jobs:
           xcodebuild -version
 
       - name: Build the game's pages into the app
+        env:
+          # The simulator build's page says how its start is going (client/src/startupLog.ts),
+          # which the check below reads. Not in the build that goes to the App Store.
+          VITE_STARTUP_LOG: ${{ !inputs.upload && '1' || '' }}
         run: |
           npm ci --no-audit --no-fund
           npm run app:build
@@ -94,25 +98,41 @@ jobs:
           xcrun simctl launch --console-pty "$udid" "$bundle" > "$out/console.txt" 2>&1 &
           launcher=$!
 
-          # The game hides the launch screen each time it is on screen (appReady in client/src/native.ts).
+          # The game hides the launch screen once it is on screen (appReady in client/src/native.ts).
           shown() { grep -cE "To Native -> +SplashScreen hide" "$out/console.txt" || true; }
           for _ in $(seq 1 180); do
             [ "$(shown)" -ge 1 ] && break
             sleep 1
           done
-          sleep 20 # time for the map to draw
-          # If iOS restarted the page meanwhile, wait for the game to be back before the screenshot.
-          if grep -q "WebView process terminated" "$out/console.txt"; then
-            echo "::warning::iOS restarted the app's page while it ran (\"WebView process terminated\"); waiting for it to come back."
-            for _ in $(seq 1 120); do
-              [ "$(shown)" -ge 2 ] && break
+          # Then the page says when the map has drawn (client/src/startupLog.ts). If iOS restarts
+          # the page meanwhile, that starts again.
+          drawn() {
+            awk '/WebView process terminated|\[startup\] [0-9]+ ms: page script running/ { d = 0 }
+                 /\[startup\] [0-9]+ ms: map drawn/ { d = 1 } END { print d + 0 }' "$out/console.txt"
+          }
+          logged=""
+          for _ in $(seq 1 30); do
+            grep -q "\[startup\]" "$out/console.txt" && { logged=1; break; }
+            sleep 1
+          done
+          if [ -n "$logged" ]; then
+            for _ in $(seq 1 300); do
+              [ "$(drawn)" = 1 ] && break
               sleep 1
             done
+          else
+            echo "::warning::The page's startup log is missing from the app's output; waiting 20 seconds instead."
             sleep 20
           fi
+          sleep 5 # time to paint what was drawn
           xcrun simctl io "$udid" screenshot "$out/first-launch.png" > /dev/null
+          sleep 25
+          xcrun simctl io "$udid" screenshot "$out/half-a-minute-later.png" > /dev/null
           running=$(xcrun simctl spawn "$udid" launchctl list | grep -c "UIKitApplication:$bundle" || true)
           kill "$launcher" 2> /dev/null || true
+          if grep -q "WebView process terminated" "$out/console.txt"; then
+            echo "::warning::iOS restarted the app's page while it ran (\"WebView process terminated\"); see below for why."
+          fi
 
           { grep -E "\[error\]|JS ERROR" "$out/console.txt" || true; } | sort -u | head -20 | while IFS= read -r line; do echo "::warning::$line"; done
           failed=""
@@ -120,8 +140,10 @@ jobs:
             echo "::error::The app's page never loaded."; failed=1
           elif ! grep -qE "To Native -> +SplashScreen hide" "$out/console.txt"; then
             echo "::error::The page loaded, but the game never came up."; failed=1
+          elif [ -n "$logged" ] && [ "$(drawn)" != 1 ]; then
+            echo "::error::The game came up, but its map never finished drawing (see the page's [startup] lines below)."; failed=1
           elif ! node scripts/check-screenshot.mjs "$out/first-launch.png"; then
-            echo "::error::The game came up, but the screen looks empty (see the screenshot)."; failed=1
+            echo "::error::The game came up, but its first screen isn't there (see the screenshot)."; failed=1
           fi
           [ "${running:-0}" -gt 0 ] || { echo "::error::The app closed by itself."; failed=1; }
 
@@ -145,13 +167,15 @@ jobs:
             { grep -iE "terminat|crash|memory|limit|kill|jetsam|exceed|unresponsive|watchdog" "$out/webkit-log.txt" || true; } | tail -60
             echo "::endgroup::"
           fi
-          # A small copy of the screenshot right in the log, for anyone who can't download artifacts.
-          if sips -Z 720 "$out/first-launch.png" --out "$RUNNER_TEMP/small.png" > /dev/null; then
-            echo "::group::The screenshot, small (PNG as base64)"
-            base64 -i "$RUNNER_TEMP/small.png"
-            echo
-            echo "::endgroup::"
-          fi
+          # Small copies of the screenshots right in the log, for anyone who can't download artifacts.
+          for shot in first-launch half-a-minute-later; do
+            if sips -Z 720 "$out/$shot.png" --out "$RUNNER_TEMP/small.png" > /dev/null; then
+              echo "::group::Screenshot $shot, small (PNG as base64)"
+              base64 -i "$RUNNER_TEMP/small.png"
+              echo
+              echo "::endgroup::"
+            fi
+          done
           [ -z "$failed" ] || exit 1
           echo "::notice::Colorland opened on $name and is running. The screenshot is under this run's Artifacts (simulator)."
 

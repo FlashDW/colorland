@@ -38,6 +38,7 @@ import { askForCompass, useHeading } from './useHeading';
 import { LocationHelp } from './LocationHelp';
 import { clearTrip, extendTrail, holdFix, lateFixes, loadTrip, RESUME_MAX_MS, saveTrip, type Fix, type SavedTrip, type Walk } from './trip';
 import { appReady, buzz, isApp, keepScreenOn, SERVER } from './native';
+import { startupMark } from './startupLog';
 
 type Panel = null | { kind: 'leaderboard' } | { kind: 'profile'; username: string } | { kind: 'location' };
 type Toast = { id: number; text: string; tone: 'ok' | 'info' | 'error' };
@@ -252,12 +253,14 @@ export function App() {
       api.config().then(
         (c) => {
           if (stopped) return;
+          startupMark('server answered');
           // The Google and Apple buttons are for web pages: the app offers the other ways in.
           setConfig(isApp ? { ...c, signIn: { ...c.signIn, google: null, apple: null } } : c);
           setConfigError(false);
         },
         () => {
           if (stopped) return;
+          startupMark('server not reached; trying again');
           setConfigError(true);
           timer = window.setTimeout(load, 2000);
         },
