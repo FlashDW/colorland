@@ -68,6 +68,9 @@ export const api = {
   unlinkLogin: (token: string, provider: LoginProvider) =>
     post(`/api/signin/${provider}/unlink`, {}, token).then((r) => json<{ ok: true; account: Account }>(r)),
   logout: (token: string) => post('/api/logout', {}, token).catch(() => undefined),
+  /** Deletes the account and everything it made: with its password, or else its username typed out. */
+  deleteAccount: (token: string, proof: { password: string } | { username: string }) =>
+    post('/api/account/delete', proof, token).then((r) => json<{ ok: true }>(r)),
   setPassword: (token: string, password: string, current?: string) =>
     post('/api/password', { password, current }, token).then((r) => json<{ ok: true; signedOutOthers: boolean }>(r)),
   me: (token: string) =>

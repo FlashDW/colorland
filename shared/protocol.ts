@@ -215,6 +215,8 @@ export interface ChunkRuns {
   cx: number;
   cy: number;
   runs: number[];
+  /** Live updates only: pixels no longer drawn (an account was deleted), as [start, length, …]. */
+  cleared?: number[];
 }
 
 /**

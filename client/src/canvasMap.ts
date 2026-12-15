@@ -17,7 +17,7 @@ import {
 import { CHUNK_SIZE, MAX_LAT, cellRing, chunkKey, colorToHex, gridToLngLat, lngLatToCell, type Cell } from '../../shared/grid';
 import { TEAMS, TEAM_CODE, TEAM_COLORS, teamOfCode, type ChunkRuns, type FillEvent, type ServerConfig, type Team } from '../../shared/protocol';
 import { FILL_SETTLE_MS, type ReplayFill, type ReplayPlan } from '../../shared/replay';
-import { CHUNK_PIXELS, applyRuns as writeRuns, chunkRects } from '../../shared/runs';
+import { CHUNK_PIXELS, applyRuns as writeRuns, chunkRects, clearRuns } from '../../shared/runs';
 import { api } from './api';
 import { buttonAt, settlePage } from './pageFix';
 import { FX_FADE, FX_HOLD, FillFx, type FxRegion, type ReplayFx } from './fillFx';
@@ -25,6 +25,9 @@ import { FX_FADE, FX_HOLD, FillFx, type FxRegion, type ReplayFx } from './fillFx
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 
 setWorkerUrl(workerUrl);
+
+/** A live update to a chunk's team codes: pixels drawn, and any no longer drawn. */
+const writeUpdate = (teams: Uint8Array, u: ChunkRuns) => writeRuns(teams, u.runs) && (!u.cleared || clearRuns(teams, u.cleared));
 
 /** The heat map shows where people draw while pixels are too small to see, fading out by this zoom. */
 const HEAT_MAX_ZOOM = 11;
@@ -154,7 +157,7 @@ function circle(lng: number, lat: number, meters: number, steps = 40): GeoJSON.P
 interface ChunkState {
   teams: Uint8Array;
   /** While it loads: the live updates that came meanwhile, applied again on top of what loads. */
-  pending: number[][] | null;
+  pending: ChunkRuns[] | null;
   /** Its drawn pixels as a few rectangles (see chunkRects), until it changes. */
   features: GeoJSON.Feature[] | null;
   /**
@@ -695,7 +698,7 @@ export class CanvasMap {
       // What loaded, then the changes since (they come in order, so the newest wins).
       const teams = new Uint8Array(CHUNK_PIXELS);
       writeRuns(teams, runs);
-      for (const r of state.pending ?? []) writeRuns(teams, r);
+      for (const u of state.pending ?? []) writeUpdate(teams, u);
       state.teams = teams;
       state.pending = null;
       state.features = null;
@@ -718,8 +721,8 @@ export class CanvasMap {
   /** Pixels that changed, live from the server (for chunks on screen). */
   applyRuns(update: ChunkRuns) {
     const state = this.chunks.get(chunkKey(update.cx, update.cy));
-    if (!state || !writeRuns(state.teams, update.runs)) return;
-    state.pending?.push(update.runs);
+    if (!state || !writeUpdate(state.teams, update)) return;
+    state.pending?.push(update);
     state.features = null;
     this.queueRender();
   }

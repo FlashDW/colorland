@@ -1278,6 +1278,10 @@ export function App() {
           players={world?.players}
           onClose={() => setPanel(null)}
           onSignOut={signOut}
+          onDeleted={() => {
+            signOut();
+            say('Your account was deleted.', 'ok');
+          }}
           signIn={config?.signIn ?? null}
           onAccount={(account) => setMe((m) => m && { ...m, account })}
           onTutorial={() => me && startTour(me.team)}

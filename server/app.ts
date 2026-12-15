@@ -50,7 +50,7 @@ import {
   type SignInReply,
   type Team,
 } from '../shared/protocol.js';
-import { runsOf } from '../shared/runs.js';
+import { runsOf, spansOf } from '../shared/runs.js';
 import { holesAt, inSpans, spanIndex, type SpanIndex } from './enclose.js';
 
 export interface AppOptions {
@@ -531,6 +531,33 @@ export function createApp(opts: AppOptions) {
     }
     accountChanged(player.id);
     res.json({ ok: true, signedOutOthers: !!existing });
+  });
+
+  /**
+   * Delete your account, and everything it made (see Store.deletePlayer). To be sure it's you:
+   * your password, or for an account without one, your username typed out.
+   */
+  app.post('/api/account/delete', async (req, res) => {
+    const player = playerOf(req);
+    if (!player) return res.status(401).json({ error: 'Unknown player' });
+    const hash = store.passwordHash(player.id);
+    if (hash) {
+      const key = String(player.id);
+      const now = Date.now();
+      const wait = passwordByPlayer.retryAfter(key, now);
+      if (wait) return tooMany(res, wait);
+      passwordByPlayer.record(key, now);
+      if (!(await verifyPassword(String(req.body?.password ?? ''), hash))) {
+        return res.status(403).json({ error: 'Your password is wrong.', field: 'password' });
+      }
+      passwordByPlayer.reset(key);
+    } else if (String(req.body?.username ?? '').trim().toLowerCase() !== player.username.toLowerCase()) {
+      return res.status(400).json({ error: `Type your username, ${player.username}, to confirm.`, field: 'username' });
+    }
+    // (Deleted meanwhile, e.g. from another device: done already.)
+    if (!store.playerById(player.id)) return res.json({ ok: true });
+    deleteAccount(player.id);
+    res.json({ ok: true });
   });
 
   // ---------- email: confirming an address, and resetting a forgotten password ----------
@@ -1135,6 +1162,39 @@ export function createApp(opts: AppOptions) {
       if (id !== null && id !== actorId) io.to(`p:${id}`).emit('me', ownStats(id));
     }
   };
+  /** An account was deleted: its big loops stop filling in, and its pixels come off the map. */
+  const deleteAccount = (id: number) => {
+    for (let k = fills.length - 1; k >= 0; k--) {
+      const job = fills[k];
+      if (job.playerId !== id) continue;
+      fills.splice(k, 1);
+      const rooms = fillRooms(job.spans);
+      if (rooms.length) io.to(rooms).emit('fillDone', { id: job.id }); // (no rooms would mean everyone)
+    }
+    const erased = store.deletePlayer(id);
+    disconnectSessions(id);
+    // Whoever watches those chunks sees them go.
+    const byChunk = new Map<string, { cx: number; cy: number; at: number[] }>();
+    for (const c of erased) {
+      const { cx, cy } = chunkOf(c);
+      const key = chunkKey(cx, cy);
+      let e = byChunk.get(key);
+      if (!e) {
+        byChunk.set(key, (e = { cx, cy, at: [] }));
+        tiles.invalidate(c.x, c.y);
+      }
+      e.at.push((c.y - cy * CHUNK_SIZE) * CHUNK_SIZE + c.x - cx * CHUNK_SIZE);
+    }
+    for (const [key, { cx, cy, at }] of byChunk) {
+      io.to(`c:${key}`).emit('runs', { cx, cy, runs: [], cleared: spansOf(at) } satisfies ChunkRuns);
+    }
+    boardCache.clear();
+    teamCache.clear();
+    scheduleLeaderboard();
+    scheduleOverview();
+    console.log(`[account] an account was deleted (${erased.length} pixels came off the map)`);
+  };
+
   // ---- loops flooding in on the map ----
   let fillSeq = 0;
   /** The chunk rooms someone is in that a loop's fill reaches (spans in order of rows). */

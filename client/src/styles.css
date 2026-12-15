@@ -329,6 +329,10 @@ button:disabled { cursor: default; }
 .secondary:disabled { opacity: 0.45; }
 .link { font-size: 14px; font-weight: 600; color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
 .link.danger { color: var(--danger); }
+.danger-btn { height: 40px; padding: 0 16px; border-radius: 10px; background: var(--danger); color: #fff; font-weight: 650; font-size: 14px; }
+.danger-btn:disabled { opacity: 0.45; }
+.delete-account { margin-top: 4px; padding: 12px; border-radius: 12px; background: #fdecea; }
+.delete-account p { color: #5f2120; }
 .link.inline { font-size: inherit; color: inherit; }
 .area-status { display: block; margin-top: 2px; }
 .area-actions { display: flex; gap: 14px; margin-top: 4px; }

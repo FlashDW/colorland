@@ -250,6 +250,88 @@ export function LeaderboardPanel({
   );
 }
 
+/** Deleting your account, behind a confirmation: your password, or your username typed out. */
+function DeleteAccount({
+  token,
+  username,
+  hasPassword,
+  onDeleted,
+}: {
+  token: string;
+  username: string;
+  hasPassword: boolean;
+  onDeleted: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [proof, setProof] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  if (!open) {
+    return (
+      <button className="link danger small-link" onClick={() => setOpen(true)}>
+        Delete account…
+      </button>
+    );
+  }
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      await api.deleteAccount(token, hasPassword ? { password: proof } : { username: proof });
+      onDeleted();
+    } catch (err) {
+      setError((err as Error).message);
+      setBusy(false);
+    }
+  };
+  return (
+    <form className="pw-form delete-account" onSubmit={submit}>
+      <p className="small">
+        <strong>Delete your account?</strong> Your pixels come off the map, and your account, trips, achievements, email
+        and sign-ins are erased for good. This can't be undone.
+      </p>
+      {hasPassword ? (
+        <input
+          type="password"
+          placeholder="Your password"
+          aria-label="Your password"
+          value={proof}
+          onChange={(e) => setProof(e.target.value)}
+          autoComplete="current-password"
+        />
+      ) : (
+        <input
+          placeholder={`Type ${username} to confirm`}
+          aria-label="Your username"
+          value={proof}
+          onChange={(e) => setProof(e.target.value)}
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
+        />
+      )}
+      {error && <p className="small error">{error}</p>}
+      <div className="pw-actions">
+        <button className="danger-btn" disabled={busy || !proof.trim()}>
+          {busy ? 'Deleting…' : 'Delete my account'}
+        </button>
+        <button
+          type="button"
+          className="link"
+          onClick={() => {
+            setOpen(false);
+            setProof('');
+            setError('');
+          }}
+        >
+          Cancel
+        </button>
+      </div>
+    </form>
+  );
+}
+
 function PasswordForm({
   token,
   hasPassword,
@@ -495,6 +577,7 @@ export function ProfilePanel({
   players,
   onClose,
   onSignOut,
+  onDeleted,
   signIn,
   onAccount,
   onTutorial,
@@ -505,6 +588,8 @@ export function ProfilePanel({
   players: number | undefined;
   onClose: () => void;
   onSignOut: () => void;
+  /** Your account was deleted. */
+  onDeleted: () => void;
   /** The ways to log in this server offers. */
   signIn: ServerConfig['signIn'] | null;
   /** Your ways to log in changed. */
@@ -583,6 +668,9 @@ export function ProfilePanel({
             <div className="account">
               {me?.account && <LoginMethods token={token} account={me.account} signIn={signIn} onAccount={onAccount} />}
               <button className="link danger" onClick={onSignOut}>Log out on this device</button>
+              {me?.account && (
+                <DeleteAccount token={token} username={me.username} hasPassword={me.account.hasPassword} onDeleted={onDeleted} />
+              )}
             </div>
           )}
         </div>

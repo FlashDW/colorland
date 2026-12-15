@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { basename, dirname, join } from 'node:path';
 
@@ -43,10 +43,15 @@ export function copyDatabaseOnce(from: string, to: string): boolean {
   }
 }
 
+/** Copies saved before an upgrade or a map reset (colorland-before-….db) are kept this long. */
+export const ONE_OFF_COPY_DAYS = 30;
+
 /**
  * Keeps one copy of the database per day in a "backups" folder next to it
- * (colorland-YYYY-MM-DD.db), deleting all but the newest `keep`. Makes today's copy if it is
- * missing (safe while the game is running) and returns its path; otherwise returns null.
+ * (colorland-YYYY-MM-DD.db), deleting all but the newest `keep`, and the copies saved before
+ * upgrades once they are ONE_OFF_COPY_DAYS old (so deleted accounts don't live on in them). Makes
+ * today's copy if it is missing (safe while the game is running) and returns its path; otherwise
+ * returns null.
  */
 export function backupDatabase(dbPath: string, keep: number, now = new Date()): string | null {
   if (!(keep > 0) || !existsSync(dbPath)) return null;
@@ -68,5 +73,9 @@ export function backupDatabase(dbPath: string, keep: number, now = new Date()): 
     .filter((f) => /^.+-\d{4}-\d{2}-\d{2}\.db$/.test(f) && f.startsWith(`${name}-`))
     .sort();
   for (const f of copies.slice(0, Math.max(0, copies.length - keep))) rmSync(join(dir, f), { force: true });
+  for (const f of readdirSync(dir)) {
+    if (!f.startsWith(`${name}-before-`) || !f.endsWith('.db')) continue;
+    if (now.getTime() - statSync(join(dir, f)).mtimeMs > ONE_OFF_COPY_DAYS * 86_400_000) rmSync(join(dir, f), { force: true });
+  }
   return file;
 }

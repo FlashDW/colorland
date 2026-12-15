@@ -148,8 +148,8 @@ location (±150 m to be located, ±40 m to draw).
 The accounts listed in `LOCATION_TESTERS` (usernames, comma-separated; set it empty to turn this
 off) get the Simulate location panel everywhere, the live site and phones included, to set their
 location by hand. If it is not set, only the owner's account `wbk2011` gets it, and only the one
-made before 16 December 2026 (so a new server's `wbk2011` is an ordinary player). Their real GPS fixes keep the normal precision
-rules. Pixels drawn this way count like any others.
+made before 16 December 2026 (so a new server's `wbk2011` is an ordinary player). Their real GPS
+fixes keep the normal precision rules. Pixels drawn this way count like any others.
 
 ### Where the game data lives
 
@@ -194,8 +194,14 @@ it in and add the DNS record Railway shows at your registrar. Railway sets up HT
 
 The game's privacy policy is at `/privacy` (linked from the sign-up screen and the profile; Google
 asks for it). Add `CONTACT_EMAIL` in Railway with the address players should write to about their
-data or deleting their account; it is shown on that page. If what the game stores changes, update
-`server/privacy.ts` to match.
+data; it is shown on that page. If what the game stores changes, update `server/privacy.ts` to match.
+
+Players delete their own account at the bottom of their profile (**Delete account…**, confirmed
+with their password, or their username for accounts without one). It is erased straight away:
+the account, its sign-ins, email, devices, counts and achievements, its pixels on the map (what
+others drew over since stays theirs) and its strokes in the time-lapse. The daily backups age out
+in `BACKUPS` days, and the copies saved before upgrades and map resets after 30 days, so nothing
+of it is kept longer than that. (The App Store requires deleting an account in the app.)
 
 Usernames and passwords always work. The rest turn on when their settings are in Railway's
 **Variables** tab (the server log's `Sign-in:` line says which are on); any can be left out.

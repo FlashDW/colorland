@@ -1,7 +1,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -13,7 +13,7 @@ import { TileRenderer } from '../server/tiles.js';
 import { assembleRings, hoodOutline, makeHood, Neighbourhoods, overpassProvider, parseOverpass, pointInRings, TooBigError, type Hood } from '../server/neighbourhoods.js';
 import { createServer, get } from 'node:http';
 import { gridToLngLat, lineCells, lngLatToCell, loopInterior, loopSpans, type Cell } from '../shared/grid.js';
-import { applyRuns } from '../shared/runs.js';
+import { applyRuns, clearRuns } from '../shared/runs.js';
 import { planReplay } from '../shared/replay.js';
 import {
   LATE_FIX_MAX_MS,
@@ -1343,6 +1343,101 @@ test('big loops still filling in when the server stops are finished first', asyn
   }
 });
 
+test('deleting your account erases it everywhere and takes its pixels off the map', async () => {
+  const token = (await register('leaver', 'leaverpass')).body.token as string;
+  const id = app.store.playerByName('leaver')!.id;
+  const carolId = app.store.playerByName('carol')!.id;
+  app.store.setTeam(id, 'red');
+  app.store.addLogin('google', 'g-leaver', id);
+  app.store.setEmail(id, 'leaver@example.com');
+  app.store.createEmailLink(id, 'reset', 'leaver@example.com', 60_000);
+  // A trip of 5 pixels, and a watcher of that part of the map.
+  const s = await joinGame(token);
+  const from = at(0, 2600);
+  await startAt(s, from);
+  await walk(s, row({ x: from.x + 1, y: from.y }, 5));
+  assert.equal(drawnIn(from.x, from.y, from.x + 5, from.y).length, 5);
+  // Carol takes one of them; that one stays hers.
+  app.store.paint(from.x + 2, from.y, 'blue', carolId);
+  const watcher = await connected(connect(url, { transports: ['websocket'], forceNew: true }));
+  watcher.emit('subscribe', { keys: [`${from.x >> 8}:${from.y >> 8}`] });
+  await new Promise((r) => setTimeout(r, 100));
+  const cleared = new Promise<ChunkRuns>((res) => watcher.on('runs', (u: ChunkRuns) => u.cleared && res(u)));
+  const gone = new Promise<string>((res) => s.on('disconnect', res));
+  const del = (body: object, t = token) => post('/api/account/delete', body, t);
+
+  assert.equal((await del({ password: 'nope' })).status, 403, 'the password is needed');
+  assert.equal((await del({ password: 'leaverpass' }, 'made-up')).status, 401);
+  assert.deepEqual((await del({ password: 'leaverpass' })).body, { ok: true });
+  assert.equal(await gone, 'io server disconnect', 'its devices are signed out');
+  // Its pixels came off the map, for watchers too; Carol's stayed.
+  assert.deepEqual(drawnIn(from.x, from.y, from.x + 5, from.y).map((p) => [p.x - from.x, p.team]), [[2, 'blue']]);
+  const u = await cleared;
+  const teams = new Uint8Array(256 * 256).fill(1);
+  assert.ok(clearRuns(teams, u.cleared));
+  const i0 = (from.y & 255) * 256 + (from.x & 255);
+  assert.deepEqual([...teams.slice(i0, i0 + 6)], [1, 0, 1, 0, 0, 0], 'the 4 still its own');
+  // Nothing of it is left: not the account, its sign-ins, email, history or counts.
+  assert.equal(app.store.playerByName('leaver'), undefined);
+  assert.equal(app.store.playerByLogin('google', 'g-leaver'), undefined);
+  assert.equal(app.store.playerByEmail('leaver@example.com'), undefined);
+  assert.equal((await fetch(`${url}/api/me`, { headers: { authorization: `Bearer ${token}` } })).status, 401);
+  assert.equal((await post('/api/login', { username: 'leaver', password: 'leaverpass' })).status, 401);
+  assert.equal((await fetch(`${url}/api/players/leaver`)).status, 404);
+  const db = (app.store as unknown as { db: DatabaseSync }).db;
+  for (const table of ['sessions', 'held', 'strokes', 'ownership', 'progress', 'progress_marks', 'emails', 'logins', 'email_links']) {
+    assert.equal((db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE player_id = ?`).get(id) as { n: number }).n, 0, table);
+  }
+  assert.equal(app.store.edits(from.x, from.y, from.x + 5, from.y, 100).length, 1, 'only Carol\'s pixel is in the time-lapse');
+  // Drawing over where it was works as usual, and the name is free again.
+  assert.ok(app.store.paint(from.x + 3, from.y, 'blue', carolId));
+  assert.equal((await register('leaver')).status, 200);
+});
+
+test('an account without a password is deleted by typing its username', async () => {
+  const p = app.store.createPlayer('nopassword', null);
+  const del = (username: string) => post('/api/account/delete', { username }, p.token);
+  assert.deepEqual((await del('someone')).body, { error: 'Type your username, nopassword, to confirm.', field: 'username' });
+  assert.equal((await del(' NoPassword ')).status, 200);
+  assert.equal(app.store.playerByName('nopassword'), undefined);
+});
+
+test('a big loop still filling in when its player deletes the account stops, and leaves nothing behind', async () => {
+  const dev = createApp({ ...baseOpts, dbPath: join(dir, 'leavefill.db'), devLocationAllowed: true });
+  const base = `http://localhost:${await dev.listen()}`;
+  try {
+    const { token } = await (
+      await fetch(`${base}/api/register`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username: 'quitter', password: 'secret123' }),
+      })
+    ).json();
+    const s = await connected(connect(base, { auth: { token }, transports: ['websocket'], forceNew: true }));
+    const sim = (c: Cell) => s.emitWithAck('location', { ...spot(c), accuracy: 0, simulated: true }) as Promise<LocationStatus>;
+    await setDrawing(s, true);
+    const side = 600;
+    const corners: [number, number][] = [];
+    for (let i = 0; i < side; i += 50) corners.push([i, 0]);
+    for (let i = 0; i < side; i += 50) corners.push([side, i]);
+    for (let i = side; i > 0; i -= 50) corners.push([i, side]);
+    for (let i = side; i > 0; i -= 50) corners.push([0, i]);
+    for (const [dx, dy] of corners) assert.ok((await sim(at(dx, dy))).ok);
+    const last = await sim(at(0, 0));
+    assert.ok(last.ok && last.drawn?.filling, JSON.stringify(last));
+    const r = await fetch(`${base}/api/account/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ password: 'secret123' }),
+    });
+    assert.equal(r.status, 200);
+    await new Promise((res) => setTimeout(res, 300));
+    assert.equal(dev.store.chunk(field.x, field.y, field.x + side, field.y + side).length, 0);
+  } finally {
+    await dev.close();
+  }
+});
+
 // The real first-version layout, foreign keys included (they once made an upgrade fail).
 test('a first-version database starts the new game afresh, keeping accounts and sign-ins, and a copy', () => {
   const folder = join(dir, 'v0');
@@ -1527,9 +1622,21 @@ test('a copy of the database is kept each day, and only the newest few', () => {
     const first = backupDatabase(path, 2, day(1));
     assert.ok(first && existsSync(first), 'made while the game is running');
     assert.equal(backupDatabase(path, 2, day(1)), null, 'one per day');
+    // Copies saved before upgrades are kept for 30 days.
+    const oneOff = (name: string, d: number) => {
+      const f = join(dir, 'backed', 'backups', `colorland-before-${name}.db`);
+      writeFileSync(f, '');
+      utimesSync(f, day(d), day(d));
+    };
+    oneOff('old', -28);
+    oneOff('recent', 1);
     backupDatabase(path, 2, day(2));
     backupDatabase(path, 2, day(3));
-    assert.deepEqual(readdirSync(join(dir, 'backed', 'backups')).sort(), ['colorland-2026-12-02.db', 'colorland-2026-12-03.db']);
+    assert.deepEqual(readdirSync(join(dir, 'backed', 'backups')).sort(), [
+      'colorland-2026-12-02.db',
+      'colorland-2026-12-03.db',
+      'colorland-before-recent.db',
+    ]);
     assert.equal(backupDatabase(path, 0, day(4)), null, 'off');
   } finally {
     store.close();

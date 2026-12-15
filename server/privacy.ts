@@ -98,8 +98,13 @@ storage. The game sets no tracking cookies.</p>
 
 <h2>Keeping and deleting your data</h2>
 <p>Your account and what you've drawn are kept while your account exists. You can remove your email
-and disconnect Google or Apple at any time in your profile, under Logging in. To delete your account
-or ask about your data, ${reach}.</p>
+and disconnect Google or Apple at any time in your profile, under Logging in.</p>
+<p>You can delete your account yourself, at the bottom of your profile ("Delete account"). That erases
+it straight away: your username, password, email, Google and Apple sign-ins, signed-in devices,
+achievements and counts are deleted, your pixels come off the map (pixels other players have drawn
+over since are theirs), and your trips leave the time-lapse. The game's backup copies of its data
+are replaced as they age: what was deleted is gone from them within 30 days. To ask about your data,
+${reach}.</p>
 
 <h2>Children</h2>
 <p>Colorland is not meant for children under 13, and doesn't knowingly keep data about them. If you

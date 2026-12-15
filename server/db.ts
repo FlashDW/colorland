@@ -92,6 +92,9 @@ export const MAP_RESET = 2;
 /** What a map reset erases. */
 const MAP_TABLES = ['blocks', 'held', 'strokes', 'ownership', 'progress', 'progress_marks'];
 
+/** Everything kept about a player, by table (see deletePlayer): each has a player_id column. */
+const PLAYER_TABLES = ['sessions', 'held', 'strokes', 'ownership', 'progress', 'progress_marks', 'emails', 'logins', 'email_links'];
+
 const TEAM_CHECK = `CHECK (team IN (${TEAMS.map((t) => `'${t}'`).join(', ')}))`;
 const PLAYERS = (name: string) => `
   CREATE TABLE IF NOT EXISTS ${name} (
@@ -371,6 +374,10 @@ export class Store {
       playerCount: p('SELECT COUNT(*) AS n FROM players'),
       addOwned: p(`INSERT INTO ownership (player_id, owned) VALUES (?, ?)
                    ON CONFLICT (player_id) DO UPDATE SET owned = owned + excluded.owned`),
+      // (Losing pixels: only players who hold some, and still have an account.)
+      takeOwned: p('UPDATE ownership SET owned = owned - ? WHERE player_id = ?'),
+      dropBlock: p('DELETE FROM blocks WHERE id = ?'),
+      heldTilesOf: p('SELECT DISTINCT tile FROM held WHERE player_id = ?'),
       block: p('SELECT data FROM blocks WHERE id = ?'),
       putBlock: p('INSERT OR REPLACE INTO blocks (id, n, sx, sy, last_team, last_at, data) VALUES (?, ?, ?, ?, ?, ?, ?)'),
       blocks: p('SELECT id, n, sx, sy, last_team, last_at, data FROM blocks WHERE id BETWEEN ? AND ?'),
@@ -892,7 +899,10 @@ export class Store {
         }
         if (changed) this.putBlock(id, b);
       }
-      for (const [id, n] of owned) if (n) this.q.addOwned.run(id, n);
+      for (const [id, n] of owned) {
+        if (n > 0) this.q.addOwned.run(id, n);
+        else if (n < 0) this.q.takeOwned.run(-n, id);
+      }
       this.applyHeld(held);
       if (opts.history !== false && out.length) {
         this.recordCells(playerId, code, out.map(({ pixel: { x, y } }) => ({ x, y, t: now })));
@@ -903,6 +913,52 @@ export class Store {
       throw e;
     }
     return out;
+  }
+
+  /**
+   * Deletes an account and everything it made: its pixels come off the map (pixels others have
+   * drawn over since are theirs, and stay), its strokes leave the time-lapse, and its sessions,
+   * sign-ins, email, counts and achievements go. Returns the pixels that came off the map.
+   */
+  deletePlayer(playerId: number): Cell[] {
+    const erased: Cell[] = [];
+    const tiles = this.q.heldTilesOf.all(playerId) as { tile: string }[];
+    const side = 2 ** this.placeShift;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      // Where they hold pixels: the tiles of their held counts.
+      for (const { tile } of tiles) {
+        const [, tx, ty] = tile.split(':').map(Number);
+        for (const r of this.blocks(tx * side, ty * side, tx * side + side - 1, ty * side + side - 1, true)) {
+          const b = decodeBlock(r.data!);
+          const { bx, by } = blockXY(r.id);
+          let left = 0, changed = false;
+          for (let i = 0; i < BLOCK_PIXELS; i++) {
+            if (!b.team[i]) continue;
+            if (b.owner[i] !== playerId) {
+              left++;
+              continue;
+            }
+            b.team[i] = 0;
+            b.owner[i] = 0;
+            b.minute[i] = 0;
+            erased.push({ x: bx * BLOCK + (i & (BLOCK - 1)), y: by * BLOCK + (i >> BLOCK_SHIFT) });
+            changed = true;
+          }
+          if (!changed) continue;
+          if (left) this.putBlock(r.id, b);
+          else this.q.dropBlock.run(r.id);
+        }
+      }
+      for (const table of PLAYER_TABLES) this.db.prepare(`DELETE FROM ${table} WHERE player_id = ?`).run(playerId);
+      this.db.prepare('DELETE FROM players WHERE id = ?').run(playerId);
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+    for (const key of this.openStrokes.keys()) if (key.startsWith(`${playerId}:`)) this.openStrokes.delete(key);
+    return erased;
   }
 
   /**

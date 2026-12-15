@@ -28,6 +28,29 @@ export function runsOf(pixels: { i: number; team: number }[]): number[] {
   return runs;
 }
 
+/** Runs [start, length, …] of chunk positions (in any order, each once): consecutive ones are joined. */
+export function spansOf(positions: number[]): number[] {
+  const sorted = [...positions].sort((a, b) => a - b);
+  const out: number[] = [];
+  for (const i of sorted) {
+    const k = out.length - 2;
+    if (k >= 0 && out[k] + out[k + 1] === i) out[k + 1]++;
+    else out.push(i, 1);
+  }
+  return out;
+}
+
+/** Makes pixels undrawn: runs [start, length, …] (see spansOf). Returns false if they don't fit in a chunk. */
+export function clearRuns(teams: Uint8Array, cleared: unknown): boolean {
+  if (!Array.isArray(cleared) || cleared.length % 2) return false;
+  for (let k = 0; k < cleared.length; k += 2) {
+    const [start, length] = [cleared[k], cleared[k + 1]];
+    if (!Number.isInteger(start) || !Number.isInteger(length) || start < 0 || length < 1 || start + length > teams.length) return false;
+  }
+  for (let k = 0; k < cleared.length; k += 2) teams.fill(0, cleared[k], cleared[k] + cleared[k + 1]);
+  return true;
+}
+
 /** Writes runs into a chunk's team codes. Returns false if they don't fit in a chunk. */
 export function applyRuns(teams: Uint8Array, runs: unknown): boolean {
   if (!Array.isArray(runs) || runs.length % 3) return false;
