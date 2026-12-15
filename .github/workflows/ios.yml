@@ -56,11 +56,8 @@ jobs:
       - name: Build the game's pages into the app
         env:
           # The simulator build's page says how its start is going (client/src/startupLog.ts),
-          # which the check below reads, and draws its map at one pixel per point: at the phone's
-          # three, the simulator's graphics give out on GitHub's virtual Macs (see canvasMap.ts).
-          # Neither is in the build that goes to the App Store.
+          # which the check below reads. Not in the build that goes to the App Store.
           VITE_STARTUP_LOG: ${{ !inputs.upload && '1' || '' }}
-          VITE_MAP_PIXEL_RATIO: ${{ !inputs.upload && '1' || '' }}
         run: |
           npm ci --no-audit --no-fund
           npm run app:build
