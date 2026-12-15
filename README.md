@@ -145,9 +145,10 @@ so you can try the game without going outside), and it accepts the rough Wi-Fi l
 report. Players coming in through the phone link never get these: they need a real, precise
 location (±150 m to be located, ±40 m to draw).
 
-The accounts listed in `LOCATION_TESTERS` (usernames, comma-separated; `wbk2011` if it is not set,
-and set it empty to turn this off) get the Simulate location panel everywhere, the live site and
-phones included, to set their location by hand. Their real GPS fixes keep the normal precision
+The accounts listed in `LOCATION_TESTERS` (usernames, comma-separated; set it empty to turn this
+off) get the Simulate location panel everywhere, the live site and phones included, to set their
+location by hand. If it is not set, only the owner's account `wbk2011` gets it, and only the one
+made before 16 December 2026 (so a new server's `wbk2011` is an ordinary player). Their real GPS fixes keep the normal precision
 rules. Pixels drawn this way count like any others.
 
 ### Where the game data lives

@@ -176,7 +176,12 @@ export function demoScene(at: Cell, team: Team, rival: Team): DemoScene {
     };
   };
 
-  const rivalOut = [...rivalCells].map((k) => k.split(',').map(Number)).filter(([x, y]) => outside.has(key(x, y)));
+  // (The rival's patch reaches past the loop's box, where the flood above doesn't go: outside is
+  // whatever is neither in the loop nor on the trail.)
+  const inLoop = new Set(inside.map(([x, y]) => key(x, y)));
+  const rivalOut = [...rivalCells]
+    .filter((k) => !inLoop.has(k) && !trail.has(k))
+    .map((k) => k.split(',').map(Number));
   const mid = (cells: number[][]) => ({
     x: at.x + cells.reduce((s, c) => s + c[0], 0) / cells.length + 0.5,
     y: at.y + cells.reduce((s, c) => s + c[1], 0) / cells.length + 0.5,

@@ -432,10 +432,10 @@ export function App() {
   );
   /** Adds what a fix drew to this trip, and says so when it closed a loop. */
   const countDrawn = (drawn: DrawnStep, now: boolean) => {
-    const { painted, meters, loops = 0, filled = 0, filling = 0 } = drawn;
+    const { painted, meters, loops = 0, filled = 0, filling = 0, bigLoops = filling ? 1 : 0 } = drawn;
     if (live.current.drawing) setTrail(extendTrail(trail.current, drawn));
-    // (A big loop counts once it is filled in: see 'loopFilled'.)
-    const smallLoops = filled ? loops - (filling ? 1 : 0) : 0;
+    // (Big loops count once they are filled in: see 'loopFilled'.)
+    const smallLoops = filled ? Math.max(0, loops - bigLoops) : 0;
     if (painted || meters) setWalk((w) => ({ painted: w.painted + painted, meters: w.meters + meters, loops: w.loops + smallLoops }));
     if (now) setNote(drawn.note ?? '');
     if (filling) say(`Big loop closed! Filling in about ${plural(filling, 'pixel')}…`, 'ok');
@@ -704,7 +704,8 @@ export function App() {
       setFollow(true);
       m.flyTo(g.lng, g.lat);
     } else if (m && back) m.restoreView(back);
-    if (start) startDrawing();
+    // (Already drawing, e.g. a trip carried on meanwhile: that trip goes on.)
+    if (start && !live.current.drawing) startDrawing();
   };
 
   // ---- leaderboards, and the areas they rank drawn on the map ----

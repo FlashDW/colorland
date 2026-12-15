@@ -147,11 +147,17 @@ test('an email given at sign-up is confirmed by a link, then logs in and resets 
   const byEmail = await post('/api/login', { username: 'MAILER1@example.com', password: 'secret123' });
   assert.equal(byEmail.body.username, 'mailer1');
   assert.deepEqual((await post('/api/login', { username: 'mailer1@example.com', password: 'nope' })).body, { error: 'Wrong email or password.' });
-  // Someone else can't use it.
+  // Someone else can't use it, and isn't told whose it is: their account is made and shows the
+  // address as waiting, like any other, while its owner gets a note (no link: it can't be confirmed).
+  mails.length = 0;
   const taken = await post('/api/register', { username: 'mailer2', password: 'secret123', email: 'mailer1@example.com' });
-  assert.equal(taken.status, 409);
-  assert.equal(taken.body.field, 'email');
-  assert.equal(app.store.playerByName('mailer2'), undefined);
+  assert.ok(taken.body.token, JSON.stringify(taken.body));
+  assert.equal(mails.length, 1);
+  assert.equal(mails[0].to, 'mailer1@example.com');
+  assert.match(mails[0].text, /already belongs to your account/);
+  assert.doesNotMatch(mails[0].text, /confirm=/);
+  assert.equal(((await me(taken.body.token)) as PlayerStats).account?.pendingEmail, 'mailer1@example.com');
+  assert.equal(app.store.playerByEmail('mailer1@example.com')?.username, 'mailer1');
   assert.equal((await post('/api/register', { username: 'mailer3', password: 'secret123', email: 'not-an-email' })).status, 400);
 
   // Forgot the password: by username or email, the link goes to the confirmed address.
@@ -186,8 +192,11 @@ test('an email can be added, changed and removed from the profile', async () => 
   assert.equal(added.body.account.pendingEmail, 'pro@example.com');
   await post('/api/email/confirm', { token: lastLink('confirm') });
   assert.equal(((await me(body.token)) as PlayerStats).account?.email, 'pro@example.com');
-  // Another account's address: refused.
-  assert.equal((await post('/api/email', { email: 'MAILER1@example.com' }, body.token)).status, 409);
+  // Another account's address: answered like any other (its owner gets a note; nothing to confirm).
+  mails.length = 0;
+  const other = await post('/api/email', { email: 'MAILER1@example.com' }, body.token);
+  assert.deepEqual(other.body.account, { hasPassword: true, email: 'pro@example.com', pendingEmail: 'MAILER1@example.com', logins: [] });
+  assert.match(mails[0].text, /already belongs to your account/);
   // A change waits for its confirmation (the old one keeps working meanwhile), and can be called off.
   const change = await post('/api/email', { email: 'pro2@example.com' }, body.token);
   assert.deepEqual(change.body.account, { hasPassword: true, email: 'pro@example.com', pendingEmail: 'pro2@example.com', logins: [] });
@@ -200,6 +209,18 @@ test('an email can be added, changed and removed from the profile', async () => 
   // Removed.
   assert.equal((await post('/api/email', { email: null }, body.token)).body.account.email, null);
   assert.equal((await post('/api/email', { email: 'x@example.com' })).status, 401);
+});
+
+test('an address gets only a few emails an hour, however many accounts ask', async () => {
+  mails.length = 0;
+  for (const name of ['spam1', 'spam2']) {
+    const { body } = await post('/api/register', { username: name, password: 'secret123' });
+    for (let i = 0; i < 2; i++) {
+      const r = await post('/api/email', { email: i ? 'Target@example.com' : 'target@example.com' }, body.token);
+      assert.equal(r.body.account.pendingEmail.toLowerCase(), 'target@example.com', 'the same answer every time');
+    }
+  }
+  assert.equal(mails.filter((m) => m.to.toLowerCase() === 'target@example.com').length, 3);
 });
 
 test('signing in with Google or Apple: a username the first time, the same account after', async () => {

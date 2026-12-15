@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { io as connect, type Socket } from 'socket.io-client';
-import { clientIp, createApp, isDirectLocal, type AppOptions } from '../server/app.js';
+import { clientIp, createApp, isDirectLocal, OWNER_TESTER, type AppOptions } from '../server/app.js';
 import { Store } from '../server/db.js';
 import { backupDatabase, copyDatabaseOnce, defaultDbPath } from '../server/storage.js';
 import { TileRenderer } from '../server/tiles.js';
@@ -1163,6 +1163,184 @@ test('accounts named in locationTesters may set their location by hand on the li
   const o = await joinGame(other, tunnel);
   const refused = await goTo(o, at(0, 210), { accuracy: 0, simulated: true });
   assert.equal(refused.ok, false);
+});
+
+test('with no list of testers, only the owner\'s own account (made before the cutoff) may set its location by hand', async () => {
+  const solo = createApp({ ...baseOpts, dbPath: join(dir, 'owner.db') });
+  const base = `http://localhost:${await solo.listen()}`;
+  try {
+    const signUp = async (username: string) =>
+      (await (await fetch(`${base}/api/register`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username, password: 'secret123' }),
+      })).json()).token as string;
+    const canSet = async (token: string) =>
+      ((await (await fetch(`${base}/api/me`, { headers: { authorization: `Bearer ${token}` } })).json()) as PlayerStats).canSetLocation === true;
+    const owner = await signUp(OWNER_TESTER.username);
+    const other = await signUp('someoneelse');
+    const db = (solo.store as unknown as { db: DatabaseSync }).db;
+    const madeAt = (name: string, t: number) => db.prepare('UPDATE players SET created_at = ? WHERE username = ?').run(t, name);
+    madeAt(OWNER_TESTER.username, OWNER_TESTER.madeBefore - 86_400_000);
+    madeAt('someoneelse', OWNER_TESTER.madeBefore - 86_400_000);
+    assert.equal(await canSet(owner), true, 'the owner\'s account');
+    assert.equal(await canSet(other), false);
+    // The same name taken on a new server, later: an ordinary player.
+    madeAt(OWNER_TESTER.username, OWNER_TESTER.madeBefore);
+    assert.equal(await canSet(owner), false);
+  } finally {
+    await solo.close();
+  }
+});
+
+test('a refused fix leaves the last good one in place: a jump after it is still caught', async () => {
+  const t = (await register('jumper')).body.token as string;
+  const s = await joinGame(t);
+  assert.equal((await goTo(s, at(0, 300))).ok, true);
+  // Refused (no testing tools; too imprecise), then a fix 50 km away a moment later.
+  assert.equal((await goTo(s, at(0, 300), { accuracy: 0, simulated: true })).ok, false);
+  assert.equal((await goTo(s, at(0, 300), { accuracy: 5000 })).ok, false);
+  const far = await locate(s, LAT + 0.45, LNG);
+  assert.deepEqual(far, { ok: false, reason: 'Location jump rejected.' });
+  // Somewhere near is fine.
+  assert.equal((await goTo(s, at(1, 300))).ok, true);
+});
+
+test('tries sent all at once are counted too: logins, password changes and sign-ups', async () => {
+  const from = (ip: string) => ({ 'content-type': 'application/json', 'cf-connecting-ip': ip, 'cf-ray': 'test' });
+  const send = (path: string, body: object, ip: string, token?: string) =>
+    fetch(`${url}${path}`, {
+      method: 'POST',
+      headers: { ...from(ip), ...(token ? { authorization: `Bearer ${token}` } : {}) },
+      body: JSON.stringify(body),
+    }).then((r) => r.status);
+  const count = (statuses: number[], code: number) => statuses.filter((s) => s === code).length;
+
+  // Logins: 10 wrong passwords per account, whatever letter case its name is typed in.
+  await register('burstme', 'rightpass');
+  const logins = await Promise.all(
+    Array.from({ length: 30 }, (_, i) => send('/api/login', { username: i % 2 ? 'BURSTME' : 'burstme', password: `wrong${i}xx` }, '203.0.113.21')),
+  );
+  assert.deepEqual([count(logins, 401), count(logins, 429)], [10, 20], logins.join());
+  assert.equal(await send('/api/login', { username: 'burstme', password: 'rightpass' }, '203.0.113.22'), 429, 'the account waits');
+  // A name nobody has: wrong, like any other.
+  assert.deepEqual(
+    (await post('/api/login', { username: 'nobody-at-all', password: 'whatever1' })).body,
+    { error: 'Wrong username or password.' },
+  );
+
+  // Password changes: 10 wrong current passwords.
+  const t = (await register('pwburst')).body.token as string;
+  const changes = await Promise.all(
+    Array.from({ length: 15 }, (_, i) => send('/api/password', { password: 'newpass12', current: `wrong${i}xx` }, '203.0.113.23', t)),
+  );
+  assert.deepEqual([count(changes, 403), count(changes, 429)], [10, 5], changes.join());
+
+  // Sign-ups: 20 an hour from one visitor.
+  const signUps = await Promise.all(
+    Array.from({ length: 25 }, (_, i) => send('/api/register', { username: `burst${i}x`, password: 'secret123' }, '203.0.113.24')),
+  );
+  assert.deepEqual([count(signUps, 200), count(signUps, 429)], [20, 5], signUps.join());
+});
+
+test('a failure making an account says so, rather than that the name is taken', async () => {
+  const make = app.store.createPlayer;
+  app.store.createPlayer = () => {
+    throw new Error('disk I/O error');
+  };
+  try {
+    const r = await register('unlucky');
+    assert.equal(r.status, 500);
+    assert.match(r.body.error, /Couldn't make the account/);
+  } finally {
+    app.store.createPlayer = make;
+  }
+  assert.equal((await register('unlucky')).status, 200);
+  assert.deepEqual((await register('UNLUCKY')).body, { error: 'That name is taken.' });
+});
+
+test('one move that closes many loops fills some at once and the rest in the background, and the server stays up', async () => {
+  let clock = Date.now();
+  const comb = createApp({ ...baseOpts, dbPath: join(dir, 'comb.db'), now: () => clock });
+  const base = `http://localhost:${await comb.listen()}`;
+  try {
+    const { token, team } = await (
+      await fetch(`${base}/api/register`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username: 'combber', password: 'secret123' }),
+      })
+    ).json();
+    const id = comb.store.playerByName('combber')!.id;
+    // A comb of the team's pixels: 10 pockets, 5 × 3800 pixels each, open to the south, where the
+    // player then walks past all of them in one move.
+    const X0 = field.x + 3, Y0 = field.y, W = 6, D = 3801, K = 10;
+    const cells: Cell[] = [];
+    for (let k = 0; k <= K; k++) for (let y = Y0 - D; y <= Y0 - 1; y++) cells.push({ x: X0 + k * W, y });
+    for (let x = X0; x <= X0 + K * W; x++) cells.push({ x, y: Y0 - D });
+    comb.store.paintCells(cells, team, id);
+    const s = await connected(connect(base, { auth: { token }, transports: ['websocket'], forceNew: true }));
+    const pocket = (W - 1) * (D - 1);
+    let filledLater = 0, bigDone = 0;
+    const allDone = new Promise<void>((res) =>
+      s.on('loopFilled', ({ filled }: { filled: number }) => {
+        filledLater += filled;
+        if (++bigDone === K - 1) res();
+      }),
+    );
+    await setDrawing(s, true);
+    assert.ok((await goTo(s, { x: X0 - 2, y: Y0 })).ok);
+    clock += 10_000;
+    const r = await goTo(s, { x: X0 + K * W + 2, y: Y0 });
+    assert.ok(r.ok && r.drawn, JSON.stringify(r));
+    assert.equal(r.drawn.loops, K);
+    assert.equal(r.drawn.filled, pocket, 'one pocket at once (no more than 20,000 pixels)');
+    assert.equal(r.drawn.bigLoops, K - 1);
+    assert.equal(r.drawn.filling, (K - 1) * pocket);
+    assert.equal((await fetch(`${base}/api/config`)).status, 200, 'still up');
+    await allDone;
+    assert.equal(filledLater, (K - 1) * pocket);
+    const combPixels = new Set(cells.map((c) => `${c.x}:${c.y}`)).size;
+    assert.equal(comb.store.statsById(id).owned, combPixels + K * pocket + (K * W + 5), 'the comb, every pocket, and the trail');
+  } finally {
+    await comb.close();
+  }
+});
+
+test('big loops still filling in when the server stops are finished first', async () => {
+  const dev = createApp({ ...baseOpts, dbPath: join(dir, 'stopfill.db'), devLocationAllowed: true });
+  const base = `http://localhost:${await dev.listen()}`;
+  const { token } = await (
+    await fetch(`${base}/api/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 'stopper', password: 'secret123' }),
+    })
+  ).json();
+  const s = await connected(connect(base, { auth: { token }, transports: ['websocket'], forceNew: true }));
+  const sim = (c: Cell) => s.emitWithAck('location', { ...spot(c), accuracy: 0, simulated: true }) as Promise<LocationStatus>;
+  // Round a square 600 pixels across, 50 a move: the last move closes it, and the server stops at once.
+  const side = 600;
+  try {
+    await setDrawing(s, true);
+    const corners: [number, number][] = [];
+    for (let i = 0; i < side; i += 50) corners.push([i, 0]);
+    for (let i = 0; i < side; i += 50) corners.push([side, i]);
+    for (let i = side; i > 0; i -= 50) corners.push([i, side]);
+    for (let i = side; i > 0; i -= 50) corners.push([0, i]);
+    for (const [dx, dy] of corners) assert.ok((await sim(at(dx, dy))).ok);
+    const last = await sim(at(0, 0));
+    assert.ok(last.ok && last.drawn?.filling, JSON.stringify(last));
+  } finally {
+    s.close();
+    await dev.close();
+  }
+  const store = new Store(join(dir, 'stopfill.db'), LEVEL);
+  try {
+    assert.equal(store.statsById(store.playerByName('stopper')!.id).owned, (side + 1) * (side + 1));
+  } finally {
+    store.close();
+  }
 });
 
 // The real first-version layout, foreign keys included (they once made an upgrade fail).

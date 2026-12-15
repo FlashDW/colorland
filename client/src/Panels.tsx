@@ -516,9 +516,18 @@ export function ProfilePanel({
   const [other, setOther] = useState<PlayerStats | null>(null);
   const [err, setErr] = useState('');
   useEffect(() => {
+    setErr('');
     if (isMe) return;
     setOther(null);
-    api.player(username).then(setOther, (e: Error) => setErr(e.message));
+    // (Another player opened meanwhile: this answer is old news.)
+    let current = true;
+    api.player(username).then(
+      (p) => current && setOther(p),
+      (e: Error) => current && setErr(e.message),
+    );
+    return () => {
+      current = false;
+    };
   }, [username, isMe]);
   const s = isMe ? me : other;
   return (

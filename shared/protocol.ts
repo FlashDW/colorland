@@ -188,6 +188,8 @@ export interface DrawnStep {
    * sent 'loopFilled' ({ filled }: how many turned their color) when it is done.
    */
   filling?: number;
+  /** Of `loops`, how many are big ones being filled in the background (counted when done). */
+  bigLoops?: number;
   /** Why this fix drew nothing (too imprecise), to show the player. */
   note?: string;
   /** The cells the trail went through on this move, in order: x, y, x, y… (for the trail highlight). */

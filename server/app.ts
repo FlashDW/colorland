@@ -5,10 +5,10 @@ import { resolve } from 'node:path';
 import { Server, type Socket } from 'socket.io';
 import { Store, type LoginProvider, type Painted, type Player } from './db.js';
 import { IdTokens, SignInError, type Identity } from './oauth.js';
-import { confirmMail, resetMail, type Mailer } from './mail.js';
+import { confirmMail, resetMail, takenMail, type Mailer } from './mail.js';
 import { privacyPage } from './privacy.js';
 import { TileRenderer } from './tiles.js';
-import { hashPassword, hashToken, newToken, PASSWORD_MIN, Throttle, validPassword, verifyPassword } from './auth.js';
+import { checkPassword, hashPassword, hashToken, ipKey, newToken, PASSWORD_MIN, Throttle, validPassword, verifyPassword } from './auth.js';
 import { readFileSync } from 'node:fs';
 import { hoodOutline, Neighbourhoods, pointInRings, TILE_LEVEL as HOOD_TILE_LEVEL, type Hood, type HoodProvider } from './neighbourhoods.js';
 import { Places, PLACE_TILE_LEVEL, type PlaceProvider, type ShapeProvider } from './places.js';
@@ -69,7 +69,10 @@ export interface AppOptions {
   devLocationAllowed: boolean;
   /** Only browsers on the host computer itself (not via tunnel/proxy) get the testing tools. */
   localTools: boolean;
-  /** Usernames that may set their location by hand from anywhere (no looser accuracy). */
+  /**
+   * Usernames that may set their location by hand from anywhere (no looser accuracy). Not given:
+   * the owner's account (see OWNER_TESTER).
+   */
   locationTesters?: string[];
   nearbyRadius: number;
   /** Where neighbourhood boundaries come from; null disables lookups (radius fallback only). */
@@ -244,6 +247,12 @@ const COUNTRY_NAMES = new Map<string, string>(
   ),
 );
 
+/**
+ * With no LOCATION_TESTERS, the game's owner may set their location by hand: their account, made
+ * before this date (so whoever takes the name on another server doesn't get it).
+ */
+export const OWNER_TESTER = { username: 'wbk2011', madeBefore: Date.UTC(2026, 11, 16) };
+
 export function createApp(opts: AppOptions) {
   const L = opts.gridLevel;
   const store = new Store(opts.dbPath, L);
@@ -260,12 +269,18 @@ export function createApp(opts: AppOptions) {
     const captured = painted.filter((p) => p.prevTeam !== null && p.prevTeam !== team).length;
     store.recordProgress(playerId, { painted: painted.length, distance: Math.round(meters), captured, loops }, days);
   };
+  const testers = opts.locationTesters && new Set(opts.locationTesters.map((u) => u.trim().toLowerCase()).filter(Boolean));
+  /** May set their location by hand: a named tester, or with no list, the owner's own account. */
+  const isTester = (player: { id: number; username: string } | null | undefined) =>
+    !!player &&
+    (testers
+      ? testers.has(player.username.toLowerCase())
+      : player.username.toLowerCase() === OWNER_TESTER.username && store.createdAt(player.id) < OWNER_TESTER.madeBefore);
   /** A player's own stats: with their progress toward achievements. */
-  const testers = new Set((opts.locationTesters ?? []).map((u) => u.trim().toLowerCase()).filter(Boolean));
-  const isTester = (player: { username: string } | null | undefined) => !!player && testers.has(player.username.toLowerCase());
   const ownStats = (id: number): PlayerStats => {
     const stats = store.statsById(id);
-    return { ...stats, progress: store.progress(id), ...(isTester(stats) && { canSetLocation: true as const }) };
+    const tester = isTester({ id, username: stats.username });
+    return { ...stats, progress: store.progress(id), ...(tester && { canSetLocation: true as const }) };
   };
 
   const backfill = () => {
@@ -368,11 +383,14 @@ export function createApp(opts: AppOptions) {
   const loginByIp = new Throttle(50, 15 * 60_000);
   const signupByIp = new Throttle(20, 60 * 60_000);
   const passwordByPlayer = new Throttle(10, 15 * 60_000);
+  /** Who is asking, for these limits: their IP (an IPv6 address by its /64 network). */
+  const visitor = (req: Request) => ipKey(clientIp(req.socket.remoteAddress, req.headers, opts.clientIpHeader));
   const tooMany = (res: Response, ms: number) =>
     res.status(429).json({ error: `Too many attempts. Try again in ${Math.max(1, Math.ceil(ms / 60_000))} min.` });
   // Emails: at most a few an hour to any one account, and from any one address.
   const mailByPlayer = new Throttle(5, 60 * 60_000);
   const mailByIp = new Throttle(20, 60 * 60_000);
+  const mailTo = new Throttle(3, 60 * 60_000);
   const mailer = opts.mailer ?? null;
   const emailOn = publicConfig.signIn.email;
   /** Where links in emails lead: the site's address (in development, the address the request came to). */
@@ -429,24 +447,26 @@ export function createApp(opts: AppOptions) {
     const rawEmail = emailOn ? String(req.body?.email ?? '').trim() : '';
     const email = rawEmail ? emailAddress(rawEmail) : null;
     if (rawEmail && !email) return res.status(400).json({ error: "That email address doesn't look right.", field: 'email' });
-    if (store.playerByName(username)) return res.status(409).json({ error: 'That name is taken.' });
-    if (email && store.playerByEmail(email)) {
-      return res.status(409).json({ error: 'That email is already used by another account.', field: 'email' });
-    }
-    // Sign-ups from the computer running the server are never limited; visitors are.
+    // Sign-ups from the computer running the server are never limited; visitors are. Counted before
+    // the slow part, so a burst of sign-ups sent at once can't all get through.
     const local = isDirectLocal(req.socket.remoteAddress, req.headers);
-    const ip = clientIp(req.socket.remoteAddress, req.headers, opts.clientIpHeader);
-    const wait = local ? 0 : signupByIp.retryAfter(ip);
+    const ip = visitor(req);
+    const now = Date.now();
+    const wait = local ? 0 : signupByIp.retryAfter(ip, now);
     if (wait) return tooMany(res, wait);
+    if (store.playerByName(username)) return res.status(409).json({ error: 'That name is taken.' });
+    if (!local) signupByIp.record(ip, now);
+    let p: ReturnType<Store['createPlayer']>;
     try {
-      const hash = await hashPassword(password);
-      const p = store.createPlayer(username, hash);
-      if (!local) signupByIp.record(ip);
-      if (email) await sendConfirm(req, p, email).catch(() => {});
-      res.json(authResult(p, p.token));
-    } catch {
-      res.status(409).json({ error: 'That name is taken.' });
+      p = store.createPlayer(username, await hashPassword(password));
+    } catch (e) {
+      if (!local) signupByIp.forgive(ip, now);
+      if (/UNIQUE/i.test(String((e as Error).message))) return res.status(409).json({ error: 'That name is taken.' });
+      console.error(`[register] ${(e as Error).message}`);
+      return res.status(500).json({ error: "Couldn't make the account just now. Try again." });
     }
+    if (email) await askToConfirm(req, p, email).catch(() => {});
+    res.json(authResult(p, p.token));
   });
 
   app.post('/api/login', async (req, res) => {
@@ -454,19 +474,23 @@ export function createApp(opts: AppOptions) {
     const username = String(req.body?.username ?? '').trim();
     const password = String(req.body?.password ?? '');
     const byEmail = username.includes('@');
-    const ip = clientIp(req.socket.remoteAddress, req.headers, opts.clientIpHeader);
-    const nameKey = username.toLowerCase();
-    const wait = Math.max(loginByName.retryAfter(nameKey), loginByIp.retryAfter(ip));
-    if (wait) return tooMany(res, wait);
+    const ip = visitor(req);
     const named = byEmail ? store.playerByEmail(username)?.username : username;
     const row = named ? store.authRow(named) : undefined;
-    const ok = !!row && (await verifyPassword(password, row.password_hash));
-    if (!ok || !row) {
-      loginByName.record(nameKey);
-      loginByIp.record(ip);
+    // Limited per account (whichever name or email was typed for it) and per visitor, counting each
+    // try before the slow check so that tries sent all at once are limited too.
+    const account = row ? String(row.id) : null;
+    const now = Date.now();
+    const wait = Math.max(loginByIp.retryAfter(ip, now), account ? loginByName.retryAfter(account, now) : 0);
+    if (wait) return tooMany(res, wait);
+    loginByIp.record(ip, now);
+    if (account) loginByName.record(account, now);
+    // (As slow whether or not the account exists.)
+    if (!row || !(await checkPassword(password, row.password_hash))) {
       return res.status(401).json({ error: byEmail ? 'Wrong email or password.' : 'Wrong username or password.' });
     }
-    loginByName.reset(nameKey);
+    loginByName.reset(account!);
+    loginByIp.forgive(ip, now);
     res.json(authResult(row, store.createSession(row.id)));
   });
 
@@ -491,10 +515,11 @@ export function createApp(opts: AppOptions) {
     const existing = store.passwordHash(player.id);
     if (existing) {
       const key = String(player.id);
-      const wait = passwordByPlayer.retryAfter(key);
+      const now = Date.now();
+      const wait = passwordByPlayer.retryAfter(key, now);
       if (wait) return tooMany(res, wait);
+      passwordByPlayer.record(key, now);
       if (!(await verifyPassword(String(current ?? ''), existing))) {
-        passwordByPlayer.record(key);
         return res.status(403).json({ error: 'Your current password is wrong.' });
       }
       passwordByPlayer.reset(key);
@@ -509,13 +534,24 @@ export function createApp(opts: AppOptions) {
   });
 
   // ---------- email: confirming an address, and resetting a forgotten password ----------
-  /** Asks the player to confirm an address: a link to it, for a day. */
-  const sendConfirm = async (req: Request, p: Player, email: string) => {
+  /**
+   * Asks the player to confirm an address: a link to it, for a day. An address that is already
+   * another account's gets a note saying so instead (the link is never sent, so it can't be used):
+   * the player sees the same either way, so trying addresses doesn't tell who plays.
+   */
+  const askToConfirm = async (req: Request, p: Player, email: string) => {
     const site = siteUrl(req);
     if (!mailer || !site) throw new Error('email is off');
     const token = store.createEmailLink(p.id, 'confirm', email, 24 * 3600_000);
+    // (However many accounts ask, an address gets only a few of these an hour.)
+    const now = Date.now();
+    const to = email.toLowerCase();
+    if (mailTo.retryAfter(to, now)) return;
+    mailTo.record(to, now);
     try {
-      await mailer(confirmMail(email, p.username, `${site}/?confirm=${token}`));
+      await mailer(
+        store.playerByEmail(email) ? takenMail(email, site) : confirmMail(email, p.username, `${site}/?confirm=${token}`),
+      );
     } catch (e) {
       console.warn(`[mail] could not send a confirmation link: ${(e as Error).message}`);
       store.cancelPendingEmail(p.id);
@@ -540,12 +576,11 @@ export function createApp(opts: AppOptions) {
       store.cancelPendingEmail(player.id);
       return res.json({ ok: true, account: accountOf(player.id) });
     }
-    if (owner) return res.status(409).json({ error: 'That email is already used by another account.' });
     const wait = mailByPlayer.retryAfter(String(player.id));
     if (wait) return tooMany(res, wait);
     mailByPlayer.record(String(player.id));
     try {
-      await sendConfirm(req, player, email);
+      await askToConfirm(req, player, email);
     } catch {
       return res.status(502).json({ error: "Couldn't send the email. Try again later." });
     }
@@ -578,7 +613,7 @@ export function createApp(opts: AppOptions) {
    */
   app.post('/api/password/forgot', async (req, res) => {
     if (!emailOn) return res.status(503).json({ error: 'Resetting a password by email is not set up on this server.' });
-    const ip = clientIp(req.socket.remoteAddress, req.headers, opts.clientIpHeader);
+    const ip = visitor(req);
     const wait = mailByIp.retryAfter(ip);
     if (wait) return tooMany(res, wait);
     mailByIp.record(ip);
@@ -637,16 +672,19 @@ export function createApp(opts: AppOptions) {
       res.status(404).json({ error: 'Unknown sign-in.' });
       return null;
     }
-    const ip = clientIp(req.socket.remoteAddress, req.headers, opts.clientIpHeader);
-    const wait = loginByIp.retryAfter(ip);
+    const ip = visitor(req);
+    const now = Date.now();
+    const wait = loginByIp.retryAfter(ip, now);
     if (wait) {
       tooMany(res, wait);
       return null;
     }
+    loginByIp.record(ip, now);
     try {
-      return await idTokens.verify(provider, req.body?.token);
+      const id = await idTokens.verify(provider, req.body?.token);
+      loginByIp.forgive(ip, now);
+      return id;
     } catch (e) {
-      loginByIp.record(ip);
       res.status(e instanceof SignInError ? 401 : 500).json({ error: e instanceof SignInError ? e.message : 'Sign-in failed.' });
       return null;
     }
@@ -660,7 +698,7 @@ export function createApp(opts: AppOptions) {
     if (!USERNAME_RE.test(username)) return res.status(400).json({ error: 'Use 3–20 letters, numbers, dots, dashes or underscores.' });
     if (store.playerByName(username)) return res.status(409).json({ error: 'That name is taken.' });
     const local = isDirectLocal(req.socket.remoteAddress, req.headers);
-    const ip = clientIp(req.socket.remoteAddress, req.headers, opts.clientIpHeader);
+    const ip = visitor(req);
     const wait = local ? 0 : signupByIp.retryAfter(ip);
     if (wait) return tooMany(res, wait);
     // (Signed in some other way meanwhile, e.g. in another tab: that account.)
@@ -672,8 +710,10 @@ export function createApp(opts: AppOptions) {
     let p: ReturnType<Store['createPlayer']>;
     try {
       p = store.createPlayer(username, null);
-    } catch {
-      return res.status(409).json({ error: 'That name is taken.' });
+    } catch (e) {
+      if (/UNIQUE/i.test(String((e as Error).message))) return res.status(409).json({ error: 'That name is taken.' });
+      console.error(`[signin] ${(e as Error).message}`);
+      return res.status(500).json({ error: "Couldn't make the account just now. Try again." });
     }
     newcomers.delete(String(req.body.ticket));
     if (!local) signupByIp.record(ip);
@@ -1151,6 +1191,19 @@ export function createApp(opts: AppOptions) {
     fillTimer = null;
     const job = fills.shift();
     if (!job) return;
+    try {
+      if (!fillBatch(job)) fills.push(job);
+    } catch (e) {
+      // (That loop is dropped; the others carry on.)
+      console.error(`[fill] a big loop could not be filled in: ${(e as Error)?.stack ?? e}`);
+      try {
+        io.to([...fillRooms(job.spans), `p:${job.playerId}`]).emit('fillDone', { id: job.id });
+      } catch {}
+    }
+    if (fills.length && !closing) fillTimer = setImmediate(fillTurn);
+  };
+  /** Fills the next batch of a big loop: whether the loop is done. */
+  const fillBatch = (job: FillJob) => {
     const cells: Cell[] = [];
     while (cells.length < FILL_BATCH && job.span < job.spans.length) {
       const [y, , x1] = job.spans[job.span];
@@ -1178,8 +1231,7 @@ export function createApp(opts: AppOptions) {
       io.to(`p:${job.playerId}`).emit('loopFilled', { filled: job.filled });
       io.to([...fillRooms(job.spans), `p:${job.playerId}`]).emit('fillDone', { id: job.id });
     }
-    else fills.push(job);
-    if (fills.length) fillTimer = setImmediate(fillTurn);
+    return done;
   };
   const fillLater = (playerId: number, team: Team, spans: Span[], id: number) => {
     if (!spans.length) return;
@@ -1213,10 +1265,26 @@ export function createApp(opts: AppOptions) {
     next();
   });
 
+  /**
+   * A handler for messages from a device that can't take the server down: an error in it is
+   * logged, and the device told (otherwise it would go uncaught, and stop the server).
+   */
+  const guard =
+    <M, R>(what: string, failed: R, handle: (msg: M, ack?: (r: R) => void) => void) =>
+    (msg: M, ack?: (r: R) => void) => {
+      try {
+        handle(msg, ack);
+      } catch (e) {
+        console.error(`[${what}] ${(e as Error)?.stack ?? e}`);
+        if (typeof ack === 'function') ack(failed);
+      }
+    };
+  const SERVER_ERROR = 'Something went wrong on the server. Try again.';
+
   io.on('connection', (socket: Socket) => {
     socket.emit('leaderboard', worldBoard());
 
-    socket.on('subscribe', (msg: { keys?: unknown }) => {
+    socket.on('subscribe', guard('subscribe', undefined, (msg: { keys?: unknown }) => {
       const keys = msg?.keys;
       if (!Array.isArray(keys)) return;
       const wanted = new Set(
@@ -1229,7 +1297,7 @@ export function createApp(opts: AppOptions) {
         if (room.startsWith('c:') && !wanted.has(room)) socket.leave(room);
       }
       socket.join([...wanted]);
-    });
+    }));
 
     const player = socket.data.player as Player | null;
     if (!player) {
@@ -1280,12 +1348,12 @@ export function createApp(opts: AppOptions) {
       for (let k = 0; k < count; k++) lastWalked.delete(keyOf(walk.pop()!));
     };
 
-    socket.on('draw', (msg: { on?: unknown }, ack?: (r: DrawStatus) => void) => {
+    socket.on('draw', guard('draw', { ok: false, error: SERVER_ERROR } as DrawStatus, (msg: { on?: unknown }, ack) => {
       drawing = msg?.on === true;
       trail = null;
       restartTrail();
       if (typeof ack === 'function') ack({ ok: true, drawing });
-    });
+    }));
 
     /**
      * Which cells are the player's team's during one move: the map, the pixels this move has
@@ -1315,7 +1383,8 @@ export function createApp(opts: AppOptions) {
       for (const { spans, size } of holes) {
         out.count++;
         const id = ++fillSeq;
-        if (size > FILL_NOW) {
+        // Big loops, and anything past FILL_NOW pixels in all for this move, fill in the background.
+        if (size > FILL_NOW || out.inside.length + size > FILL_NOW) {
           out.later.push({ spans, id });
           out.shapes.push({ id, spans, at: c, count: size, big: true });
           view.waiting.push(spanIndex(spans));
@@ -1422,7 +1491,7 @@ export function createApp(opts: AppOptions) {
         const t = Date.now();
         for (const shape of loops.shapes) if (!shape.big) store.recordFill(player.id, player.team, shape.spans, t);
         filled = inside.length;
-        painted.push(...inside);
+        for (const p of inside) painted.push(p);
       }
       // Loops count toward achievements when they took something (not walks round your own land);
       // big ones when they are done.
@@ -1441,13 +1510,13 @@ export function createApp(opts: AppOptions) {
         painted: painted.length,
         meters: Math.round(meters),
         ...(loops.count && { loops: loops.count, filled }),
-        ...(filling && { filling }),
+        ...(filling && { filling, bigLoops: loops.later.length }),
         path: walked.filter(onGrid).flatMap((c) => [c.x, c.y]),
         ...(restart && { restart: true }),
       };
     };
 
-    socket.on('location', (loc: LocationPayload, ack?: (s: LocationStatus) => void) => {
+    socket.on('location', guard('location', { ok: false, reason: SERVER_ERROR } as LocationStatus, (loc: LocationPayload, ack) => {
       const reply = (s: LocationStatus) => typeof ack === 'function' && ack(s);
       const lat = Number(loc?.lat);
       const lng = Number(loc?.lng);
@@ -1465,13 +1534,10 @@ export function createApp(opts: AppOptions) {
       // where the player was, not where they are, and the trail has already moved on.
       if (location && at < location.at) return reply({ ok: true, x: location.cell.x, y: location.cell.y });
       const simulated = loc?.simulated === true;
-      if (simulated && !perks.simulate) {
-        location = null;
-        return reply({ ok: false, reason: 'Simulated locations are disabled.' });
-      }
+      // (A refused fix leaves the last good one in place: the next is checked against it.)
+      if (simulated && !perks.simulate) return reply({ ok: false, reason: 'Simulated locations are disabled.' });
       if (!simulated) {
         if (!Number.isFinite(accuracy) || accuracy > perks.maxAccuracy) {
-          location = null;
           return reply({ ok: false, reason: `Location too imprecise (±${Math.round(accuracy)} m).` });
         }
         const prev = location;
@@ -1492,7 +1558,7 @@ export function createApp(opts: AppOptions) {
       hoods.warmAround(lng, lat);
       const drawn = drawing ? drawTo(location, accuracy) : undefined;
       reply({ ok: true, x: cell.x, y: cell.y, ...(drawn && { drawn }) });
-    });
+    }));
   });
 
   return {
@@ -1511,9 +1577,13 @@ export function createApp(opts: AppOptions) {
     close: () =>
       new Promise<void>((res) => {
         closing = true;
-        for (const t of [lbTimer, overviewTimer, ...backfillTimers, ...prepareTimers, ...compactTimers]) if (t) clearTimeout(t);
+        // Big loops still filling in are finished first (they would be lost), for up to 10 s.
         if (fillTimer) clearImmediate(fillTimer);
+        const until = Date.now() + 10_000;
+        while (fills.length && Date.now() < until) fillTurn();
+        if (fills.length) console.warn(`[fill] ${fills.length} big loop(s) were not finished before stopping.`);
         fills.length = 0;
+        for (const t of [lbTimer, overviewTimer, ...backfillTimers, ...prepareTimers, ...compactTimers]) if (t) clearTimeout(t);
         io.close();
         http.close(() => {
           store.close();

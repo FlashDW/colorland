@@ -345,6 +345,7 @@ export class Store {
       teamSizes: p('SELECT team, COUNT(*) AS n FROM players GROUP BY team'),
       playerByName: p('SELECT id, username, team FROM players WHERE username = ?'),
       playerById: p('SELECT id, username, team FROM players WHERE id = ?'),
+      createdAt: p('SELECT created_at FROM players WHERE id = ?'),
       emailOf: p('SELECT email FROM emails WHERE player_id = ?'),
       playerByEmail: p('SELECT pl.id, pl.username, pl.team FROM emails e JOIN players pl ON pl.id = e.player_id WHERE e.email = ?'),
       setEmail: p(`INSERT INTO emails (player_id, email, confirmed_at) VALUES (?, ?, ?)
@@ -722,6 +723,11 @@ export class Store {
 
   playerById(id: number): Player | undefined {
     return this.q.playerById.get(id) as Player | undefined;
+  }
+
+  /** When the account was made (ms; Infinity if there is no such account). */
+  createdAt(id: number): number {
+    return (this.q.createdAt.get(id) as { created_at: number } | undefined)?.created_at ?? Infinity;
   }
 
   /** Signs out every device of this player. */

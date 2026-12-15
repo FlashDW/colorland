@@ -54,6 +54,24 @@ export const confirmMail = (to: string, username: string, url: string) =>
     "The link works for a day. If you didn't ask for this, ignore this email.",
   );
 
+/**
+ * Someone asked to use this address for an account when it is already another account's: the
+ * owner hears about it (the person asking is told the same as for any address, so nobody can
+ * find out who plays by trying addresses).
+ */
+export const takenMail = (to: string, url: string) =>
+  linkMail(
+    to,
+    'Your email and Colorland',
+    [
+      'Someone asked to use this email address for a Colorland account, but it already belongs to your account, so nothing changed.',
+      "If that was you, log in to your account instead. Forgot your password? Use \"Forgot password?\" on the Log in tab.",
+    ],
+    'Go to Colorland',
+    url,
+    "If it wasn't you, you can ignore this email.",
+  );
+
 export const resetMail = (to: string, username: string, url: string) =>
   linkMail(
     to,
