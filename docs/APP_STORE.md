@@ -242,6 +242,10 @@ version).
 - **The server must stay up:** the app plays on the live server, like the website.
 - **Reports:** look at the reports in your profile at least once a day (the terms promise that,
   and Apple expects it).
+- **Forgotten passwords:** with no email set up, a player who forgets their password writes to
+  you (the help page says to). Once you're sure the account is theirs, type their username into
+  the box under Reports in your profile, open them and tap **Password reset link**, then send them
+  the link.
 - **Updates to the game:** changes to the server go live when Railway deploys, as now. The app
   keeps its own copy of the game's pages, so to bring a change to the app, run step 7 again with a
   higher version (`1.0.1`, `1.1`…), then make that version in App Store Connect (**+** next to
