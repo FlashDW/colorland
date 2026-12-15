@@ -150,7 +150,7 @@ export function Onboarding({
             <label className="field">
               <span>{view === 'login' && signIn.email ? 'Username or email' : 'Username'}</span>
               <input
-                autoFocus={!isApp && !signIn.google && !signIn.apple}
+                autoFocus={!signIn.google && !signIn.apple}
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder={view === 'create' ? 'e.g. pixelwalker' : signIn.email ? 'Your username or email' : 'Your username'}

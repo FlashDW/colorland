@@ -182,8 +182,8 @@ button:disabled { cursor: default; }
    which would cut off the top). It starts below the status bar (and the iPhone's camera), so what
    scrolls, e.g. when the keyboard is up, never slides under them. */
 .modal-backdrop {
-  position: absolute; inset: 0; top: var(--safe-t); z-index: 20; background: rgba(250,250,249,0.55); display: flex; padding: 16px;
-  padding-bottom: calc(16px + var(--safe-b)); overflow-y: auto; overscroll-behavior: contain;
+  position: absolute; inset: 0; z-index: 20; background: rgba(250,250,249,0.55); display: flex; padding: 16px;
+  padding-top: calc(16px + var(--safe-t)); padding-bottom: calc(16px + var(--safe-b)); overflow-y: auto; overscroll-behavior: contain;
 }
 .modal {
   width: 100%; max-width: 400px; margin: auto; background: var(--surface); border-radius: 20px; box-shadow: var(--shadow);
