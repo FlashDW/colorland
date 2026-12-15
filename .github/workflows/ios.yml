@@ -75,7 +75,7 @@ jobs:
 
       - name: Open the app in the simulator
         if: ${{ !inputs.upload }}
-        timeout-minutes: 15
+        timeout-minutes: 30 # GitHub's Macs are sometimes slow to start a simulator
         run: |
           app=build/Build/Products/Debug-iphonesimulator/App.app
           bundle=$(node -p "require('./capacitor.config.json').appId")
@@ -94,12 +94,22 @@ jobs:
           xcrun simctl launch --console-pty "$udid" "$bundle" > "$out/console.txt" 2>&1 &
           launcher=$!
 
-          # The game hides the launch screen once it is on screen (appReady in client/src/native.ts).
-          for _ in $(seq 1 90); do
-            grep -qE "To Native -> +SplashScreen hide" "$out/console.txt" && break
+          # The game hides the launch screen each time it is on screen (appReady in client/src/native.ts).
+          shown() { grep -cE "To Native -> +SplashScreen hide" "$out/console.txt" || true; }
+          for _ in $(seq 1 180); do
+            [ "$(shown)" -ge 1 ] && break
             sleep 1
           done
           sleep 20 # time for the map to draw
+          # If iOS restarted the page meanwhile, wait for the game to be back before the screenshot.
+          if grep -q "WebView process terminated" "$out/console.txt"; then
+            echo "::warning::iOS restarted the app's page while it ran (\"WebView process terminated\"); waiting for it to come back."
+            for _ in $(seq 1 120); do
+              [ "$(shown)" -ge 2 ] && break
+              sleep 1
+            done
+            sleep 20
+          fi
           xcrun simctl io "$udid" screenshot "$out/first-launch.png" > /dev/null
           running=$(xcrun simctl spawn "$udid" launchctl list | grep -c "UIKitApplication:$bundle" || true)
           kill "$launcher" 2> /dev/null || true

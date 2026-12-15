@@ -14,4 +14,5 @@ let most = 0;
 for (const n of counts.values()) most = Math.max(most, n);
 const share = most / (width * height);
 console.log(`${width} × ${height}, ${counts.size} colors; the commonest covers ${Math.round(share * 100)}% of the screen`);
-if (share > 0.95) process.exit(1);
+// The game's first screen measures about 60%; the launch screen 98%; a blank page 94 to 100%.
+if (share > 0.9) process.exit(1);
