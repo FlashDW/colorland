@@ -53,7 +53,7 @@ There are no ads and no tracking, and nothing about you is sold or shared for ma
 <h2>Your location</h2>
 <p>While the game is open and you've allowed location, your device sends its location to the game's
 server. It is used to show the leaderboards for where you are and, while drawing is on, to color the
-pixels you pass. It is kept in the server's memory only while the page is connected: it is never
+pixels you pass. It is kept in the server's memory only while the game is connected: it is never
 saved and never shown to anyone. If the connection drops while you draw, the places you pass are kept
 on your device until it's back (for up to 30 minutes), so they can still be drawn.</p>
 
@@ -82,8 +82,9 @@ on your device until it's back (for up to 30 minutes), so they can still be draw
 It isn't saved with your account.</p>
 
 <h2>On your device</h2>
-<p>Your browser keeps your login token, a few settings, the players you've blocked and the drawing
-trip in progress in its local storage. The game sets no tracking cookies.</p>
+<p>Your browser (or, on iPhone, the Colorland app) keeps your login token, a few settings, the players
+you've blocked and the drawing trip in progress in its local storage. The game sets no tracking
+cookies.</p>
 
 <h2>Other services the game uses</h2>
 <ul>
@@ -95,8 +96,8 @@ trip in progress in its local storage. The game sets no tracking cookies.</p>
   <li><strong>OpenStreetMap</strong> (Nominatim and Overpass): the server asks it for the names and
     borders of neighbourhoods, cities and countries where players have been or drawn. These requests
     contain map coordinates, never who you are.</li>
-  <li><strong>OpenFreeMap</strong> provides the background map, so your browser loads map images from
-    it, like any website showing a map.</li>
+  <li><strong>OpenFreeMap</strong> provides the background map, so your browser or the app loads map
+    images from it, like any website or app showing a map.</li>
 </ul>
 
 <h2>Keeping and deleting your data</h2>
