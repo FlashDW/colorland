@@ -7,6 +7,7 @@ import { Store, type LoginProvider, type Painted, type Player } from './db.js';
 import { IdTokens, SignInError, type Identity } from './oauth.js';
 import { confirmMail, resetMail, takenMail, type Mailer } from './mail.js';
 import { privacyPage } from './privacy.js';
+import { supportPage } from './support.js';
 import { termsPage } from './terms.js';
 import { TileRenderer } from './tiles.js';
 import { nameProblem } from './names.js';
@@ -1234,6 +1235,11 @@ export function createApp(opts: AppOptions) {
   app.get('/terms', (_req, res) => {
     res.set('Cache-Control', 'no-cache');
     res.type('html').send(termsPage({ contact: opts.contactEmail }));
+  });
+  // Help, and how to reach whoever runs the game: the app's Support URL in the App Store.
+  app.get('/support', (_req, res) => {
+    res.set('Cache-Control', 'no-cache');
+    res.type('html').send(supportPage({ contact: opts.contactEmail }));
   });
 
   // The built game. Checked per request, so a build made while the server runs is picked up.

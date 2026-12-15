@@ -206,6 +206,16 @@ test('the terms of use are a page of their own', async () => {
   assert.match(html, /report/i);
 });
 
+test('the help page answers the usual questions and says how to get in touch', async () => {
+  const r = await fetch(`${url}/support`);
+  assert.equal(r.status, 200);
+  assert.match(r.headers.get('content-type') ?? '', /text\/html/);
+  const html = await r.text();
+  assert.match(html, /<title>[^<]*Help/);
+  assert.match(html, /mailto:help@colorland\.test/);
+  for (const topic of [/location/i, /Delete account/, /Report/, /Block/, /href="\/privacy"/, /href="\/terms"/]) assert.match(html, topic);
+});
+
 test('a player sends at most 20 reports a day', async () => {
   const gus = await signUp('gus');
   const names = Array.from({ length: 21 }, (_, i) => `target${i}`);

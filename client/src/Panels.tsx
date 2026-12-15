@@ -991,6 +991,10 @@ export function ProfilePanel({
               <a className="link inline" href={`${SERVER}/terms`} target="_blank" rel="noopener">
                 Terms of use
               </a>
+              {' · '}
+              <a className="link inline" href={`${SERVER}/support`} target="_blank" rel="noopener">
+                Help
+              </a>
             </p>
           )}
           {isMe && token && me?.isAdmin && <OwnerReports token={token} onOpenPlayer={onOpenPlayer} />}

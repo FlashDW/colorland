@@ -41,8 +41,13 @@ jobs:
           openssl req -x509 -newkey rsa:2048 -nodes -keyout fake.key -out fake.pem -days 30 \
             -subj "/CN=Apple Distribution: Rehearsal (ABCDE12345)/OU=ABCDE12345/O=Rehearsal/C=US" \
             -addext "extendedKeyUsage=codeSigning" -addext "keyUsage=critical,digitalSignature"
-          openssl pkcs12 -export -legacy -inkey fake.key -in fake.pem -out fake.p12 -passout pass: \
-            || /usr/bin/openssl pkcs12 -export -inkey fake.key -in fake.pem -out fake.p12 -passout pass:
+          # The .p12 is made the way the signing tools make the real one (fetch-signing-files).
+          "$RUNNER_TEMP/tools/bin/python" -W ignore - <<'PY'
+          import pathlib
+          from codemagic.models import Certificate, PrivateKey
+          key = PrivateKey.from_buffer(pathlib.Path('fake.key').read_text())
+          print('p12 at', Certificate.from_pem(pathlib.Path('fake.pem').read_bytes()).export_p12(key, '', pathlib.Path('fake.p12')))
+          PY
           cert=$(openssl x509 -in fake.pem -outform DER | base64)
           uuid=$(uuidgen)
           cat > profile.plist <<PLIST
