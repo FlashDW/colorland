@@ -103,8 +103,11 @@ jobs:
           xcode-project build-ipa --project ios/App/App.xcodeproj --scheme App --config Release \
             --archive-flags="-skipPackagePluginValidation -skipMacroValidation" > build-ipa.log 2>&1
           echo "build-ipa exit $?"
-          grep -E "error|Error|warning: |ARCHIVE|EXPORT|Exporting|Archiving|Signing" build-ipa.log | sort -u | head -60
           tail -40 build-ipa.log
+          echo "--- xcodebuild's own log"
+          ls -la /tmp/xcodebuild_logs/ || true
+          grep -hE "error:|error -|warning: .*(sign|profile|certificate)|Signing Identity|Provisioning Profile|ARCHIVE|EXPORT" /tmp/xcodebuild_logs/*.log | sort -u | head -60
+          tail -30 /tmp/xcodebuild_logs/*.log
           ls -la build/ios/xcarchive build/ios/ipa 2>/dev/null
           app=$(find build/ios/xcarchive -name App.app -type d | head -1)
           if [ -n "$app" ]; then

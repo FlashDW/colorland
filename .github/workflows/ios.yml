@@ -107,7 +107,12 @@ jobs:
           app-store-connect fetch-signing-files "$bundle" --type IOS_APP_STORE --strict-match-identifier --create
           keychain add-certificates
           xcode-project use-profiles --project ios/App/App.xcodeproj
-          xcode-project build-ipa --project ios/App/App.xcodeproj --scheme App --config Release \
-            --archive-flags="-skipPackagePluginValidation -skipMacroValidation"
+          if ! xcode-project build-ipa --project ios/App/App.xcodeproj --scheme App --config Release \
+              --archive-flags="-skipPackagePluginValidation -skipMacroValidation"; then
+            # Xcode's own output is in the tools' log, not on screen.
+            grep -hE "error:|error -" /tmp/xcodebuild_logs/*.log | sort -u | head -40 | while IFS= read -r line; do echo "::error::$line"; done
+            tail -60 /tmp/xcodebuild_logs/*.log
+            exit 1
+          fi
           app-store-connect publish --path "build/ios/ipa/*.ipa"
           echo "::notice::Sent Colorland $VERSION (build $build) to App Store Connect. It shows under TestFlight once Apple has processed it, usually within 5 to 30 minutes."
