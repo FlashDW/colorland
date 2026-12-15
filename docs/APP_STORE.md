@@ -20,7 +20,8 @@ costs Apple's **$99 a year** for the Apple Developer Program; GitHub's Macs are 
 - **Sign-in** in the app is username and password. The Google and Apple buttons are hidden there:
   they'd need to be built natively for the app, and Apple's rules say an app with Google sign-in
   must offer Sign in with Apple too. Someone who made their account with Google on the website can
-  give it a password in their profile there, then log in to the app with their username.
+  give it a password in their profile there, then log in to the app with their username (the app's
+  Log in tab says so, with a link to the website).
 - **The build** (`.github/workflows/ios.yml`): every change to the game is built for the iPhone
   simulator on GitHub's Macs and opened there on the biggest iPhone, so an app that doesn't build,
   closes by itself or comes up blank shows up as a red ✗ on GitHub. Each run keeps a screenshot
