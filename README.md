@@ -261,6 +261,17 @@ instance and a disk, a VPS). Point `DB_PATH` at the disk, run a single instance 
 one SQLite file), and set `CLIENT_IP_HEADER` to the header your host's proxy sets to the visitor's
 real IP (Fly.io is recognised automatically), so sign-up and log-in limits apply per visitor.
 
+## iPhone app
+
+`ios/` is the game as an iPhone app: the same pages, inside [Capacitor](https://capacitorjs.com),
+playing on the live server, with the phone's own location, a buzz when a loop closes, and the
+screen kept on while drawing. GitHub builds it on a Mac for every change (**Actions → iOS app**);
+run that workflow by hand with **upload** ticked to send a signed build to TestFlight. Getting it
+onto the App Store, all from Windows, is in [docs/APP_STORE.md](docs/APP_STORE.md): the Apple
+account, the keys GitHub needs (`npm run ios:key` makes the signing key), the store page, App
+Store screenshots from your own (`npm run ios:screenshots`), and what to tell Apple's reviewers.
+`npm run app:build` builds the app's pages into `dist-app/` and copies them into `ios/`.
+
 ## Develop
 
 ```bash
