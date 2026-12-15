@@ -26,7 +26,9 @@ costs Apple's **$99 a year** for the Apple Developer Program; GitHub's Macs are 
   simulator on GitHub's Macs and opened there on the biggest iPhone, so an app that doesn't build,
   closes by itself, never finishes drawing its map or doesn't show the sign-up card shows up as a
   red ✗ on GitHub. Each run keeps two screenshots of the app's first screen (open the run →
-  **Artifacts** → `simulator`). Run by hand with
+  **Artifacts** → `simulator`). GitHub's Macs are virtual, with no real GPU, and the simulator's
+  graphics sometimes give out there; the run then says so in a yellow warning and the screenshots
+  come out black or half drawn. That's GitHub's Mac, not the app. Run by hand with
   **upload** ticked, it builds the real, signed app and sends it to Apple.
 
 ## 1. Join the Apple Developer Program
@@ -177,7 +179,7 @@ the sign-up screen.)
   • Levels and achievements as you go
   • Watch the map's history as a time-lapse
 
-  Nobody can see where you are: the map only shows each pixel's team.
+  Nobody sees your name on the map: it only shows which team colored each pixel.
 
   Play safely: watch where you're going, keep to public places, and never play while driving.
   ```
