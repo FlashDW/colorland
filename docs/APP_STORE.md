@@ -255,6 +255,13 @@ version).
   higher version (`1.0.1`, `1.1`…), then make that version in App Store Connect (**+** next to
   iOS App), pick the build and submit it. Old versions of the app stay on people's phones for a
   while, so changes to the server should keep working with them.
+- **When an old version can't keep up:** if a change to the server would stop older versions of
+  the app working, set `MIN_APP_VERSION` in Railway → Variables to the oldest version that works
+  with it (for example `1.1`) once that version is out on the App Store. Older apps then show *This
+  version of Colorland is out of date* and send the player to update, instead of starting the game.
+  Set `APP_STORE_URL` too, to the app's address on the App Store (App Store Connect → Colorland →
+  App Information → **View on App Store**, starting `https://apps.apple.com/`), so that screen has
+  a button to it. Without `MIN_APP_VERSION`, every version plays.
 - **Changing the icon or name:** the icon is
   `ios/App/App/Assets.xcassets/AppIcon.appiconset/AppIcon-512@2x.png` (1024 × 1024, no
   transparency); the name under it is `CFBundleDisplayName` in `ios/App/App/Info.plist`.

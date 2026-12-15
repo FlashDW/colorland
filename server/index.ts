@@ -52,6 +52,15 @@ const testers = config.locationTesters?.map((u) => u.trim()).filter(Boolean) ?? 
 if (testers.length) console.log(`Setting the location by hand is allowed for: ${testers.join(', ')}`);
 const admins = config.admins?.map((u) => u.trim()).filter(Boolean) ?? [`${OWNER.username} (the owner's account)`];
 if (admins.length) console.log(`Looking after the game (reports, renaming, removing players): ${admins.join(', ')}`);
+const rawMin = process.env.MIN_APP_VERSION?.trim();
+if (rawMin && !config.minAppVersion) console.warn(`MIN_APP_VERSION should be a version like 1.1, not "${rawMin}": every app version plays.`);
+if (process.env.APP_STORE_URL?.trim() && !config.appStoreUrl) console.warn('APP_STORE_URL should be an https:// address: left out.');
+if (config.minAppVersion) {
+  console.log(
+    `iPhone apps older than ${config.minAppVersion} ask the player to update` +
+      (config.appStoreUrl ? ', with a button to the App Store.' : ' (set APP_STORE_URL for a button to the App Store).'),
+  );
+}
 if (onRailway && !process.env.RAILWAY_VOLUME_MOUNT_PATH && !process.env.DB_PATH) {
   console.warn(
     '\n*** WARNING: this Railway service has no volume, so the game data is wiped every time the ' +

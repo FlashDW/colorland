@@ -140,6 +140,30 @@ export interface ServerConfig {
    * them, resetting passwords), and the client ids for Google and Apple sign-in (null: off).
    */
   signIn: { email: boolean; google: string | null; apple: string | null };
+  /**
+   * The iPhone app: the oldest version that still works with this server (an older one asks the
+   * player to update instead of starting the game; null: every version plays), and the app's App
+   * Store page, for the button to it (null: not given).
+   */
+  app: { minVersion: string | null; storeUrl: string | null };
+}
+
+/** An app version as on the App Store: one to three numbers with dots between, like 1.0 or 1.2.3. */
+export const APP_VERSION_RE = /^\d{1,6}(\.\d{1,6}){0,2}$/;
+
+/**
+ * Whether app version `version` comes before `min` (1.2 before 1.10; 1.0 and 1.0.0 are the same).
+ * If either can't be read, it doesn't: an app is never shut out by mistake.
+ */
+export function versionBefore(version: string, min: string): boolean {
+  if (!APP_VERSION_RE.test(version) || !APP_VERSION_RE.test(min)) return false;
+  const a = version.split('.').map(Number);
+  const b = min.split('.').map(Number);
+  for (let i = 0; i < 3; i++) {
+    const d = (a[i] ?? 0) - (b[i] ?? 0);
+    if (d) return d < 0;
+  }
+  return false;
 }
 
 export interface AuthResult {

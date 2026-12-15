@@ -13,6 +13,12 @@ export const isApp = Capacitor.isNativePlatform();
  */
 export const SERVER = ((import.meta.env.VITE_SERVER_URL as string | undefined) ?? '').trim().replace(/\/+$/, '');
 
+/**
+ * The app's version as on the App Store (1.0, 1.0.1…), built in when GitHub builds it for upload
+ * (VITE_APP_VERSION). Empty on the website and in other builds, which are never asked to update.
+ */
+export const APP_VERSION = isApp ? ((import.meta.env.VITE_APP_VERSION as string | undefined) ?? '').trim() : '';
+
 /** A short buzz on the phone: in the app, and in browsers that can (not Safari). */
 export function buzz(pattern: number[]) {
   if (!isApp) {

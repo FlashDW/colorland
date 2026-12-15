@@ -130,6 +130,7 @@ test('with email on, the help page sends players who forgot their password to th
 test('the server says which ways to sign in are set up', async () => {
   const c = (await (await fetch(`${url}/api/config`)).json()) as ServerConfig;
   assert.deepEqual(c.signIn, { email: true, google: 'g-client', apple: 'a-services' });
+  assert.deepEqual(c.app, { minVersion: null, storeUrl: null }, 'unless the server says otherwise, every app version plays');
 });
 
 test('an email given at sign-up is confirmed by a link, then logs in and resets a forgotten password', async () => {

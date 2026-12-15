@@ -1,6 +1,11 @@
+import { APP_VERSION_RE } from '../shared/protocol.js';
 import { defaultDbPath } from './storage.js';
 
 const env = process.env;
+/** A version like 1.0 or 1.2.3; anything else counts as not set. */
+export const appVersion = (v: string | undefined) => (v && APP_VERSION_RE.test(v.trim()) ? v.trim() : undefined);
+/** An https:// address; anything else counts as not set. */
+export const httpsAddress = (v: string | undefined) => (v && /^https:\/\/[^\s"'<>]+$/i.test(v.trim()) ? v.trim() : undefined);
 const isProd = env.NODE_ENV === 'production';
 /** Hosted on Railway (it sets these on every service). */
 export const onRailway = !!(env.RAILWAY_PROJECT_ID || env.RAILWAY_ENVIRONMENT_NAME || env.RAILWAY_ENVIRONMENT);
@@ -83,4 +88,12 @@ export const config = {
   appleClientId: env.APPLE_CLIENT_ID?.trim() || undefined,
   /** Where players can ask about their data or have their account deleted (shown on /privacy). */
   contactEmail: env.CONTACT_EMAIL?.trim() || undefined,
+  /**
+   * The oldest version of the iPhone app that still works with this server (MIN_APP_VERSION, like
+   * 1.1): older ones ask the player to update instead of starting the game. Not set (or not a
+   * version): every version plays.
+   */
+  minAppVersion: appVersion(env.MIN_APP_VERSION),
+  /** The app's App Store address (APP_STORE_URL, https://apps.apple.com/…), for the update button. */
+  appStoreUrl: httpsAddress(env.APP_STORE_URL),
 };

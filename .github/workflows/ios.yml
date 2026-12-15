@@ -58,6 +58,9 @@ jobs:
           # The simulator build's page says how its start is going (client/src/startupLog.ts),
           # which the check below reads. Not in the build that goes to the App Store.
           VITE_STARTUP_LOG: ${{ !inputs.upload && '1' || '' }}
+          # The version going to Apple, so the app can tell when the server needs a newer one
+          # (MIN_APP_VERSION on the server). Other builds have none and are never asked to update.
+          VITE_APP_VERSION: ${{ inputs.upload && inputs.version || '' }}
         run: |
           npm ci --no-audit --no-fund
           npm run app:build

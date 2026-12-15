@@ -20,6 +20,7 @@ import {
   type PlayerStats,
   type ServerConfig,
   type Team,
+  versionBefore,
 } from '../../shared/protocol';
 import { api, clearToken, getToken, setToken } from './api';
 import { CanvasMap, LIVE_MIN_ZOOM, type AreaProps } from './canvasMap';
@@ -37,7 +38,7 @@ import { useLocation, type GeoState } from './useLocation';
 import { askForCompass, useHeading } from './useHeading';
 import { LocationHelp } from './LocationHelp';
 import { clearTrip, extendTrail, holdFix, lateFixes, loadTrip, RESUME_MAX_MS, saveTrip, type Fix, type SavedTrip, type Walk } from './trip';
-import { appReady, buzz, isApp, keepScreenOn, SERVER } from './native';
+import { APP_VERSION, appReady, buzz, isApp, keepScreenOn, SERVER } from './native';
 import { startupMark } from './startupLog';
 
 type Panel = null | { kind: 'leaderboard' } | { kind: 'profile'; username: string } | { kind: 'location' };
@@ -135,6 +136,8 @@ function awayText(seconds: number) {
 export function App() {
   const [config, setConfig] = useState<ServerConfig | null>(null);
   const [configError, setConfigError] = useState(false);
+  /** This app is older than the server works with (see ServerConfig.app): its App Store page, if given. */
+  const [outdated, setOutdated] = useState<{ storeUrl: string | null } | null>(null);
   const [token, setTok] = useState<string | null>(getToken());
   /** Visitors (no account on this device): which sign-up screen is open, if any. */
   const [join, setJoin] = useState<null | 'create' | 'login'>(() => (sessionStorage.getItem(BROWSING_KEY) ? null : 'create'));
@@ -203,8 +206,9 @@ export function App() {
   // Testing tools: the server offers them in development, or to the browser on the host computer,
   // and setting your location by hand to the accounts it names (`canSetLocation`).
   const devEnabled = !!config?.devLocationAllowed || !!me?.canSetLocation;
-  const [geo, refreshGeo] = useLocation(!!token, devEnabled ? sim : null);
-  const heading = useHeading(!!token);
+  // (Not behind the update screen of an app too old to play.)
+  const [geo, refreshGeo] = useLocation(!!token && !outdated, devEnabled ? sim : null);
+  const heading = useHeading(!!token && !outdated);
 
   const mapEl = useRef<HTMLDivElement>(null);
   const cm = useRef<CanvasMap | null>(null);
@@ -254,9 +258,15 @@ export function App() {
         (c) => {
           if (stopped) return;
           startupMark('server answered');
+          setConfigError(false);
+          // An app too old for this server asks to be updated, and the game doesn't start.
+          const min = c.app?.minVersion;
+          if (APP_VERSION && min && versionBefore(APP_VERSION, min)) {
+            setOutdated({ storeUrl: c.app?.storeUrl ?? null });
+            return;
+          }
           // The Google and Apple buttons are for web pages: the app offers the other ways in.
           setConfig(isApp ? { ...c, signIn: { ...c.signIn, google: null, apple: null } } : c);
-          setConfigError(false);
         },
         () => {
           if (stopped) return;
@@ -977,6 +987,23 @@ export function App() {
   const roughFix = geo.status === 'ok' && !geo.simulated && geo.accuracy > 60 ? Math.round(geo.accuracy) : null;
   const pixelMeters = config && geo.status === 'ok' ? Math.round(cellSizeMeters(geo.lat, config.gridLevel)) : null;
   const replayEdit = replay && replayCount > 0 ? replay.plan.edits[replayCount - 1] : replay?.plan.edits[0];
+
+  if (outdated) {
+    return (
+      <div className="fatal">
+        <Logo size={28} />
+        <p>This version of Colorland is out of date.</p>
+        <p className="small muted">
+          Update it from the App Store to keep playing. Your account and everything you’ve drawn stay as they are.
+        </p>
+        {outdated.storeUrl && (
+          <a className="primary update-link" href={outdated.storeUrl} target="_blank" rel="noopener">
+            Open the App Store
+          </a>
+        )}
+      </div>
+    );
+  }
 
   if (configError) {
     return (

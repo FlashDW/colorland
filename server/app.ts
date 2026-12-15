@@ -120,6 +120,10 @@ export interface AppOptions {
   appleClientId?: string;
   /** Shown on the privacy policy, for questions about your data and deleting accounts. */
   contactEmail?: string;
+  /** The oldest iPhone app version that still works with this server: older ones ask to be updated. */
+  minAppVersion?: string;
+  /** The iPhone app's App Store page, for the button on that request. */
+  appStoreUrl?: string;
   /** Checks Google and Apple sign-ins (tests give one with their own keys). */
   idTokens?: IdTokens;
 }
@@ -408,6 +412,7 @@ export function createApp(opts: AppOptions) {
       google: opts.googleClientId ?? null,
       apple: opts.appleClientId ?? null,
     },
+    app: { minVersion: opts.minAppVersion ?? null, storeUrl: opts.appStoreUrl ?? null },
   };
   const n = 2 ** L;
   const maxChunk = n / CHUNK_SIZE;

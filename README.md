@@ -281,6 +281,13 @@ account, the keys GitHub needs (`npm run ios:key` makes the signing key), the st
 Store screenshots from your own (`npm run ios:screenshots`), and what to tell Apple's reviewers.
 `npm run app:build` builds the app's pages into `dist-app/` and copies them into `ios/`.
 
+The app keeps its own copy of the game's pages, so a player can go on using an old version for a
+long time. If a change to the server would stop older versions working, set `MIN_APP_VERSION` in
+Railway to the oldest version that still works with it (like `1.1`): older apps then say *This
+version of Colorland is out of date* and send the player to the App Store instead of starting the
+game. `APP_STORE_URL` (the app's `https://apps.apple.com/…` address) gives that screen its button.
+Each upload builds its own version number into the app; the website is never asked.
+
 ## Develop
 
 ```bash

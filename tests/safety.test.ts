@@ -7,7 +7,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import { io as connect, type Socket } from 'socket.io-client';
 import { createApp, OWNER, type AppOptions } from '../server/app.js';
 import { nameProblem } from '../server/names.js';
-import type { PlayerStats, ReportedPlayer } from '../shared/protocol.js';
+import { appVersion, httpsAddress } from '../server/config.js';
+import { versionBefore, type PlayerStats, type ReportedPlayer, type ServerConfig } from '../shared/protocol.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'colorland-safety-'));
 const opts: AppOptions = {
@@ -25,6 +26,8 @@ const opts: AppOptions = {
   contactEmail: 'help@colorland.test',
   admins: ['Boss', ' ', 'Deputy'],
   publicUrl: 'https://colorland.test',
+  minAppVersion: '1.1',
+  appStoreUrl: 'https://apps.apple.com/app/id123',
 };
 
 let app: ReturnType<typeof createApp>;
@@ -273,4 +276,28 @@ test('the iPhone app\'s pages may call the server from their own origin; other s
   const elsewhere = await fetch(`${url}/api/config`, { headers: { origin: 'https://example.com' } });
   assert.equal(elsewhere.headers.get('access-control-allow-origin'), null);
   assert.match(elsewhere.headers.get('vary') ?? '', /Origin/i, 'caches keep the two answers apart');
+});
+
+test('the server names the oldest iPhone app that still works with it, and where to get a newer one', async () => {
+  const c = (await (await fetch(`${url}/api/config`, { headers: { origin: 'capacitor://localhost' } })).json()) as ServerConfig;
+  assert.deepEqual(c.app, { minVersion: '1.1', storeUrl: 'https://apps.apple.com/app/id123' });
+
+  // How an app compares its own version with that.
+  assert.equal(versionBefore('1.0', '1.1'), true);
+  assert.equal(versionBefore('1.0.9', '1.1'), true);
+  assert.equal(versionBefore('1.2', '1.10'), true, 'numbers, not text');
+  assert.equal(versionBefore('1', '1.0.1'), true);
+  for (const [v, min] of [['1.1', '1.1'], ['1.1.0', '1.1'], ['1.10', '1.2'], ['2', '1.9.9'], ['1.1.1', '1.1']]) {
+    assert.equal(versionBefore(v, min), false, `${v} is not before ${min}`);
+  }
+  // Something unreadable on either side never shuts an app out.
+  for (const v of ['', 'dev', '1.0-beta', '1.2.3.4', ' 1.0', 'v1.0', '1..0']) assert.equal(versionBefore(v, '9'), false, v);
+  assert.equal(versionBefore('1.0', 'soon'), false);
+
+  // The Railway variables: anything that isn't a version or an https:// address is left out.
+  assert.deepEqual(['1.1', ' 2.0.1 ', 'x', '1.0 beta', '', undefined].map(appVersion), ['1.1', '2.0.1', undefined, undefined, undefined, undefined]);
+  assert.deepEqual(
+    ['https://apps.apple.com/app/id1', 'http://apps.apple.com/app/id1', 'javascript:alert(1)', 'https://a b', undefined].map(httpsAddress),
+    ['https://apps.apple.com/app/id1', undefined, undefined, undefined, undefined],
+  );
 });
