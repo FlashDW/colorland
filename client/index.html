@@ -10,6 +10,18 @@
   <body>
     <div id="root"></div>
     <noscript>Colorland needs JavaScript. <a href="/terms">Terms of use</a> · <a href="/privacy">Privacy policy</a> · <a href="/support">Help</a></noscript>
+    <script>
+      // A browser too old for the game's code (it needs Safari 16.4, Chrome 111, Firefox 114 or
+      // newer; class static blocks are the newest thing it uses) would show a blank page.
+      try {
+        new Function('class A { static {} }');
+      } catch (e) {
+        document.getElementById('root').innerHTML =
+          '<p style="font: 16px/1.5 system-ui, sans-serif; max-width: 28em; margin: 20vh auto; padding: 0 24px; text-align: center">' +
+          '<b>Colorland needs a newer browser.</b><br>Update your phone or browser (on iPhone: iOS 16.4 or later), then come back.<br><br>' +
+          '<a href="/terms">Terms of use</a> · <a href="/privacy">Privacy policy</a> · <a href="/support">Help</a></p>';
+      }
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
