@@ -13,7 +13,8 @@
     "phone": "node scripts/launch.mjs phone",
     "test": "tsx --test tests/*.test.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "app:build": "tsc --noEmit -p tsconfig.json && vite build --mode app --outDir ../dist-app && cap sync ios"
+    "app:build": "tsc --noEmit -p tsconfig.json && vite build --mode app --outDir ../dist-app && cap sync ios",
+    "ios:key": "node scripts/ios-key.mjs"
   },
   "dependencies": {
     "@capacitor-community/keep-awake": "^8.0.1",

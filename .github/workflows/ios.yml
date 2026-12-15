@@ -67,51 +67,47 @@ jobs:
           fi
           tail -5 xcodebuild.log
 
-      - name: Build and upload to TestFlight
+      - name: Sign, build and upload to TestFlight
         if: ${{ inputs.upload }}
         env:
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-          ASC_KEY: ${{ secrets.ASC_KEY }}
-          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          APP_STORE_CONNECT_KEY_IDENTIFIER: ${{ secrets.ASC_KEY_ID }}
+          APP_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.ASC_KEY }}
+          CERTIFICATE_PRIVATE_KEY: ${{ secrets.IOS_SIGNING_KEY }}
           VERSION: ${{ inputs.version }}
         run: |
-          for name in ASC_KEY_ID ASC_ISSUER_ID ASC_KEY TEAM_ID; do
-            if [ -z "${!name}" ]; then echo "::error::The secret for $name is missing (see docs/APP_STORE.md)."; exit 1; fi
-          done
-          key="$RUNNER_TEMP/AuthKey_$ASC_KEY_ID.p8"
-          printf '%s\n' "$ASC_KEY" > "$key"
-          auth=(-allowProvisioningUpdates -authenticationKeyPath "$key" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+          missing=""
+          [ -n "$APP_STORE_CONNECT_ISSUER_ID" ] || missing="$missing ASC_ISSUER_ID"
+          [ -n "$APP_STORE_CONNECT_KEY_IDENTIFIER" ] || missing="$missing ASC_KEY_ID"
+          [ -n "$APP_STORE_CONNECT_PRIVATE_KEY" ] || missing="$missing ASC_KEY"
+          [ -n "$CERTIFICATE_PRIVATE_KEY" ] || missing="$missing IOS_SIGNING_KEY"
+          if [ -n "$missing" ]; then
+            echo "::error::Add these secrets first (see docs/APP_STORE.md):$missing"
+            exit 1
+          fi
+          if ! printf '%s' "$VERSION" | grep -qE '^[0-9]+(\.[0-9]+){0,2}$'; then
+            echo "::error::The version should look like 1.0 or 1.2.3, not \"$VERSION\"."
+            exit 1
+          fi
+
+          # Codemagic's open-source signing tools: they ask Apple (with the API key) for the
+          # certificate and App Store profile, creating them the first time, and upload the build.
+          python3 -m venv "$RUNNER_TEMP/tools"
+          "$RUNNER_TEMP/tools/bin/pip" install --quiet --disable-pip-version-check codemagic-cli-tools==0.73.2
+          export PATH="$RUNNER_TEMP/tools/bin:$PATH"
+
+          bundle=$(node -p "require('./capacitor.config.json').appId")
+          # Every upload needs a higher build number than the last one.
           build=$((GITHUB_RUN_NUMBER * 10 + GITHUB_RUN_ATTEMPT))
-          echo "Version $VERSION, build $build"
-          if ! xcodebuild -project ios/App/App.xcodeproj -scheme App -configuration Release \
-              -destination 'generic/platform=iOS' -archivePath build/App.xcarchive \
-              -skipPackagePluginValidation -skipMacroValidation "${auth[@]}" \
-              DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGN_STYLE=Automatic \
-              MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$build" archive > archive.log 2>&1; then
-            grep -E "error:|error -|fatal" archive.log | sort -u | head -40 | while IFS= read -r line; do echo "::error::$line"; done
-            tail -80 archive.log
-            exit 1
-          fi
-          cat > "$RUNNER_TEMP/export.plist" <<PLIST
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>method</key><string>app-store-connect</string>
-            <key>destination</key><string>upload</string>
-            <key>teamID</key><string>$TEAM_ID</string>
-            <key>signingStyle</key><string>automatic</string>
-            <key>uploadSymbols</key><true/>
-          </dict>
-          </plist>
-          PLIST
-          if ! xcodebuild -exportArchive -archivePath build/App.xcarchive -exportPath build/export \
-              -exportOptionsPlist "$RUNNER_TEMP/export.plist" "${auth[@]}" > export.log 2>&1; then
-            grep -E "error:|error -|fatal" export.log | sort -u | head -40 | while IFS= read -r line; do echo "::error::$line"; done
-            tail -80 export.log
-            exit 1
-          fi
-          tail -20 export.log
-          echo "::notice::Uploaded version $VERSION ($build). It shows in App Store Connect → TestFlight once Apple has processed it (usually 5–30 minutes)."
-          rm -f "$key"
+          echo "Colorland $VERSION (build $build), $bundle"
+          sed -i '' -e "s/MARKETING_VERSION = [^;]*;/MARKETING_VERSION = $VERSION;/" \
+            -e "s/CURRENT_PROJECT_VERSION = [^;]*;/CURRENT_PROJECT_VERSION = $build;/" ios/App/App.xcodeproj/project.pbxproj
+
+          keychain initialize
+          app-store-connect fetch-signing-files "$bundle" --type IOS_APP_STORE --strict-match-identifier --create
+          keychain add-certificates
+          xcode-project use-profiles --project ios/App/App.xcodeproj
+          xcode-project build-ipa --project ios/App/App.xcodeproj --scheme App --config Release \
+            --archive-flags="-skipPackagePluginValidation -skipMacroValidation"
+          app-store-connect publish --path "build/ios/ipa/*.ipa"
+          echo "::notice::Sent Colorland $VERSION (build $build) to App Store Connect. It shows under TestFlight once Apple has processed it, usually within 5 to 30 minutes."
