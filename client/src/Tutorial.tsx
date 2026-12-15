@@ -351,8 +351,8 @@ function StepContent({
         <>
           <h2 id="tour-title">This is you</h2>
           <p>
-            Your dot follows you around the real world, and only you can see it. Other players never see where anyone is,
-            just which team colored each pixel.
+            Your dot follows you around the real world, and only you can see it. Other players only see which team
+            colored each pixel, never who.
             {!located && <> (Here it's on an example street until your device shares where you are.)</>}
           </p>
         </>

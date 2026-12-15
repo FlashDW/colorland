@@ -47,7 +47,9 @@ There are no ads and no tracking, and nothing about you is sold or shared for ma
   <li>Your username, team and level, and how many pixels you hold (on the leaderboards and your profile).</li>
   <li>The map shows each pixel's team, never who colored it. The time-lapse replays how an area was
     colored, in team colors, without names.</li>
-  <li>Other players never see where you are.</li>
+  <li>Other players never see your dot or your name on the map. While you draw, the pixels you pass
+    turn your team's color on everyone's map as you go, so someone looking at that place sees them
+    change, but not who changed them.</li>
 </ul>
 
 <h2>Your location</h2>

@@ -47,8 +47,9 @@ A few rules keep trails honest:
 - after more than two minutes without a location, or a jump of more than 1 km, the trail starts
   again where you are, with no line across (and no loop through the gap).
 
-Other players never see where you are or which pixels are yours: tapping a pixel shows only its
-team. The leaderboards say how many pixels each player holds.
+Other players never see your dot or which pixels are yours: tapping a pixel shows only its team.
+Pixels change color on everyone's map as they're drawn, with no names. The leaderboards say how
+many pixels each player holds.
 
 **How to play.** Right after you make an account, a short tour shows the game on the map around
 you: your team's color fills the screen, then the map dives down to where you are and a demo walk

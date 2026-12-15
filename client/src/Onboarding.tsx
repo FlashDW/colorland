@@ -307,7 +307,7 @@ export function Onboarding({
 
         {(view === 'create' || view === 'pick') && (
           <ul className="fineprint">
-            <li>Your location is never shown to other players. They see your team's pixels, not who drew them.</li>
+            <li>Other players never see your dot, and the map never shows who drew a pixel: only its team.</li>
             <li>Watch where you're going, not your phone. In a car, let a passenger hold the phone: never use it while driving.</li>
           </ul>
         )}
