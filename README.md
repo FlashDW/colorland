@@ -211,12 +211,19 @@ is in `server/names.ts`). On another player's profile, anyone can **Block** them
 shows as "Blocked player" on that device; they aren't told) and players who are logged in can
 **Report…** them (an offensive username, cheating, or something else, with a note).
 
-Whoever looks after the game sees the reports at the bottom of their own profile, and on a
-reported player's profile gets **Owner tools**: **Give a plain name** (`player` and 4 digits; the
-player is told and stays logged in), **Dismiss reports**, and **Remove player…** (their account
-is deleted, as if they had deleted it themselves). Look at reports at least once a day: the terms
-promise that. These are the accounts in `ADMINS` (usernames, comma-separated); if it is not set,
-only the owner's account `wbk2011` (the one made before 16 December 2026).
+Whoever looks after the game sees the reports at the bottom of their own profile, and on any
+other player's profile gets **Owner tools**: **Give a plain name** (`player` and 4 digits; the
+player is told and stays logged in), **Dismiss reports**, **Password reset link** and **Remove
+player…** (their account is deleted, as if they had deleted it themselves). Look at reports at
+least once a day: the terms promise that. These are the accounts in `ADMINS` (usernames,
+comma-separated); if it is not set, only the owner's account `wbk2011` (the one made before
+16 December 2026). The tools don't work on those accounts themselves.
+
+**A player who forgot their password** and has no confirmed email (or when email isn't set up)
+can't get back in by themselves, so the help page tells them to get in touch. Once you're sure the
+account is theirs (they can tell you when they joined, their team, where they play…), open their
+profile, tap **Password reset link** and send them the link: it opens the website, where they pick
+a new password. It works once, within a day, and logs them out on their other devices.
 
 Usernames and passwords always work. The rest turn on when their settings are in Railway's
 **Variables** tab (the server log's `Sign-in:` line says which are on); any can be left out.

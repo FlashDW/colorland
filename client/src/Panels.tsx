@@ -712,7 +712,10 @@ function PlayerActions({
   );
 }
 
-/** For whoever looks after the game, on another player's profile: their reports, rename, remove. */
+/**
+ * For whoever looks after the game, on another player's profile: their reports, rename, remove,
+ * and a link to set a new password for a player who forgot theirs and got in touch.
+ */
 function OwnerTools({
   username,
   token,
@@ -733,8 +736,10 @@ function OwnerTools({
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const [resetUrl, setResetUrl] = useState('');
   useEffect(() => {
     let current = true;
+    setResetUrl('');
     api.admin.reports(token).then(
       (r) => current && setReports(r.players.find((p) => p.username.toLowerCase() === username.toLowerCase())?.reports ?? []),
       (e: Error) => current && setError(e.message),
@@ -815,10 +820,46 @@ function OwnerTools({
               Dismiss reports
             </button>
           )}
+          <button
+            className="link small-link"
+            disabled={busy}
+            onClick={() =>
+              act(async () => {
+                setResetUrl((await api.admin.resetLink(token, username)).url);
+              })
+            }
+          >
+            Password reset link
+          </button>
           <button className="link small-link danger" disabled={busy} onClick={() => setConfirmRemove(true)}>
             Remove player…
           </button>
         </div>
+      )}
+      {resetUrl && (
+        <>
+          <label className="field">
+            <span>Password reset link</span>
+            <input readOnly value={resetUrl} onFocus={(e) => e.currentTarget.select()} spellCheck={false} />
+          </label>
+          <p className="small muted">
+            Send it to {username} only once you're sure the account is theirs. It works once, within a day, and logs
+            them out on their other devices.{' '}
+            <button
+              className="link inline"
+              onClick={() => {
+                const copied = navigator.clipboard?.writeText(resetUrl);
+                if (!copied) return say('Select the link and copy it.', 'error');
+                copied.then(
+                  () => say('Link copied.', 'ok'),
+                  () => say('Select the link and copy it.', 'error'),
+                );
+              }}
+            >
+              Copy it
+            </button>
+          </p>
+        </>
       )}
     </div>
   );
@@ -839,10 +880,14 @@ function ReportList({ reports, empty }: { reports: ReportedPlayer['reports']; em
   );
 }
 
-/** For whoever looks after the game, on their own profile: the players others have reported. */
+/**
+ * For whoever looks after the game, on their own profile: the players others have reported, and
+ * any player's profile by name (e.g. to send a password reset link to a player who got in touch).
+ */
 function OwnerReports({ token, onOpenPlayer }: { token: string; onOpenPlayer: (u: string) => void }) {
   const [players, setPlayers] = useState<ReportedPlayer[] | null>(null);
   const [error, setError] = useState('');
+  const [name, setName] = useState('');
   useEffect(() => {
     let current = true;
     api.admin.reports(token).then(
@@ -868,6 +913,27 @@ function OwnerReports({ token, onOpenPlayer }: { token: string; onOpenPlayer: (u
         </div>
       ))}
       {!!players?.length && <p className="small muted">Open a player to rename them, remove them or dismiss their reports.</p>}
+      <form
+        className="find-player"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (name.trim()) onOpenPlayer(name.trim());
+        }}
+      >
+        <input
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder="Any player's username"
+          aria-label="Open a player's profile by username"
+          maxLength={20}
+          autoCapitalize="off"
+          autoComplete="off"
+          spellCheck={false}
+        />
+        <button className="link small-link" disabled={!name.trim()}>
+          Open
+        </button>
+      </form>
     </div>
   );
 }

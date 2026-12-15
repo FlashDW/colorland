@@ -6,7 +6,16 @@
 
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
-export function supportPage({ contact }: { contact?: string }): string {
+export function supportPage({ contact, email }: { contact?: string; email: boolean }): string {
+  // Without email on this server, the log-in screen has no "Forgot password?": the owner sends a
+  // link instead (Owner tools on the player's profile).
+  const forgot = email
+    ? `If your account has a confirmed email, use “Forgot password?” on the log-in screen. If it
+    doesn't, get in touch (below): once it's clear the account is yours, you'll get a link to set a
+    new password.`
+    : `If you joined with Google or Apple on the website, log in with it there and set a new password
+    in your profile. Otherwise get in touch (below): once it's clear the account is yours, you'll get
+    a link to set a new password.`;
   const reach = contact
     ? `Email <a href="mailto:${esc(contact)}">${esc(contact)}</a> and say which username it's about.`
     : 'Contact the person who runs this game, and say which username it’s about.';
@@ -54,8 +63,7 @@ When the game can't find you, tap its location message for step-by-step help for
 
 <h2>My account</h2>
 <ul>
-  <li><strong>Forgot your password?</strong> If your account has a confirmed email, use
-    “Forgot password?” on the log-in screen. If it doesn't, get in touch (below).</li>
+  <li><strong>Forgot your password?</strong> ${forgot}</li>
   <li><strong>Delete your account:</strong> open your profile and tap “Delete account…” at the bottom.
     Your account and everything it drew are removed right away.</li>
 </ul>

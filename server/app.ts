@@ -628,11 +628,17 @@ export function createApp(opts: AppOptions) {
     if (!isAdmin(p)) res.status(403).json({ error: "Only the game's owner can do that." });
     return isAdmin(p) ? p! : null;
   };
-  /** The player a tool is used on. */
-  const targetOf = (req: Request, res: Response) => {
+  /**
+   * The player a tool is used on: never one who also looks after the game (so one of them can't
+   * rename, remove or get into another's account), nor yourself (your profile has your own tools).
+   */
+  const targetOf = (req: Request, res: Response, admin: { id: number }) => {
     const p = store.playerByName(String(req.body?.username ?? '').trim());
     if (!p) res.status(404).json({ error: 'No such player.' });
-    return p ?? null;
+    else if (p.id === admin.id) res.status(400).json({ error: 'Use your own profile for your own account.' });
+    else if (isAdmin(p)) res.status(403).json({ error: 'Not on an account that looks after the game.' });
+    else return p;
+    return null;
   };
   /** Players' reports, by reported player (the most recently reported first). */
   app.get('/api/admin/reports', (req, res) => {
@@ -647,8 +653,9 @@ export function createApp(opts: AppOptions) {
   });
   /** Gives a player a plain new name (for an offensive one): `to`, or "player" and 4 digits. */
   app.post('/api/admin/rename', (req, res) => {
-    if (!adminOf(req, res)) return;
-    const target = targetOf(req, res);
+    const admin = adminOf(req, res);
+    if (!admin) return;
+    const target = targetOf(req, res, admin);
     if (!target) return;
     let to = String(req.body?.to ?? '').trim();
     if (to && !USERNAME_RE.test(to)) return res.status(400).json({ error: 'Use 3–20 letters, numbers, dots, dashes or underscores.' });
@@ -670,19 +677,36 @@ export function createApp(opts: AppOptions) {
   app.post('/api/admin/remove', (req, res) => {
     const admin = adminOf(req, res);
     if (!admin) return;
-    const target = targetOf(req, res);
+    const target = targetOf(req, res, admin);
     if (!target) return;
-    if (target.id === admin.id) return res.status(400).json({ error: 'Delete your own account from your profile instead.' });
     deleteAccount(target.id);
     res.json({ ok: true });
   });
   /** Forgets the reports about a player (looked at, nothing to do). */
   app.post('/api/admin/dismiss', (req, res) => {
-    if (!adminOf(req, res)) return;
-    const target = targetOf(req, res);
+    const admin = adminOf(req, res);
+    if (!admin) return;
+    const target = targetOf(req, res, admin);
     if (!target) return;
     store.dismissReports(target.id);
     res.json({ ok: true });
+  });
+  /**
+   * A link to set a new password, for a player who forgot theirs and got in touch: without a
+   * confirmed email there is no other way back into an account. It works once, for a day, and
+   * isn't sent anywhere: the owner passes it on, once sure the account is the player's.
+   */
+  app.post('/api/admin/reset-link', (req, res) => {
+    const admin = adminOf(req, res);
+    if (!admin) return;
+    const target = targetOf(req, res, admin);
+    if (!target) return;
+    const site = siteUrl(req);
+    if (!site) return res.status(503).json({ error: "This server doesn't know its own address (PUBLIC_URL)." });
+    // (Tied to no address, unlike an emailed one: see /api/password/reset.)
+    const token = store.createEmailLink(target.id, 'reset', '', 24 * 3600_000);
+    console.log('[admin] a password reset link was made');
+    res.json({ ok: true, url: `${site}/?reset=${token}` });
   });
 
   // ---------- email: confirming an address, and resetting a forgotten password ----------
@@ -790,8 +814,9 @@ export function createApp(opts: AppOptions) {
     if (!validPassword(password)) return res.status(400).json({ error: `Use a password of at least ${PASSWORD_MIN} characters.` });
     const link = store.useEmailLink(String(req.body?.token ?? ''), 'reset');
     const player = link && store.playerById(link.playerId);
-    // (Only while the address it went to is still the account's.)
-    if (!link || !player || store.emailOf(player.id)?.toLowerCase() !== link.email.toLowerCase()) {
+    // (An emailed link only while the address it went to is still the account's. The owner's
+    // links, for players who got in touch, went to no address.)
+    if (!link || !player || (link.email !== '' && store.emailOf(player.id)?.toLowerCase() !== link.email.toLowerCase())) {
       return res.status(400).json({ error: 'This link has expired or was already used. Ask for a new one.' });
     }
     store.setPasswordHash(player.id, await hashPassword(password));
@@ -1239,7 +1264,7 @@ export function createApp(opts: AppOptions) {
   // Help, and how to reach whoever runs the game: the app's Support URL in the App Store.
   app.get('/support', (_req, res) => {
     res.set('Cache-Control', 'no-cache');
-    res.type('html').send(supportPage({ contact: opts.contactEmail }));
+    res.type('html').send(supportPage({ contact: opts.contactEmail, email: emailOn }));
   });
 
   // The built game. Checked per request, so a build made while the server runs is picked up.

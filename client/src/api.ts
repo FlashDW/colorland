@@ -104,6 +104,9 @@ export const api = {
       post('/api/admin/rename', { username }, token).then((r) => json<{ ok: true; username: string }>(r)),
     remove: (token: string, username: string) => post('/api/admin/remove', { username }, token).then((r) => json<{ ok: true }>(r)),
     dismiss: (token: string, username: string) => post('/api/admin/dismiss', { username }, token).then((r) => json<{ ok: true }>(r)),
+    /** A link that lets the player set a new password (once, for a day), to send them. */
+    resetLink: (token: string, username: string) =>
+      post('/api/admin/reset-link', { username }, token).then((r) => json<{ ok: true; url: string }>(r)),
   },
   /** Deletes the account and everything it made: with its password, or else its username typed out. */
   deleteAccount: (token: string, proof: { password: string } | { username: string }) =>

@@ -122,6 +122,11 @@ test('the privacy policy is served, with the contact address to ask about your d
   assert.match(html, /never\s+saved and never shown to anyone/);
 });
 
+test('with email on, the help page sends players who forgot their password to the log-in screen', async () => {
+  const html = await (await fetch(`${url}/support`)).text();
+  assert.match(html, /Forgot your password\?<\/strong> If your account has a confirmed email, use “Forgot password\?”/);
+});
+
 test('the server says which ways to sign in are set up', async () => {
   const c = (await (await fetch(`${url}/api/config`)).json()) as ServerConfig;
   assert.deepEqual(c.signIn, { email: true, google: 'g-client', apple: 'a-services' });

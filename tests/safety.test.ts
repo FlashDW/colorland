@@ -23,7 +23,8 @@ const opts: AppOptions = {
   hoodProvider: null,
   boardCacheMs: 0,
   contactEmail: 'help@colorland.test',
-  admins: ['Boss', ' '],
+  admins: ['Boss', ' ', 'Deputy'],
+  publicUrl: 'https://colorland.test',
 };
 
 let app: ReturnType<typeof createApp>;
@@ -121,9 +122,12 @@ test('whoever looks after the game can give a player a plain name, dismiss repor
   const amy = (await post('/api/login', { username: 'amy', password: 'secret123' })).body.token as string;
   const rude = (await post('/api/login', { username: 'rudename', password: 'secret123' })).body.token as string;
 
-  // Players can't use the tools.
-  for (const path of ['/api/admin/rename', '/api/admin/remove', '/api/admin/dismiss']) {
+  // Players can't use the tools, and nobody can use them on whoever looks after the game.
+  const deputy = await signUp('deputy');
+  for (const path of ['/api/admin/rename', '/api/admin/remove', '/api/admin/dismiss', '/api/admin/reset-link']) {
     assert.equal((await post(path, { username: 'rudename' }, amy)).status, 403, path);
+    assert.equal((await post(path, { username: 'boss' }, deputy)).status, 403, `${path} on another admin`);
+    assert.equal((await post(path, { username: 'boss' }, boss)).status, 400, `${path} on yourself`);
   }
   assert.equal((await post('/api/admin/rename', { username: 'no-such-player' }, boss)).status, 404);
   assert.equal((await post('/api/admin/rename', { username: 'rudename', to: 'amy' }, boss)).status, 409, 'a taken name');
@@ -159,6 +163,27 @@ test('whoever looks after the game can give a player a plain name, dismiss repor
   assert.equal(app.store.playerByName('calmname'), undefined);
   assert.equal((await get('/api/me', rude)).status, 401);
   assert.deepEqual(await reports(boss), [], 'reports they sent went with them');
+});
+
+test('a player who forgot their password gets back in with a link from the owner', async () => {
+  const boss = (await post('/api/login', { username: 'boss', password: 'secret123' })).body.token as string;
+  const kim = await signUp('kim');
+  const r = await post('/api/admin/reset-link', { username: 'KIM' }, boss);
+  assert.equal(r.status, 200);
+  const url = new URL(r.body.url as string);
+  assert.equal(url.origin, 'https://colorland.test');
+  const link = url.searchParams.get('reset')!;
+  assert.ok(link.length >= 20);
+  // Making another replaces it.
+  const again = new URL((await post('/api/admin/reset-link', { username: 'kim' }, boss)).body.url as string).searchParams.get('reset')!;
+  assert.equal((await post('/api/password/reset', { token: link, password: 'new-secret' })).status, 400, 'the first link is gone');
+  assert.equal((await post('/api/password/reset', { token: again, password: 'short' })).status, 400, 'a password long enough');
+  const done = await post('/api/password/reset', { token: again, password: 'new-secret' });
+  assert.equal(done.status, 200);
+  assert.equal(done.body.username, 'kim');
+  assert.equal((await get('/api/me', kim)).status, 401, 'logged out everywhere else');
+  assert.equal((await post('/api/login', { username: 'kim', password: 'new-secret' })).status, 200);
+  assert.equal((await post('/api/password/reset', { token: again, password: 'other-secret' })).status, 400, 'once only');
 });
 
 test('deleting an account removes the reports about it and the ones it sent', async () => {
@@ -214,6 +239,9 @@ test('the help page answers the usual questions and says how to get in touch', a
   assert.match(html, /<title>[^<]*Help/);
   assert.match(html, /mailto:help@colorland\.test/);
   for (const topic of [/location/i, /Delete account/, /Report/, /Block/, /href="\/privacy"/, /href="\/terms"/]) assert.match(html, topic);
+  // No email on this server: no "Forgot password?" to send players to, but a way back in.
+  assert.doesNotMatch(html, /Forgot password\?/);
+  assert.match(html, /Forgot your password\?<\/strong> If you joined with Google or Apple/);
 });
 
 test('a player sends at most 20 reports a day', async () => {
