@@ -25,11 +25,12 @@ body { position: fixed; inset: 0; width: 100%; touch-action: pan-x pan-y; }
    bring up the magnifier and Copy menu (as on a web page), except in fields you type into. */
 .native-app body { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
 .native-app input, .native-app textarea, .native-app [contenteditable] { -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
-/* And its status bar (dark clock and battery, drawn over the page) gets a frosted strip, as in other
-   apps, so it stays readable over the dark space around the globe and over anything that scrolls. */
+/* And its status bar (dark clock and battery, drawn over the page) gets a light strip, so it stays
+   readable over the dark space around the globe and over anything that scrolls. (Not a frosted
+   one: a blur over the map makes WebKit redo it with every frame the map draws.) */
 .native-app body::before {
   content: ''; position: fixed; top: 0; left: 0; right: 0; height: var(--safe-t); z-index: 40; pointer-events: none;
-  background: rgba(236, 234, 230, 0.82); -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
+  background: rgba(236, 234, 230, 0.96);
 }
 button { font: inherit; color: inherit; cursor: pointer; border: 0; background: none; padding: 0; }
 button:disabled { cursor: default; }
