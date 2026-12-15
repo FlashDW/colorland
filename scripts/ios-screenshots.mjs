@@ -17,9 +17,11 @@ if (!dir) {
   console.log('Which folder are the screenshots in?\n  npm run ios:screenshots -- "C:\\path\\to\\the\\folder"');
   process.exit(1);
 }
-let names;
+let names, others;
 try {
-  names = readdirSync(dir).filter((n) => /\.png$/i.test(n));
+  const all = readdirSync(dir);
+  names = all.filter((n) => /\.png$/i.test(n));
+  others = all.filter((n) => /\.(jpe?g|heic|heif)$/i.test(n));
 } catch {
   console.log(`Can't open the folder ${dir}`);
   process.exit(1);
@@ -92,4 +94,5 @@ for (const name of names) {
   console.log(`  ${name}: ${src.width} × ${src.height} → ${W} × ${H}`);
   made++;
 }
+for (const name of others) console.log(`  skipped ${name}: only .png pictures (iPhone screenshots are .png; copy the originals)`);
 console.log(made ? `\n${made} screenshot${made === 1 ? '' : 's'} ready in ${out}` : '\nNo screenshots were made.');
