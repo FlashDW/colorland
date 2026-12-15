@@ -181,6 +181,7 @@ button:disabled { cursor: default; }
 .field-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .field-head .link { font-weight: 500; }
 .optional { font-weight: 500; color: var(--ink-3); }
+.modal-privacy { align-self: center; margin-top: -6px; }
 
 /* Google and Apple */
 .providers { display: flex; flex-direction: column; gap: 10px; }

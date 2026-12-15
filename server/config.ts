@@ -76,4 +76,6 @@ export const config = {
   googleClientId: env.GOOGLE_CLIENT_ID?.trim() || undefined,
   /** Sign in with Apple: the Services ID (Apple Developer account). */
   appleClientId: env.APPLE_CLIENT_ID?.trim() || undefined,
+  /** Where players can ask about their data or have their account deleted (shown on /privacy). */
+  contactEmail: env.CONTACT_EMAIL?.trim() || undefined,
 };

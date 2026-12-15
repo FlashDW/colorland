@@ -564,7 +564,10 @@ export function ProfilePanel({
           {isMe && me?.progress && <AchievementList counts={me.progress} />}
           {isMe && (
             <p className="small muted privacy-note">
-              Nobody can see which pixels are yours: the map only shows each pixel's team. Leaderboards list how many you hold.
+              Nobody can see which pixels are yours: the map only shows each pixel's team. Leaderboards list how many you hold.{' '}
+              <a className="link inline" href="/privacy" target="_blank" rel="noopener">
+                Privacy policy
+              </a>
             </p>
           )}
           {isMe && token && (

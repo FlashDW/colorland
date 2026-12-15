@@ -191,6 +191,11 @@ it in and add the DNS record Railway shows at your registrar. Railway sets up HT
 
 ### Sign-in: email, Google, Apple
 
+The game's privacy policy is at `/privacy` (linked from the sign-up screen and the profile; Google
+asks for it). Add `CONTACT_EMAIL` in Railway with the address players should write to about their
+data or deleting their account; it is shown on that page. If what the game stores changes, update
+`server/privacy.ts` to match.
+
 Usernames and passwords always work. The rest turn on when their settings are in Railway's
 **Variables** tab (the server log's `Sign-in:` line says which are on); any can be left out.
 

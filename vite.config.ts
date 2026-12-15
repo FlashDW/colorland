@@ -14,6 +14,7 @@ export default defineConfig({
     proxy: {
       '/api': target,
       '/tiles': target,
+      '/privacy': target,
       '/socket.io': { target, ws: true },
     },
   },

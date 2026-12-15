@@ -57,6 +57,7 @@ before(async () => {
     },
     googleClientId: 'g-client',
     appleClientId: 'a-services',
+    contactEmail: 'help@colorland.test',
     idTokens: new IdTokens({ google: 'g-client', apple: 'a-services' }, fetchKeys),
   });
   url = `http://localhost:${await app.listen()}`;
@@ -109,6 +110,16 @@ test('ID tokens: genuine ones for this game pass; forged, foreign, expired or un
   assert.ok(keyFetches.length > before);
   // Off without a client id.
   await assert.rejects(new IdTokens({}, fetchKeys).verify('apple', aToken('1')), /not set up/);
+});
+
+test('the privacy policy is served, with the contact address to ask about your data', async () => {
+  const r = await fetch(`${url}/privacy`);
+  assert.equal(r.status, 200);
+  assert.match(r.headers.get('content-type') ?? '', /text\/html/);
+  const html = await r.text();
+  assert.match(html, /<h1>Privacy policy<\/h1>/);
+  assert.match(html, /mailto:help@colorland\.test/);
+  assert.match(html, /never\s+saved and never shown to anyone/);
 });
 
 test('the server says which ways to sign in are set up', async () => {

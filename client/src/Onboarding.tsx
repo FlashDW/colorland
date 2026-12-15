@@ -300,6 +300,11 @@ export function Onboarding({
             <li>Watch where you're going, not your phone. In a car, let a passenger hold the phone: never use it while driving.</li>
           </ul>
         )}
+        {view !== 'sent' && (
+          <a className="link small-link modal-privacy" href="/privacy" target="_blank" rel="noopener">
+            Privacy policy
+          </a>
+        )}
       </form>
     </div>
   );

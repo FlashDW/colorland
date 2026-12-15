@@ -6,6 +6,7 @@ import { Server, type Socket } from 'socket.io';
 import { Store, type LoginProvider, type Painted, type Player } from './db.js';
 import { IdTokens, SignInError, type Identity } from './oauth.js';
 import { confirmMail, resetMail, type Mailer } from './mail.js';
+import { privacyPage } from './privacy.js';
 import { TileRenderer } from './tiles.js';
 import { hashPassword, hashToken, newToken, PASSWORD_MIN, Throttle, validPassword, verifyPassword } from './auth.js';
 import { readFileSync } from 'node:fs';
@@ -104,6 +105,8 @@ export interface AppOptions {
   /** Sign in with Google / Apple: this game's client ids (missing: off). */
   googleClientId?: string;
   appleClientId?: string;
+  /** Shown on the privacy policy, for questions about your data and deleting accounts. */
+  contactEmail?: string;
   /** Checks Google and Apple sign-ins (tests give one with their own keys). */
   idTokens?: IdTokens;
 }
@@ -1027,6 +1030,12 @@ export function createApp(opts: AppOptions) {
     res.set('Content-Type', 'image/png');
     res.set('Cache-Control', 'public, max-age=5');
     res.send(png);
+  });
+
+  // The privacy policy (linked from the sign-up screen and the profile).
+  app.get('/privacy', (_req, res) => {
+    res.set('Cache-Control', 'no-cache');
+    res.type('html').send(privacyPage({ contact: opts.contactEmail }));
   });
 
   // The built game. Checked per request, so a build made while the server runs is picked up.
