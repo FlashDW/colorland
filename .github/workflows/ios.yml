@@ -95,6 +95,7 @@ jobs:
             --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 || true
           codesign --force --deep --sign - "$app"
           xcrun simctl install "$udid" "$app"
+          touch "$RUNNER_TEMP/launched" # crash reports newer than this are from this run
           xcrun simctl launch --console-pty "$udid" "$bundle" > "$out/console.txt" 2>&1 &
           launcher=$!
 
@@ -104,11 +105,18 @@ jobs:
             [ "$(shown)" -ge 1 ] && break
             sleep 1
           done
-          # Then the page says when the map has drawn (client/src/startupLog.ts). If iOS restarts
-          # the page meanwhile, that starts again.
+          # Then the page says when the map has drawn (client/src/startupLog.ts); if iOS restarts the
+          # page meanwhile, that starts again. GitHub's Macs are virtual, with no real GPU, and the
+          # simulator's graphics (its Metal service, SimMetalHost) sometimes give out: WebKit's GPU
+          # process, which draws the map and the page, then crashes or hangs, and the screen stays
+          # black or half drawn. That's GitHub's Mac, not the app: an iPhone has a real GPU.
           drawn() {
             awk '/WebView process terminated|\[startup\] [0-9]+ ms: page script running/ { d = 0 }
                  /\[startup\] [0-9]+ ms: map drawn/ { d = 1 } END { print d + 0 }' "$out/console.txt"
+          }
+          metal_lost() {
+            find ~/Library/Logs/DiagnosticReports -maxdepth 1 -name 'com.apple.WebKit.GPU*.ips' -newer "$RUNNER_TEMP/launched" \
+              -exec grep -l SimMetalHost {} + 2> /dev/null | head -1
           }
           logged=""
           for _ in $(seq 1 30); do
@@ -118,6 +126,7 @@ jobs:
           if [ -n "$logged" ]; then
             for _ in $(seq 1 300); do
               [ "$(drawn)" = 1 ] && break
+              [ -n "$(metal_lost)" ] && break
               sleep 1
             done
           else
@@ -130,16 +139,38 @@ jobs:
           xcrun simctl io "$udid" screenshot "$out/half-a-minute-later.png" > /dev/null
           running=$(xcrun simctl spawn "$udid" launchctl list | grep -c "UIKitApplication:$bundle" || true)
           kill "$launcher" 2> /dev/null || true
-          if grep -q "WebView process terminated" "$out/console.txt"; then
-            echo "::warning::iOS restarted the app's page while it ran (\"WebView process terminated\"); see below for why."
+
+          # If anything went wrong: WebKit's crash reports and log, and whether the simulator's
+          # graphics gave out (SimMetalHost lost, or WebKit's GPU process stopped answering).
+          metal=""
+          if grep -q "WebView process terminated" "$out/console.txt" || [ "$(drawn)" != 1 ] \
+              || ! node scripts/check-screenshot.mjs "$out/first-launch.png" > /dev/null; then
+            for report in $(find ~/Library/Logs/DiagnosticReports -maxdepth 1 -name 'com.apple.WebKit.*.ips' -newer "$RUNNER_TEMP/launched" 2> /dev/null | head -4); do
+              grep -q SimMetalHost "$report" && metal=1
+              { echo "== $report"; head -c 4000 "$report"; echo; } >> "$out/crash-reports.txt"
+            done
+            xcrun simctl spawn "$udid" log show --last 20m --style compact \
+              --predicate 'process BEGINSWITH "com.apple.WebKit" OR subsystem BEGINSWITH "com.apple.WebKit"' > "$out/webkit-log.txt" 2>&1 &
+            reader=$!
+            for _ in $(seq 1 120); do kill -0 "$reader" 2> /dev/null || break; sleep 1; done
+            kill "$reader" 2> /dev/null || true
+            grep -qE "SimMetalHost|GPUProcess with PID [0-9]+ became unresponsive" "$out/webkit-log.txt" && metal=1
           fi
 
           { grep -E "\[error\]|JS ERROR" "$out/console.txt" || true; } | sort -u | head -20 | while IFS= read -r line; do echo "::warning::$line"; done
+          if grep -q "WebView process terminated" "$out/console.txt"; then
+            echo "::warning::iOS restarted the app's page while it ran (\"WebView process terminated\")."
+          fi
+          if [ -n "$logged" ] && ! grep -q "ms: server answered" "$out/console.txt"; then
+            echo "::warning::The page never got an answer from the game server."
+          fi
           failed=""
           if ! grep -q "WebView loaded" "$out/console.txt"; then
             echo "::error::The app's page never loaded."; failed=1
           elif ! grep -qE "To Native -> +SplashScreen hide" "$out/console.txt"; then
             echo "::error::The page loaded, but the game never came up."; failed=1
+          elif [ -n "$metal" ]; then
+            echo "::warning::The simulator's graphics gave out on GitHub's Mac (WebKit's GPU process lost the simulator's Metal service), so the screen stayed black or half drawn and the screenshots don't show the game. GitHub's Macs are virtual, with no real GPU: this isn't a fault in the app, whose page did start (see its [startup] lines)."
           elif [ -n "$logged" ] && [ "$(drawn)" != 1 ]; then
             echo "::error::The game came up, but its map never finished drawing (see the page's [startup] lines below)."; failed=1
           elif ! node scripts/check-screenshot.mjs "$out/first-launch.png"; then
@@ -150,21 +181,10 @@ jobs:
           echo "::group::What the app printed (with the page's console)"
           cat "$out/console.txt"
           echo "::endgroup::"
-          # Why the page restarted: the crash report of WebKit's page process (if it crashed), and
-          # what WebKit logged about it (e.g. a memory limit, or a page that stopped answering).
-          if grep -q "WebView process terminated" "$out/console.txt"; then
-            echo "::group::Why the page restarted (WebKit's crash reports and log)"
-            for report in $( { ls -t ~/Library/Logs/DiagnosticReports/*.ips 2> /dev/null || true; } | { grep -iE "WebContent|GPU" || true; } | head -2); do
-              echo "== $report"
-              head -c 6000 "$report"
-              echo
-            done
-            xcrun simctl spawn "$udid" log show --last 15m --style compact \
-              --predicate 'process BEGINSWITH "com.apple.WebKit" OR subsystem BEGINSWITH "com.apple.WebKit"' > "$out/webkit-log.txt" 2>&1 &
-            reader=$!
-            for _ in $(seq 1 120); do kill -0 "$reader" 2> /dev/null || break; sleep 1; done
-            kill "$reader" 2> /dev/null || true
-            { grep -iE "terminat|crash|memory|limit|kill|jetsam|exceed|unresponsive|watchdog" "$out/webkit-log.txt" || true; } | tail -60
+          if [ -s "$out/crash-reports.txt" ] || [ -s "$out/webkit-log.txt" ]; then
+            echo "::group::What WebKit said (its crash reports, and its log about its processes)"
+            cat "$out/crash-reports.txt" 2> /dev/null || true
+            { grep -iE "terminat|crash|SimMetalHost|unresponsive|memory|limit|exceed|watchdog" "$out/webkit-log.txt" || true; } | tail -60
             echo "::endgroup::"
           fi
           # Small copies of the screenshots right in the log, for anyone who can't download artifacts.
@@ -177,7 +197,11 @@ jobs:
             fi
           done
           [ -z "$failed" ] || exit 1
-          echo "::notice::Colorland opened on $name and is running. The screenshot is under this run's Artifacts (simulator)."
+          if [ -n "$metal" ]; then
+            echo "::notice::Colorland opened on $name and started, but the simulator's graphics failed, so there's no picture of it this time."
+          else
+            echo "::notice::Colorland opened on $name and is running. The screenshots are under this run's Artifacts (simulator)."
+          fi
 
       - name: Keep the screenshot and the app's output
         if: ${{ !cancelled() && !inputs.upload }}
