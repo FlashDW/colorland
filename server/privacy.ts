@@ -74,13 +74,16 @@ on your device until it's back (for up to 30 minutes), so they can still be draw
     the trails you drew while drawing was on. They are never shown to anyone with your name.</li>
   <li><strong>Your progress:</strong> counts for levels and achievements, such as pixels colored,
     distance, loops closed and the days you played.</li>
+  <li><strong>Reports:</strong> if you report a player, who you reported, why, your note and when,
+    for whoever looks after the game to read. The player you report isn't told who sent it. Reports
+    are deleted once they have been dealt with, or with either account.</li>
 </ul>
 <p>Your IP address is used briefly, in memory, to limit repeated sign-up, log-in and email attempts.
 It isn't saved with your account.</p>
 
 <h2>On your device</h2>
-<p>Your browser keeps your login token, a few settings and the drawing trip in progress in its local
-storage. The game sets no tracking cookies.</p>
+<p>Your browser keeps your login token, a few settings, the players you've blocked and the drawing
+trip in progress in its local storage. The game sets no tracking cookies.</p>
 
 <h2>Other services the game uses</h2>
 <ul>

@@ -12,7 +12,7 @@ process.on('warning', (w) => {
 });
 
 const { config, onRailway } = await import('./config.js');
-const { createApp, OWNER_TESTER } = await import('./app.js');
+const { createApp, OWNER } = await import('./app.js');
 const { overpassProvider } = await import('./neighbourhoods.js');
 const { nominatim } = await import('./places.js');
 const { LEGACY_DB_PATH, backupDatabase, copyDatabaseOnce } = await import('./storage.js');
@@ -48,8 +48,10 @@ console.log(
         : 'off (set RESEND_API_KEY and MAIL_FROM)'
   }, Google ${config.googleClientId ? 'on' : 'off'}, Apple ${config.appleClientId ? 'on' : 'off'}`,
 );
-const testers = config.locationTesters?.map((u) => u.trim()).filter(Boolean) ?? [`${OWNER_TESTER.username} (the owner's account)`];
+const testers = config.locationTesters?.map((u) => u.trim()).filter(Boolean) ?? [`${OWNER.username} (the owner's account)`];
 if (testers.length) console.log(`Setting the location by hand is allowed for: ${testers.join(', ')}`);
+const admins = config.admins?.map((u) => u.trim()).filter(Boolean) ?? [`${OWNER.username} (the owner's account)`];
+if (admins.length) console.log(`Looking after the game (reports, renaming, removing players): ${admins.join(', ')}`);
 if (onRailway && !process.env.RAILWAY_VOLUME_MOUNT_PATH && !process.env.DB_PATH) {
   console.warn(
     '\n*** WARNING: this Railway service has no volume, so the game data is wiped every time the ' +

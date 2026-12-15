@@ -10,6 +10,8 @@ import type {
   LoginProvider,
   Period,
   PlayerStats,
+  ReportedPlayer,
+  ReportReason,
   ServerConfig,
   SignInReply,
 } from '../../shared/protocol';
@@ -68,6 +70,18 @@ export const api = {
   unlinkLogin: (token: string, provider: LoginProvider) =>
     post(`/api/signin/${provider}/unlink`, {}, token).then((r) => json<{ ok: true; account: Account }>(r)),
   logout: (token: string) => post('/api/logout', {}, token).catch(() => undefined),
+  /** Reports a player to whoever looks after the game. */
+  report: (token: string, username: string, reason: ReportReason, note: string) =>
+    post('/api/report', { username, reason, note }, token).then((r) => json<{ ok: true }>(r)),
+  /** For whoever looks after the game: reported players, and what can be done about them. */
+  admin: {
+    reports: (token: string) =>
+      fetch('/api/admin/reports', { headers: { authorization: `Bearer ${token}` } }).then((r) => json<{ players: ReportedPlayer[] }>(r)),
+    rename: (token: string, username: string) =>
+      post('/api/admin/rename', { username }, token).then((r) => json<{ ok: true; username: string }>(r)),
+    remove: (token: string, username: string) => post('/api/admin/remove', { username }, token).then((r) => json<{ ok: true }>(r)),
+    dismiss: (token: string, username: string) => post('/api/admin/dismiss', { username }, token).then((r) => json<{ ok: true }>(r)),
+  },
   /** Deletes the account and everything it made: with its password, or else its username typed out. */
   deleteAccount: (token: string, proof: { password: string } | { username: string }) =>
     post('/api/account/delete', proof, token).then((r) => json<{ ok: true }>(r)),

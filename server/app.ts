@@ -7,7 +7,9 @@ import { Store, type LoginProvider, type Painted, type Player } from './db.js';
 import { IdTokens, SignInError, type Identity } from './oauth.js';
 import { confirmMail, resetMail, takenMail, type Mailer } from './mail.js';
 import { privacyPage } from './privacy.js';
+import { termsPage } from './terms.js';
 import { TileRenderer } from './tiles.js';
+import { nameProblem } from './names.js';
 import { checkPassword, hashPassword, hashToken, ipKey, newToken, PASSWORD_MIN, Throttle, validPassword, verifyPassword } from './auth.js';
 import { readFileSync } from 'node:fs';
 import { hoodOutline, Neighbourhoods, pointInRings, TILE_LEVEL as HOOD_TILE_LEVEL, type Hood, type HoodProvider } from './neighbourhoods.js';
@@ -46,6 +48,8 @@ import {
   type Account,
   type Period,
   type PlayerStats,
+  type ReportedPlayer,
+  type ReportReason,
   type ServerConfig,
   type SignInReply,
   type Team,
@@ -71,9 +75,14 @@ export interface AppOptions {
   localTools: boolean;
   /**
    * Usernames that may set their location by hand from anywhere (no looser accuracy). Not given:
-   * the owner's account (see OWNER_TESTER).
+   * the owner's account (see OWNER).
    */
   locationTesters?: string[];
+  /**
+   * Usernames that look after the game: they see players' reports, and can rename and remove
+   * players. Not given: the owner's account (see OWNER).
+   */
+  admins?: string[];
   nearbyRadius: number;
   /** Where neighbourhood boundaries come from; null disables lookups (radius fallback only). */
   hoodProvider: HoodProvider | null;
@@ -248,10 +257,11 @@ const COUNTRY_NAMES = new Map<string, string>(
 );
 
 /**
- * With no LOCATION_TESTERS, the game's owner may set their location by hand: their account, made
- * before this date (so whoever takes the name on another server doesn't get it).
+ * The game's owner: their account, made before this date (so whoever takes the name on another
+ * server isn't). With no LOCATION_TESTERS they may set their location by hand, and with no ADMINS
+ * they look after the game (reports, renaming and removing players).
  */
-export const OWNER_TESTER = { username: 'wbk2011', madeBefore: Date.UTC(2026, 11, 16) };
+export const OWNER = { username: 'wbk2011', madeBefore: Date.UTC(2026, 11, 16) };
 
 export function createApp(opts: AppOptions) {
   const L = opts.gridLevel;
@@ -269,18 +279,25 @@ export function createApp(opts: AppOptions) {
     const captured = painted.filter((p) => p.prevTeam !== null && p.prevTeam !== team).length;
     store.recordProgress(playerId, { painted: painted.length, distance: Math.round(meters), captured, loops }, days);
   };
-  const testers = opts.locationTesters && new Set(opts.locationTesters.map((u) => u.trim().toLowerCase()).filter(Boolean));
-  /** May set their location by hand: a named tester, or with no list, the owner's own account. */
-  const isTester = (player: { id: number; username: string } | null | undefined) =>
-    !!player &&
-    (testers
-      ? testers.has(player.username.toLowerCase())
-      : player.username.toLowerCase() === OWNER_TESTER.username && store.createdAt(player.id) < OWNER_TESTER.madeBefore);
+  type Someone = { id: number; username: string } | null | undefined;
+  const nameSet = (names?: string[]) => names && new Set(names.map((u) => u.trim().toLowerCase()).filter(Boolean));
+  const isOwner = (p: Someone) => !!p && p.username.toLowerCase() === OWNER.username && store.createdAt(p.id) < OWNER.madeBefore;
+  const testers = nameSet(opts.locationTesters);
+  const admins = nameSet(opts.admins);
+  /** May set their location by hand: a named tester, or with no list, the owner. */
+  const isTester = (p: Someone) => !!p && (testers ? testers.has(p.username.toLowerCase()) : isOwner(p));
+  /** Looks after the game: a named admin, or with no list, the owner. */
+  const isAdmin = (p: Someone) => !!p && (admins ? admins.has(p.username.toLowerCase()) : isOwner(p));
   /** A player's own stats: with their progress toward achievements. */
   const ownStats = (id: number): PlayerStats => {
     const stats = store.statsById(id);
-    const tester = isTester({ id, username: stats.username });
-    return { ...stats, progress: store.progress(id), ...(tester && { canSetLocation: true as const }) };
+    const who = { id, username: stats.username };
+    return {
+      ...stats,
+      progress: store.progress(id),
+      ...(isTester(who) && { canSetLocation: true as const }),
+      ...(isAdmin(who) && { isAdmin: true as const }),
+    };
   };
 
   const backfill = () => {
@@ -442,6 +459,8 @@ export function createApp(opts: AppOptions) {
     if (!USERNAME_RE.test(username)) {
       return res.status(400).json({ error: 'Use 3–20 letters, numbers, dots, dashes or underscores.' });
     }
+    const unfit = nameProblem(username);
+    if (unfit) return res.status(400).json({ error: unfit });
     if (!validPassword(password)) return res.status(400).json({ error: `Use a password of at least ${PASSWORD_MIN} characters.` });
     // An email is optional (and only taken where email is set up): a link is sent to confirm it.
     const rawEmail = emailOn ? String(req.body?.email ?? '').trim() : '';
@@ -557,6 +576,90 @@ export function createApp(opts: AppOptions) {
     // (Deleted meanwhile, e.g. from another device: done already.)
     if (!store.playerById(player.id)) return res.json({ ok: true });
     deleteAccount(player.id);
+    res.json({ ok: true });
+  });
+
+  // ---------- keeping the game friendly: reports, and the owner's tools ----------
+  const reportsByPlayer = new Throttle(20, 24 * 3600_000);
+  const REASONS: ReportReason[] = ['name', 'cheating', 'other'];
+  /** Report a player: an offensive username, cheating (a faked location), or something else. */
+  app.post('/api/report', (req, res) => {
+    const me = playerOf(req);
+    if (!me) return res.status(401).json({ error: 'Log in to report a player.' });
+    const target = store.playerByName(String(req.body?.username ?? '').trim());
+    if (!target) return res.status(404).json({ error: 'No such player.' });
+    if (target.id === me.id) return res.status(400).json({ error: "You can't report yourself." });
+    const reason = REASONS.find((r) => r === req.body?.reason);
+    if (!reason) return res.status(400).json({ error: 'Pick a reason.' });
+    const key = String(me.id);
+    const wait = reportsByPlayer.retryAfter(key);
+    if (wait) return tooMany(res, wait);
+    reportsByPlayer.record(key);
+    store.report(target.id, me.id, reason, String(req.body?.note ?? '').trim().slice(0, 300));
+    console.log(`[report] a player was reported (${reason})`);
+    res.json({ ok: true });
+  });
+
+  /** Whoever asks, if they look after the game (otherwise answered no). */
+  const adminOf = (req: Request, res: Response) => {
+    const p = playerOf(req);
+    if (!isAdmin(p)) res.status(403).json({ error: "Only the game's owner can do that." });
+    return isAdmin(p) ? p! : null;
+  };
+  /** The player a tool is used on. */
+  const targetOf = (req: Request, res: Response) => {
+    const p = store.playerByName(String(req.body?.username ?? '').trim());
+    if (!p) res.status(404).json({ error: 'No such player.' });
+    return p ?? null;
+  };
+  /** Players' reports, by reported player (the most recently reported first). */
+  app.get('/api/admin/reports', (req, res) => {
+    if (!adminOf(req, res)) return;
+    const players = new Map<string, ReportedPlayer>();
+    for (const r of store.reports()) {
+      let p = players.get(r.player);
+      if (!p) players.set(r.player, (p = { username: r.player, team: r.team, reports: [] }));
+      p.reports.push({ reason: r.reason, note: r.note, at: r.at, by: r.reporter });
+    }
+    res.json({ players: [...players.values()] });
+  });
+  /** Gives a player a plain new name (for an offensive one): `to`, or "player" and 4 digits. */
+  app.post('/api/admin/rename', (req, res) => {
+    if (!adminOf(req, res)) return;
+    const target = targetOf(req, res);
+    if (!target) return;
+    let to = String(req.body?.to ?? '').trim();
+    if (to && !USERNAME_RE.test(to)) return res.status(400).json({ error: 'Use 3–20 letters, numbers, dots, dashes or underscores.' });
+    for (let i = 0; !to && i < 50; i++) {
+      const name = `player${1000 + Math.floor(Math.random() * 9000)}`;
+      if (!store.playerByName(name)) to = name;
+    }
+    if (!to || !store.rename(target.id, to)) return res.status(409).json({ error: 'That name is taken.' });
+    store.dismissReports(target.id);
+    for (const s of io.sockets.sockets.values()) if (s.data.player?.id === target.id) s.data.player = { ...s.data.player, username: to };
+    io.to(`p:${target.id}`).emit('me', { ...ownStats(target.id), account: accountOf(target.id) });
+    boardCache.clear();
+    teamCache.clear();
+    scheduleLeaderboard();
+    console.log('[admin] a player was renamed');
+    res.json({ ok: true, username: to });
+  });
+  /** Removes a player: their account is deleted, as if they had deleted it themselves. */
+  app.post('/api/admin/remove', (req, res) => {
+    const admin = adminOf(req, res);
+    if (!admin) return;
+    const target = targetOf(req, res);
+    if (!target) return;
+    if (target.id === admin.id) return res.status(400).json({ error: 'Delete your own account from your profile instead.' });
+    deleteAccount(target.id);
+    res.json({ ok: true });
+  });
+  /** Forgets the reports about a player (looked at, nothing to do). */
+  app.post('/api/admin/dismiss', (req, res) => {
+    if (!adminOf(req, res)) return;
+    const target = targetOf(req, res);
+    if (!target) return;
+    store.dismissReports(target.id);
     res.json({ ok: true });
   });
 
@@ -683,6 +786,7 @@ export function createApp(opts: AppOptions) {
     const from = (typeof hint === 'string' && hint.trim()) || id.name || id.email?.split('@')[0] || '';
     let base = from.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Za-z0-9_.-]+/g, '').slice(0, 15);
     if (base.length < 3) base = `player${base}`.slice(0, 15);
+    if (nameProblem(base)) base = 'player';
     if (!store.playerByName(base)) return base;
     for (let i = 0; i < 50; i++) {
       const name = `${base}${1000 + Math.floor(Math.random() * 9000)}`;
@@ -723,6 +827,8 @@ export function createApp(opts: AppOptions) {
     if (!pending || pending.until < Date.now()) return res.status(400).json({ error: 'That took too long. Sign in again.' });
     const username = String(req.body?.username ?? '').trim();
     if (!USERNAME_RE.test(username)) return res.status(400).json({ error: 'Use 3–20 letters, numbers, dots, dashes or underscores.' });
+    const unfit = nameProblem(username);
+    if (unfit) return res.status(400).json({ error: unfit });
     if (store.playerByName(username)) return res.status(409).json({ error: 'That name is taken.' });
     const local = isDirectLocal(req.socket.remoteAddress, req.headers);
     const ip = visitor(req);
@@ -1099,10 +1205,14 @@ export function createApp(opts: AppOptions) {
     res.send(png);
   });
 
-  // The privacy policy (linked from the sign-up screen and the profile).
+  // The privacy policy and terms of use (linked from the sign-up screen and the profile).
   app.get('/privacy', (_req, res) => {
     res.set('Cache-Control', 'no-cache');
     res.type('html').send(privacyPage({ contact: opts.contactEmail }));
+  });
+  app.get('/terms', (_req, res) => {
+    res.set('Cache-Control', 'no-cache');
+    res.type('html').send(termsPage({ contact: opts.contactEmail }));
   });
 
   // The built game. Checked per request, so a build made while the server runs is picked up.

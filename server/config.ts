@@ -48,9 +48,14 @@ export const config = {
   /**
    * Accounts (usernames, comma-separated) that may set their location by hand anywhere, live site
    * included: the "Simulate location" tool, without the looser accuracy. Not set: the owner's
-   * account (OWNER_TESTER in app.ts). LOCATION_TESTERS= (empty) turns it off.
+   * account (OWNER in app.ts). LOCATION_TESTERS= (empty) turns it off.
    */
   locationTesters: env.LOCATION_TESTERS?.split(','),
+  /**
+   * Accounts (usernames, comma-separated) that look after the game: they see players' reports and
+   * can rename or remove players, from the profile. Not set: the owner's account (OWNER in app.ts).
+   */
+  admins: env.ADMINS?.split(','),
   /**
    * Header with the visitor's real IP when hosted behind a proxy (see AppOptions.clientIpHeader).
    * Railway and Fly.io are recognised automatically; elsewhere set CLIENT_IP_HEADER, but only to a

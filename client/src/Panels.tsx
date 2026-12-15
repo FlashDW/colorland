@@ -1,11 +1,23 @@
 import { useEffect, useState } from 'react';
-import type { Account, BoardScope, Leaderboard, LoginProvider, Period, PlayerStats, ServerConfig, Team } from '../../shared/protocol';
+import type {
+  Account,
+  BoardScope,
+  Leaderboard,
+  LoginProvider,
+  Period,
+  PlayerStats,
+  ReportedPlayer,
+  ReportReason,
+  ServerConfig,
+  Team,
+} from '../../shared/protocol';
 import { TEAMS, TEAM_NAMES } from '../../shared/protocol';
 import { formatDistance } from '../../shared/levels';
 import { api } from './api';
 import { IconClose, IconHelp } from './icons';
 import { AchievementList, LevelCard, levelLine } from './Levels';
 import { AppleButton, GoogleButton } from './SignInButtons';
+import { isBlocked, setBlocked, useBlocked } from './blocked';
 
 const fmt = (n: number) => n.toLocaleString();
 
@@ -158,6 +170,7 @@ export function LeaderboardPanel({
   mapStatus: string | null;
 }) {
   const rows = board?.entries ?? [];
+  const blocked = useBlocked();
   // Equal scores share a rank (1, 1, 3), matching the rank on profiles.
   const ranks: number[] = [];
   rows.forEach((r, i) => ranks.push(i > 0 && r.value === rows[i - 1].value ? ranks[i - 1] : i + 1));
@@ -220,7 +233,7 @@ export function LeaderboardPanel({
               <span className="rank">{ranks[i]}</span>
               <span className="name">
                 <TeamDot team={r.team} />
-                {r.username}
+                {r.username !== me?.username && isBlocked(blocked, r.username) ? <span className="blocked-name">Blocked player</span> : r.username}
               </span>
               <span className="value">{fmt(r.value)}</span>
             </button>
@@ -570,6 +583,294 @@ function LoginMethods({
   );
 }
 
+type Say = (text: string, tone?: 'ok' | 'info' | 'error') => void;
+
+const REPORT_REASONS: { id: ReportReason; label: string }[] = [
+  { id: 'name', label: 'Offensive username' },
+  { id: 'cheating', label: 'Cheating (faking their location)' },
+  { id: 'other', label: 'Something else' },
+];
+const REASON_TEXT: Record<ReportReason, string> = { name: 'Offensive username', cheating: 'Cheating', other: 'Something else' };
+
+/** How long ago, in words: "just now", "5 min ago", "3 h ago", "2 days ago". */
+const ago = (at: number) => {
+  const min = Math.round((Date.now() - at) / 60_000);
+  if (min < 1) return 'just now';
+  if (min < 60) return `${min} min ago`;
+  const h = Math.round(min / 60);
+  if (h < 24) return `${h} h ago`;
+  const d = Math.round(h / 24);
+  return `${d} ${d === 1 ? 'day' : 'days'} ago`;
+};
+
+/** Reporting a player to whoever looks after the game: why, and a note. */
+function ReportForm({ token, username, onSent, onCancel }: { token: string; username: string; onSent: () => void; onCancel: () => void }) {
+  const [reason, setReason] = useState<ReportReason | null>(null);
+  const [note, setNote] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reason) return;
+    setBusy(true);
+    setError('');
+    try {
+      await api.report(token, username, reason, note.trim());
+      onSent();
+    } catch (err) {
+      setError((err as Error).message);
+      setBusy(false);
+    }
+  };
+  return (
+    <form className="pw-form report-form" onSubmit={submit}>
+      <p className="small">
+        <strong>Report this player?</strong> Tell us what's wrong. Reports are private: the player isn't told who sent one.
+      </p>
+      <div className="report-reasons" role="radiogroup" aria-label="Why">
+        {REPORT_REASONS.map((r) => (
+          <label key={r.id}>
+            <input type="radio" name="reason" checked={reason === r.id} onChange={() => setReason(r.id)} /> {r.label}
+          </label>
+        ))}
+      </div>
+      <textarea
+        placeholder="Anything else we should know? (optional)"
+        aria-label="Note"
+        maxLength={300}
+        rows={3}
+        value={note}
+        onChange={(e) => setNote(e.target.value)}
+      />
+      {error && <p className="small error">{error}</p>}
+      <div className="pw-actions">
+        <button className="secondary" disabled={busy || !reason}>
+          {busy ? 'Sending…' : 'Send report'}
+        </button>
+        <button type="button" className="link" onClick={onCancel}>
+          Cancel
+        </button>
+      </div>
+    </form>
+  );
+}
+
+/** What you can do about another player: report them, block them (hide their name from you). */
+function PlayerActions({
+  username,
+  token,
+  blocked,
+  onReported,
+}: {
+  username: string;
+  token: string | null;
+  blocked: boolean;
+  onReported: () => void;
+}) {
+  const [reporting, setReporting] = useState(false);
+  const [sent, setSent] = useState(false);
+  return (
+    <div className="player-actions">
+      {sent && (
+        <p className="small ok-note" role="status">
+          Thanks. Your report was sent{blocked ? '.' : '. You can also block this player to hide their name from you.'}
+        </p>
+      )}
+      {reporting && token ? (
+        <ReportForm
+          token={token}
+          username={username}
+          onSent={() => {
+            setReporting(false);
+            setSent(true);
+            onReported();
+          }}
+          onCancel={() => setReporting(false)}
+        />
+      ) : (
+        <div className="pw-actions">
+          {token && !sent && (
+            <button className="link small-link" onClick={() => setReporting(true)}>
+              Report…
+            </button>
+          )}
+          <button className="link small-link" onClick={() => setBlocked(username, !blocked)}>
+            {blocked ? 'Unblock' : 'Block'}
+          </button>
+        </div>
+      )}
+      {!token && <p className="small muted">Log in to report a player.</p>}
+      {!reporting && (
+        <p className="small muted">
+          {blocked
+            ? 'You blocked this player: their name is hidden from you on this device.'
+            : 'Blocking hides their name from you on this device. They are not told.'}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/** For whoever looks after the game, on another player's profile: their reports, rename, remove. */
+function OwnerTools({
+  username,
+  token,
+  version,
+  onRenamed,
+  onRemoved,
+  say,
+}: {
+  username: string;
+  token: string;
+  /** Changes when a report is sent from this profile (to show it too). */
+  version: number;
+  onRenamed: (to: string) => void;
+  onRemoved: () => void;
+  say: Say;
+}) {
+  const [reports, setReports] = useState<ReportedPlayer['reports'] | null>(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  useEffect(() => {
+    let current = true;
+    api.admin.reports(token).then(
+      (r) => current && setReports(r.players.find((p) => p.username.toLowerCase() === username.toLowerCase())?.reports ?? []),
+      (e: Error) => current && setError(e.message),
+    );
+    return () => {
+      current = false;
+    };
+  }, [username, token, version]);
+  const act = async (work: () => Promise<void>) => {
+    setBusy(true);
+    setError('');
+    try {
+      await work();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="owner-tools">
+      <h4>Owner tools</h4>
+      {reports && (
+        <ReportList reports={reports} empty="Nobody has reported this player." />
+      )}
+      {error && <p className="small error" role="alert">{error}</p>}
+      {confirmRemove ? (
+        <div className="delete-account">
+          <p className="small">
+            <strong>Remove {username}?</strong> Their account and pixels are deleted for good, as if they deleted it themselves.
+          </p>
+          <div className="pw-actions">
+            <button
+              className="danger-btn"
+              disabled={busy}
+              onClick={() =>
+                act(async () => {
+                  await api.admin.remove(token, username);
+                  say(`${username} was removed.`, 'ok');
+                  onRemoved();
+                })
+              }
+            >
+              {busy ? 'Removing…' : 'Remove player'}
+            </button>
+            <button className="link" onClick={() => setConfirmRemove(false)}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="pw-actions wrap">
+          <button
+            className="link small-link"
+            disabled={busy}
+            onClick={() =>
+              act(async () => {
+                const r = await api.admin.rename(token, username);
+                say(`${username} is now ${r.username}.`, 'ok');
+                onRenamed(r.username);
+              })
+            }
+          >
+            Give a plain name
+          </button>
+          {!!reports?.length && (
+            <button
+              className="link small-link"
+              disabled={busy}
+              onClick={() =>
+                act(async () => {
+                  await api.admin.dismiss(token, username);
+                  setReports([]);
+                  say('Reports dismissed.', 'ok');
+                })
+              }
+            >
+              Dismiss reports
+            </button>
+          )}
+          <button className="link small-link danger" disabled={busy} onClick={() => setConfirmRemove(true)}>
+            Remove player…
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ReportList({ reports, empty }: { reports: ReportedPlayer['reports']; empty: string }) {
+  if (!reports.length) return <p className="small muted">{empty}</p>;
+  return (
+    <ul className="report-list">
+      {reports.map((r) => (
+        <li key={`${r.by}-${r.at}`} className="small">
+          <b>{REASON_TEXT[r.reason] ?? r.reason}</b>
+          {r.note && <> · “{r.note}”</>}
+          <span className="muted"> · {r.by}, {ago(r.at)}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** For whoever looks after the game, on their own profile: the players others have reported. */
+function OwnerReports({ token, onOpenPlayer }: { token: string; onOpenPlayer: (u: string) => void }) {
+  const [players, setPlayers] = useState<ReportedPlayer[] | null>(null);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    let current = true;
+    api.admin.reports(token).then(
+      (r) => current && setPlayers(r.players),
+      (e: Error) => current && setError(e.message),
+    );
+    return () => {
+      current = false;
+    };
+  }, [token]);
+  return (
+    <div className="owner-tools">
+      <h4>Reports</h4>
+      {error && <p className="small error">{error}</p>}
+      {!players && !error && <p className="small muted">Loading…</p>}
+      {players?.length === 0 && <p className="small muted">No reports right now.</p>}
+      {players?.map((p) => (
+        <div key={p.username} className="reported">
+          <button className="link" onClick={() => onOpenPlayer(p.username)}>
+            <TeamDot team={p.team} /> {p.username}
+          </button>
+          <ReportList reports={p.reports} empty="" />
+        </div>
+      ))}
+      {!!players?.length && <p className="small muted">Open a player to rename them, remove them or dismiss their reports.</p>}
+    </div>
+  );
+}
+
 export function ProfilePanel({
   username,
   me,
@@ -581,6 +882,8 @@ export function ProfilePanel({
   signIn,
   onAccount,
   onTutorial,
+  onOpenPlayer,
+  say,
 }: {
   username: string;
   me: PlayerStats | null;
@@ -596,8 +899,15 @@ export function ProfilePanel({
   onAccount: (a: Account) => void;
   /** Shows how to play again. */
   onTutorial: () => void;
+  /** Opens another player's profile (from the owner's list of reports, or after renaming one). */
+  onOpenPlayer: (u: string) => void;
+  /** Shows a short message. */
+  say: Say;
 }) {
   const isMe = me?.username === username;
+  const blockedList = useBlocked();
+  const blocked = !isMe && isBlocked(blockedList, username);
+  const [reported, setReported] = useState(0);
   const [other, setOther] = useState<PlayerStats | null>(null);
   const [err, setErr] = useState('');
   useEffect(() => {
@@ -632,9 +942,9 @@ export function ProfilePanel({
       {s && (
         <div className="profile">
           <div className={`avatar ${s.team}`} aria-hidden>
-            {s.username.slice(0, 1).toUpperCase()}
+            {blocked ? '?' : s.username.slice(0, 1).toUpperCase()}
           </div>
-          <h3>{s.username}</h3>
+          <h3>{blocked ? 'Blocked player' : s.username}</h3>
           <span className={`team-badge ${s.team}`}>Team {TEAM_NAMES[s.team]}</span>
           {isMe && me?.progress ? (
             <LevelCard counts={me.progress} />
@@ -656,14 +966,33 @@ export function ProfilePanel({
             )}
           </div>
           {isMe && me?.progress && <AchievementList counts={me.progress} />}
+          {!isMe && (
+            <PlayerActions key={`actions:${s.username}`} username={s.username} token={token} blocked={blocked} onReported={() => setReported((n) => n + 1)} />
+          )}
+          {!isMe && token && me?.isAdmin && (
+            <OwnerTools
+              key={`owner:${s.username}`}
+              username={s.username}
+              token={token}
+              version={reported}
+              say={say}
+              onRenamed={onOpenPlayer}
+              onRemoved={onClose}
+            />
+          )}
           {isMe && (
             <p className="small muted privacy-note">
               Nobody can see which pixels are yours: the map only shows each pixel's team. Leaderboards list how many you hold.{' '}
               <a className="link inline" href="/privacy" target="_blank" rel="noopener">
                 Privacy policy
               </a>
+              {' · '}
+              <a className="link inline" href="/terms" target="_blank" rel="noopener">
+                Terms of use
+              </a>
             </p>
           )}
+          {isMe && token && me?.isAdmin && <OwnerReports token={token} onOpenPlayer={onOpenPlayer} />}
           {isMe && token && (
             <div className="account">
               {me?.account && <LoginMethods token={token} account={me.account} signIn={signIn} onAccount={onAccount} />}

@@ -19,6 +19,7 @@ import {
   type PixelDTO,
   type PlayerStats,
   type Team,
+  type ReportReason,
 } from '../shared/protocol.js';
 import { CHUNK_SIZE, type Cell, type Span } from '../shared/grid.js';
 import { CHUNK_PIXELS, teamRuns } from '../shared/runs.js';
@@ -61,6 +62,16 @@ export interface StoredHood {
   rings: string; // JSON: [lng, lat][][]
 }
 
+/** A report of a player, with both players' usernames. */
+export interface ReportRow {
+  player: string;
+  team: Team;
+  reporter: string;
+  reason: ReportReason;
+  note: string;
+  at: number;
+}
+
 /** A pixel that changed hands: who held it before (null: nobody), and for which team. */
 export interface Painted {
   pixel: PixelDTO;
@@ -93,7 +104,7 @@ export const MAP_RESET = 2;
 const MAP_TABLES = ['blocks', 'held', 'strokes', 'ownership', 'progress', 'progress_marks'];
 
 /** Everything kept about a player, by table (see deletePlayer): each has a player_id column. */
-const PLAYER_TABLES = ['sessions', 'held', 'strokes', 'ownership', 'progress', 'progress_marks', 'emails', 'logins', 'email_links'];
+const PLAYER_TABLES = ['sessions', 'held', 'strokes', 'ownership', 'progress', 'progress_marks', 'emails', 'logins', 'email_links', 'reports'];
 
 const TEAM_CHECK = `CHECK (team IN (${TEAMS.map((t) => `'${t}'`).join(', ')}))`;
 const PLAYERS = (name: string) => `
@@ -231,6 +242,16 @@ const SCHEMA = `
     created_at INTEGER NOT NULL,
     PRIMARY KEY (provider, subject)
   ) WITHOUT ROWID;
+  -- Players reported by other players, for the game's owner to look at (one report per player and
+  -- reporter: reporting again replaces it). reason: 'name', 'cheating' or 'other'; note: their words.
+  CREATE TABLE IF NOT EXISTS reports (
+    player_id   INTEGER NOT NULL REFERENCES players(id),
+    reporter_id INTEGER NOT NULL REFERENCES players(id),
+    reason      TEXT NOT NULL,
+    note        TEXT NOT NULL DEFAULT '',
+    created_at  INTEGER NOT NULL,
+    PRIMARY KEY (player_id, reporter_id)
+  ) WITHOUT ROWID;
   -- Links sent by email, to confirm an address or reset a password. 'token' holds the SHA-256 of the
   -- link's secret, never the secret; each works once, until 'expires_at'.
   CREATE TABLE IF NOT EXISTS email_links (
@@ -246,6 +267,7 @@ const SCHEMA = `
 const INDEXES = `
   CREATE INDEX IF NOT EXISTS sessions_player ON sessions (player_id);
   CREATE INDEX IF NOT EXISTS logins_player ON logins (player_id);
+  CREATE INDEX IF NOT EXISTS reports_reporter ON reports (reporter_id);
   CREATE INDEX IF NOT EXISTS email_links_player ON email_links (player_id, kind);
   CREATE INDEX IF NOT EXISTS ownership_rank ON ownership (owned DESC);
   CREATE INDEX IF NOT EXISTS hoods_bbox ON neighbourhoods (west, east, south, north);
@@ -349,6 +371,14 @@ export class Store {
       playerByName: p('SELECT id, username, team FROM players WHERE username = ?'),
       playerById: p('SELECT id, username, team FROM players WHERE id = ?'),
       createdAt: p('SELECT created_at FROM players WHERE id = ?'),
+      rename: p('UPDATE players SET username = ? WHERE id = ?'),
+      addReport: p(`INSERT INTO reports (player_id, reporter_id, reason, note, created_at) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT (player_id, reporter_id) DO UPDATE SET reason = excluded.reason, note = excluded.note,
+                      created_at = excluded.created_at`),
+      reports: p(`SELECT p.username AS player, p.team, q.username AS reporter, r.reason, r.note, r.created_at AS at
+                  FROM reports r JOIN players p ON p.id = r.player_id JOIN players q ON q.id = r.reporter_id
+                  ORDER BY r.created_at DESC LIMIT ?`),
+      dropReports: p('DELETE FROM reports WHERE player_id = ?'),
       emailOf: p('SELECT email FROM emails WHERE player_id = ?'),
       playerByEmail: p('SELECT pl.id, pl.username, pl.team FROM emails e JOIN players pl ON pl.id = e.player_id WHERE e.email = ?'),
       setEmail: p(`INSERT INTO emails (player_id, email, confirmed_at) VALUES (?, ?, ?)
@@ -732,6 +762,31 @@ export class Store {
     return this.q.playerById.get(id) as Player | undefined;
   }
 
+  /** Gives a player another username (false: it is taken). */
+  rename(playerId: number, username: string): boolean {
+    try {
+      return this.q.rename.run(username, playerId).changes > 0;
+    } catch (e) {
+      if (/UNIQUE/i.test(String((e as Error).message))) return false;
+      throw e;
+    }
+  }
+
+  /** A player reported by another (again: the newer report replaces theirs). */
+  report(playerId: number, reporterId: number, reason: ReportReason, note: string) {
+    this.q.addReport.run(playerId, reporterId, reason, note, Date.now());
+  }
+
+  /** The newest reports, newest first. */
+  reports(limit = 500): ReportRow[] {
+    return this.q.reports.all(limit) as unknown as ReportRow[];
+  }
+
+  /** Forgets the reports about a player (looked at, and nothing to do). */
+  dismissReports(playerId: number) {
+    this.q.dropReports.run(playerId);
+  }
+
   /** When the account was made (ms; Infinity if there is no such account). */
   createdAt(id: number): number {
     return (this.q.createdAt.get(id) as { created_at: number } | undefined)?.created_at ?? Infinity;
@@ -951,6 +1006,7 @@ export class Store {
         }
       }
       for (const table of PLAYER_TABLES) this.db.prepare(`DELETE FROM ${table} WHERE player_id = ?`).run(playerId);
+      this.db.prepare('DELETE FROM reports WHERE reporter_id = ?').run(playerId);
       this.db.prepare('DELETE FROM players WHERE id = ?').run(playerId);
       this.db.exec('COMMIT');
     } catch (e) {

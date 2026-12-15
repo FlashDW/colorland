@@ -203,6 +203,20 @@ others drew over since stays theirs) and its strokes in the time-lapse. The dail
 in `BACKUPS` days, and the copies saved before upgrades and map resets after 30 days, so nothing
 of it is kept longer than that. (The App Store requires deleting an account in the app.)
 
+**Keeping it friendly** (the App Store asks this of any game where players see each other's
+names). The terms of use are at `/terms`, next to the privacy policy. Plainly offensive usernames,
+and ones passing for the game's staff (`admin`, `colorland_team`…), can't be picked (the short list
+is in `server/names.ts`). On another player's profile, anyone can **Block** them (their name then
+shows as "Blocked player" on that device; they aren't told) and players who are logged in can
+**Report…** them (an offensive username, cheating, or something else, with a note).
+
+Whoever looks after the game sees the reports at the bottom of their own profile, and on a
+reported player's profile gets **Owner tools**: **Give a plain name** (`player` and 4 digits; the
+player is told and stays logged in), **Dismiss reports**, and **Remove player…** (their account
+is deleted, as if they had deleted it themselves). Look at reports at least once a day: the terms
+promise that. These are the accounts in `ADMINS` (usernames, comma-separated); if it is not set,
+only the owner's account `wbk2011` (the one made before 16 December 2026).
+
 Usernames and passwords always work. The rest turn on when their settings are in Railway's
 **Variables** tab (the server log's `Sign-in:` line says which are on); any can be left out.
 

@@ -301,9 +301,17 @@ export function Onboarding({
           </ul>
         )}
         {view !== 'sent' && (
-          <a className="link small-link modal-privacy" href="/privacy" target="_blank" rel="noopener">
-            Privacy policy
-          </a>
+          <p className="modal-privacy">
+            {(view === 'create' || view === 'pick') && 'By making an account, you agree to the '}
+            <a className="link small-link" href="/terms" target="_blank" rel="noopener">
+              Terms of use
+            </a>
+            {view === 'create' || view === 'pick' ? ' and ' : ' · '}
+            <a className="link small-link" href="/privacy" target="_blank" rel="noopener">
+              Privacy policy
+            </a>
+            {(view === 'create' || view === 'pick') && '.'}
+          </p>
         )}
       </form>
     </div>

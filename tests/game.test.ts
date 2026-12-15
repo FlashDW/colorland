@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { io as connect, type Socket } from 'socket.io-client';
-import { clientIp, createApp, isDirectLocal, OWNER_TESTER, type AppOptions } from '../server/app.js';
+import { clientIp, createApp, isDirectLocal, OWNER, type AppOptions } from '../server/app.js';
 import { Store } from '../server/db.js';
 import { backupDatabase, copyDatabaseOnce, defaultDbPath } from '../server/storage.js';
 import { TileRenderer } from '../server/tiles.js';
@@ -1177,16 +1177,16 @@ test('with no list of testers, only the owner\'s own account (made before the cu
       })).json()).token as string;
     const canSet = async (token: string) =>
       ((await (await fetch(`${base}/api/me`, { headers: { authorization: `Bearer ${token}` } })).json()) as PlayerStats).canSetLocation === true;
-    const owner = await signUp(OWNER_TESTER.username);
+    const owner = await signUp(OWNER.username);
     const other = await signUp('someoneelse');
     const db = (solo.store as unknown as { db: DatabaseSync }).db;
     const madeAt = (name: string, t: number) => db.prepare('UPDATE players SET created_at = ? WHERE username = ?').run(t, name);
-    madeAt(OWNER_TESTER.username, OWNER_TESTER.madeBefore - 86_400_000);
-    madeAt('someoneelse', OWNER_TESTER.madeBefore - 86_400_000);
+    madeAt(OWNER.username, OWNER.madeBefore - 86_400_000);
+    madeAt('someoneelse', OWNER.madeBefore - 86_400_000);
     assert.equal(await canSet(owner), true, 'the owner\'s account');
     assert.equal(await canSet(other), false);
     // The same name taken on a new server, later: an ordinary player.
-    madeAt(OWNER_TESTER.username, OWNER_TESTER.madeBefore);
+    madeAt(OWNER.username, OWNER.madeBefore);
     assert.equal(await canSet(owner), false);
   } finally {
     await solo.close();
@@ -1385,7 +1385,7 @@ test('deleting your account erases it everywhere and takes its pixels off the ma
   assert.equal((await post('/api/login', { username: 'leaver', password: 'leaverpass' })).status, 401);
   assert.equal((await fetch(`${url}/api/players/leaver`)).status, 404);
   const db = (app.store as unknown as { db: DatabaseSync }).db;
-  for (const table of ['sessions', 'held', 'strokes', 'ownership', 'progress', 'progress_marks', 'emails', 'logins', 'email_links']) {
+  for (const table of ['sessions', 'held', 'strokes', 'ownership', 'progress', 'progress_marks', 'emails', 'logins', 'email_links', 'reports']) {
     assert.equal((db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE player_id = ?`).get(id) as { n: number }).n, 0, table);
   }
   assert.equal(app.store.edits(from.x, from.y, from.x + 5, from.y, 100).length, 1, 'only Carol\'s pixel is in the time-lapse');

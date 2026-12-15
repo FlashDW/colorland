@@ -361,7 +361,15 @@ export function App() {
       if (ev.mine && !document.hidden) navigator.vibrate?.([18, 40, 28]);
     });
     s.on('fillDone', ({ id }: { id: number }) => cm.current?.fillDone(id));
-    s.on('me', (m: PlayerStats) => setMe((prev) => ({ ...m, account: m.account ?? prev?.account })));
+    s.on('me', (m: PlayerStats) => {
+      // Renamed by whoever looks after the game (an offensive name): say so, and follow it.
+      const before = live.current.me?.username;
+      if (before && before !== m.username) {
+        say(`Your username was changed to ${m.username}.`, 'info');
+        setPanel((p) => (p?.kind === 'profile' && p.username === before ? { ...p, username: m.username } : p));
+      }
+      setMe((prev) => ({ ...m, account: m.account ?? prev?.account }));
+    });
     s.on('leaderboard', (l: Leaderboard) => setWorld(l));
     s.on('overview', () => cm.current?.refreshOverview());
     s.on('loopFilled', ({ filled }: { filled: number }) => {
@@ -1285,6 +1293,8 @@ export function App() {
           signIn={config?.signIn ?? null}
           onAccount={(account) => setMe((m) => m && { ...m, account })}
           onTutorial={() => me && startTour(me.team)}
+          onOpenPlayer={(u) => setPanel({ kind: 'profile', username: u })}
+          say={say}
         />
       )}
 

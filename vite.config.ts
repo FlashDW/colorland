@@ -15,6 +15,7 @@ export default defineConfig({
       '/api': target,
       '/tiles': target,
       '/privacy': target,
+      '/terms': target,
       '/socket.io': { target, ws: true },
     },
   },

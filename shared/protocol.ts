@@ -40,6 +40,18 @@ export interface PlayerStats {
   account?: Account;
   /** Your account may set its location by hand (LOCATION_TESTERS): only present, and true, if so. */
   canSetLocation?: true;
+  /** You look after the game (ADMINS, or the owner): reports, renaming and removing players. */
+  isAdmin?: true;
+}
+
+/** Why a player is reported: an offensive username, cheating (a faked location), or something else. */
+export type ReportReason = 'name' | 'cheating' | 'other';
+
+/** A player others have reported, with their reports (newest first), for whoever looks after the game. */
+export interface ReportedPlayer {
+  username: string;
+  team: Team;
+  reports: { reason: ReportReason; note: string; at: number; by: string }[];
 }
 
 export interface LeaderboardEntry {

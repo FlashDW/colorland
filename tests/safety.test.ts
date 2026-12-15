@@ -1,0 +1,216 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import { io as connect, type Socket } from 'socket.io-client';
+import { createApp, OWNER, type AppOptions } from '../server/app.js';
+import { nameProblem } from '../server/names.js';
+import type { PlayerStats, ReportedPlayer } from '../shared/protocol.js';
+
+const dir = mkdtempSync(join(tmpdir(), 'colorland-safety-'));
+const opts: AppOptions = {
+  port: 0,
+  dbPath: join(dir, 'safety.db'),
+  gridLevel: 21,
+  maxAccuracyMeters: 150,
+  relaxedAccuracyMeters: 5000,
+  maxSpeedMps: 120,
+  devLocationAllowed: false,
+  localTools: false,
+  nearbyRadius: 1024,
+  hoodProvider: null,
+  boardCacheMs: 0,
+  contactEmail: 'help@colorland.test',
+  admins: ['Boss', ' '],
+};
+
+let app: ReturnType<typeof createApp>;
+let url = '';
+const sockets: Socket[] = [];
+before(async () => {
+  app = createApp(opts);
+  url = `http://localhost:${await app.listen()}`;
+});
+after(async () => {
+  sockets.forEach((s) => s.close());
+  await app.close();
+});
+
+async function post(path: string, body: object, token?: string) {
+  const r = await fetch(`${url}${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    body: JSON.stringify(body),
+  });
+  return { status: r.status, body: (await r.json()) as any };
+}
+const get = async (path: string, token?: string) => {
+  const r = await fetch(`${url}${path}`, { headers: token ? { authorization: `Bearer ${token}` } : {} });
+  return { status: r.status, body: (await r.json()) as any };
+};
+const signUp = async (username: string) => {
+  const r = await post('/api/register', { username, password: 'secret123' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  return r.body.token as string;
+};
+const reports = async (token: string) => (await get('/api/admin/reports', token)).body.players as ReportedPlayer[];
+const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+test('plainly offensive usernames, and ones passing for staff, are refused; ordinary names are not', () => {
+  const fine = [
+    'wbk2011', 'Dickens', 'therapist_jo', 'Pornchai', 'Sussex99', 'Scunthorpe', 'Fukuda', 'Nigeria_fan', 'Analyst',
+    'Cocktail', 'Hancock', 'grape', 'Spicy', 'Raccoon', 'mod_fan2', 'Nazir', 'Bassist', 'pass_word', 'Admiral',
+    'ClassAct', 'Penistone', 'Cumberland', 'Matsushita', 'Shitake',
+  ];
+  for (const name of fine) assert.equal(nameProblem(name), null, name);
+  const offensive = [
+    'BigDick99', 'f_u_c_k', 'fuuuck', 'n1gger', 'hitler88', 'xXporn0Xx', 'kkk', '455', 'Mike_Ass', 'shit', 'BullShit',
+    'cocksucker', 'SiegHeil',
+  ];
+  for (const name of offensive) assert.match(nameProblem(name) ?? '', /not allowed/, name);
+  for (const name of ['admin', 'Admin_Jo', 'colorland_team', 'Moderator', 'support', 'OFFICIAL']) {
+    assert.match(nameProblem(name) ?? '', /staff/, name);
+  }
+});
+
+test('a new account can\'t take an offensive name', async () => {
+  const r = await post('/api/register', { username: 'BigDick99', password: 'secret123' });
+  assert.deepEqual(r, { status: 400, body: { error: 'Please pick a different name: that one is not allowed.' } });
+  assert.equal((await post('/api/register', { username: 'admin', password: 'secret123' })).status, 400);
+  assert.equal(app.store.playerByName('BigDick99'), undefined);
+});
+
+test('players can report another player; whoever looks after the game sees the reports', async () => {
+  const boss = await signUp('boss');
+  const amy = await signUp('amy');
+  const ben = await signUp('ben');
+  await signUp('rudename');
+
+  // Who may report, whom, and why.
+  assert.equal((await post('/api/report', { username: 'rudename', reason: 'name' })).status, 401, 'visitors log in first');
+  assert.equal((await post('/api/report', { username: 'nobody-here', reason: 'name' }, amy)).status, 404);
+  assert.equal((await post('/api/report', { username: 'amy', reason: 'name' }, amy)).status, 400, 'not yourself');
+  assert.deepEqual((await post('/api/report', { username: 'rudename', reason: 'spite' }, amy)).body, { error: 'Pick a reason.' });
+
+  assert.deepEqual((await post('/api/report', { username: 'rudename', reason: 'name', note: 'not nice' }, amy)).body, { ok: true });
+  // Reporting again replaces your report; another player's adds one.
+  await pause(5);
+  assert.equal((await post('/api/report', { username: 'RudeName', reason: 'other', note: `  ${'x'.repeat(400)}  ` }, amy)).status, 200);
+  await pause(5);
+  assert.equal((await post('/api/report', { username: 'rudename', reason: 'cheating' }, ben)).status, 200);
+  await pause(5);
+  assert.equal((await post('/api/report', { username: 'ben', reason: 'other' }, amy)).status, 200);
+
+  // Only whoever looks after the game sees them (ADMINS here; the owner where none are named).
+  assert.equal((await get('/api/admin/reports', amy)).status, 403);
+  assert.equal((await get('/api/admin/reports')).status, 403);
+  assert.equal((await get('/api/me', boss)).body.isAdmin, true);
+  assert.equal('isAdmin' in (await get('/api/me', amy)).body, false);
+  assert.equal('isAdmin' in (await get('/api/players/boss')).body, false, 'not on the public profile');
+  const list = await reports(boss);
+  assert.deepEqual(list.map((p) => p.username), ['ben', 'rudename'], 'the most recently reported first');
+  const rude = list[1];
+  assert.deepEqual(rude.reports.map((r) => [r.by, r.reason]), [['ben', 'cheating'], ['amy', 'other']]);
+  assert.equal(rude.reports[1].note, 'x'.repeat(300), 'notes are trimmed and kept short');
+});
+
+test('whoever looks after the game can give a player a plain name, dismiss reports, and remove a player', async () => {
+  const boss = (await post('/api/login', { username: 'boss', password: 'secret123' })).body.token as string;
+  const amy = (await post('/api/login', { username: 'amy', password: 'secret123' })).body.token as string;
+  const rude = (await post('/api/login', { username: 'rudename', password: 'secret123' })).body.token as string;
+
+  // Players can't use the tools.
+  for (const path of ['/api/admin/rename', '/api/admin/remove', '/api/admin/dismiss']) {
+    assert.equal((await post(path, { username: 'rudename' }, amy)).status, 403, path);
+  }
+  assert.equal((await post('/api/admin/rename', { username: 'no-such-player' }, boss)).status, 404);
+  assert.equal((await post('/api/admin/rename', { username: 'rudename', to: 'amy' }, boss)).status, 409, 'a taken name');
+
+  // Renamed while playing: their game hears of it at once, and they stay logged in.
+  const s = connect(url, { auth: { token: rude }, transports: ['websocket'], forceNew: true });
+  sockets.push(s);
+  await new Promise<void>((res, rej) => (s.on('connect', () => res()), s.on('connect_error', rej)));
+  await new Promise((r) => setTimeout(r, 100));
+  const heard = new Promise<PlayerStats>((res) => s.on('me', (m: PlayerStats) => m.username !== 'rudename' && res(m)));
+  const renamed = await post('/api/admin/rename', { username: 'rudename' }, boss);
+  assert.equal(renamed.status, 200);
+  const to = renamed.body.username as string;
+  assert.match(to, /^player\d{4}$/);
+  assert.equal((await heard).username, to);
+  assert.equal((await get('/api/me', rude)).body.username, to);
+  assert.equal((await get('/api/players/rudename')).status, 404);
+  assert.equal((await get(`/api/players/${to}`)).status, 200);
+  assert.deepEqual((await reports(boss)).map((p) => p.username), ['ben'], 'their reports are dealt with');
+  // The old name is free again; a name the owner picks is fine too.
+  assert.equal((await post('/api/admin/rename', { username: to, to: 'calmname' }, boss)).body.username, 'calmname');
+
+  // Dismissing: looked at, nothing to do.
+  assert.deepEqual((await post('/api/admin/dismiss', { username: 'ben' }, boss)).body, { ok: true });
+  assert.deepEqual(await reports(boss), []);
+
+  // Removing: the account is deleted, as if they deleted it themselves (and their reports with it).
+  assert.equal((await post('/api/report', { username: 'amy', reason: 'other' }, rude)).status, 200);
+  assert.equal((await post('/api/admin/remove', { username: 'boss' }, boss)).status, 400, 'not yourself');
+  const gone = new Promise<string>((res) => s.on('disconnect', res));
+  assert.deepEqual((await post('/api/admin/remove', { username: 'calmname' }, boss)).body, { ok: true });
+  assert.equal(await gone, 'io server disconnect');
+  assert.equal(app.store.playerByName('calmname'), undefined);
+  assert.equal((await get('/api/me', rude)).status, 401);
+  assert.deepEqual(await reports(boss), [], 'reports they sent went with them');
+});
+
+test('deleting an account removes the reports about it and the ones it sent', async () => {
+  const eve = await signUp('eve');
+  const fay = await signUp('fay');
+  assert.equal((await post('/api/report', { username: 'fay', reason: 'name' }, eve)).status, 200);
+  assert.equal((await post('/api/report', { username: 'eve', reason: 'name' }, fay)).status, 200);
+  assert.deepEqual((await post('/api/account/delete', { password: 'secret123' }, eve)).body, { ok: true });
+  const db = (app.store as unknown as { db: DatabaseSync }).db;
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM reports').get() as { n: number }).n, 0);
+  assert.equal((await get('/api/players/fay')).status, 200);
+});
+
+test('with no ADMINS, the owner\'s own account (made before the cutoff) looks after the game', async () => {
+  const solo = createApp({ ...opts, dbPath: join(dir, 'owner.db'), admins: undefined });
+  const base = `http://localhost:${await solo.listen()}`;
+  try {
+    const make = async (username: string) =>
+      (await (await fetch(`${base}/api/register`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username, password: 'secret123' }),
+      })).json()).token as string;
+    const admin = async (token: string) =>
+      ((await (await fetch(`${base}/api/me`, { headers: { authorization: `Bearer ${token}` } })).json()) as PlayerStats).isAdmin === true;
+    const owner = await make(OWNER.username);
+    const other = await make('boss');
+    const db = (solo.store as unknown as { db: DatabaseSync }).db;
+    db.prepare('UPDATE players SET created_at = ?').run(OWNER.madeBefore - 86_400_000);
+    assert.equal(await admin(owner), true);
+    assert.equal(await admin(other), false, 'ADMINS of another server mean nothing here');
+    db.prepare('UPDATE players SET created_at = ?').run(OWNER.madeBefore);
+    assert.equal(await admin(owner), false, 'the name taken later, elsewhere');
+  } finally {
+    await solo.close();
+  }
+});
+
+test('the terms of use are a page of their own', async () => {
+  const r = await fetch(`${url}/terms`);
+  assert.equal(r.status, 200);
+  const html = await r.text();
+  assert.match(html, /<title>[^<]*Terms of use/);
+  assert.match(html, /help@colorland\.test/);
+  assert.match(html, /report/i);
+});
+
+test('a player sends at most 20 reports a day', async () => {
+  const gus = await signUp('gus');
+  const names = Array.from({ length: 21 }, (_, i) => `target${i}`);
+  for (const n of names) await signUp(n);
+  const statuses: number[] = [];
+  for (const n of names) statuses.push((await post('/api/report', { username: n, reason: 'other' }, gus)).status);
+  assert.deepEqual([statuses.filter((s) => s === 200).length, statuses.filter((s) => s === 429).length], [20, 1]);
+});
