@@ -24,19 +24,40 @@ export const getToken = () => localStorage.getItem(TOKEN_KEY);
 export const setToken = (t: string) => localStorage.setItem(TOKEN_KEY, t);
 export const clearToken = () => localStorage.removeItem(TOKEN_KEY);
 
+/** What players see when the game's server doesn't answer: no connection, or the server is down. */
+export const UNREACHABLE = 'Can’t reach Colorland. Check your internet connection and try again.';
+
+const unreachable = (cause: unknown) => Object.assign(new Error(UNREACHABLE), { cause });
+
+/**
+ * A request to the game's server. With no answer at all, the error says so plainly (browsers only
+ * say "Failed to fetch" or "Load failed"); a request cancelled on purpose stays an AbortError.
+ */
+const request = (path: string, init?: RequestInit) =>
+  fetch(SERVER + path, init).catch((e: unknown) => {
+    throw init?.signal?.aborted ? e : unreachable(e);
+  });
+
 async function json<T>(r: Response): Promise<T> {
   if (!r.ok) {
     const body = await r.json().catch(() => ({}));
     const { error, field } = body as { error?: string; field?: string };
-    const err = new Error(error ?? `Request failed (${r.status})`);
+    // 502 to 504 without the server's own message: the host couldn't reach the game's server.
+    const gateway = r.status >= 502 && r.status <= 504;
+    const err = new Error(error ?? (gateway ? UNREACHABLE : `Request failed (${r.status})`));
     throw Object.assign(err, { status: r.status, field });
   }
-  // A reply cut short (e.g. its request was cancelled) is an error, not an empty answer.
-  return (await r.json()) as T;
+  // A reply cut short (e.g. its request was cancelled) is an error, not an empty answer, and one
+  // that isn't the server's (e.g. a Wi-Fi network's sign-in page) means it wasn't reached.
+  try {
+    return (await r.json()) as T;
+  } catch (e) {
+    throw (e as Error).name === 'AbortError' ? e : unreachable(e);
+  }
 }
 
 const post = (path: string, body: object, token?: string | null) =>
-  fetch(SERVER + path, {
+  request(path, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
     body: JSON.stringify(body),
@@ -46,7 +67,7 @@ type Area = { x0: number; y0: number; x1: number; y1: number };
 const box = (a: Area) => `x0=${a.x0}&y0=${a.y0}&x1=${a.x1}&y1=${a.y1}`;
 
 export const api = {
-  config: () => fetch(`${SERVER}/api/config`).then((r) => json<ServerConfig>(r)),
+  config: () => request(`/api/config`).then((r) => json<ServerConfig>(r)),
   /** A new account; with an email, a link to confirm it is sent there. */
   register: (username: string, password: string, email?: string) =>
     post('/api/register', { username, password, ...(email ? { email } : {}) }).then((r) => json<AuthResult>(r)),
@@ -78,7 +99,7 @@ export const api = {
   /** For whoever looks after the game: reported players, and what can be done about them. */
   admin: {
     reports: (token: string) =>
-      fetch(`${SERVER}/api/admin/reports`, { headers: { authorization: `Bearer ${token}` } }).then((r) => json<{ players: ReportedPlayer[] }>(r)),
+      request(`/api/admin/reports`, { headers: { authorization: `Bearer ${token}` } }).then((r) => json<{ players: ReportedPlayer[] }>(r)),
     rename: (token: string, username: string) =>
       post('/api/admin/rename', { username }, token).then((r) => json<{ ok: true; username: string }>(r)),
     remove: (token: string, username: string) => post('/api/admin/remove', { username }, token).then((r) => json<{ ok: true }>(r)),
@@ -90,9 +111,9 @@ export const api = {
   setPassword: (token: string, password: string, current?: string) =>
     post('/api/password', { password, current }, token).then((r) => json<{ ok: true; signedOutOthers: boolean }>(r)),
   me: (token: string) =>
-    fetch(`${SERVER}/api/me`, { headers: { authorization: `Bearer ${token}` } }).then((r) => json<PlayerStats>(r)),
+    request(`/api/me`, { headers: { authorization: `Bearer ${token}` } }).then((r) => json<PlayerStats>(r)),
   player: (username: string) =>
-    fetch(`${SERVER}/api/players/${encodeURIComponent(username)}`).then((r) => json<PlayerStats>(r)),
+    request(`/api/players/${encodeURIComponent(username)}`).then((r) => json<PlayerStats>(r)),
   /**
    * A leaderboard. Every scope but the world is for an area: the one around cell `where`, or one
    * picked on the map (`{ area: id }`). With a token it includes your place.
@@ -105,7 +126,7 @@ export const api = {
     signal?: AbortSignal,
   ) => {
     const at = !where ? '' : 'area' in where ? `&area=${encodeURIComponent(where.area)}` : `&x=${where.x}&y=${where.y}`;
-    return fetch(`${SERVER}/api/leaderboard?scope=${scope}&period=${period}${at}`, {
+    return request(`/api/leaderboard?scope=${scope}&period=${period}${at}`, {
       signal,
       headers: token ? { authorization: `Bearer ${token}` } : {},
     }).then((r) => json<Leaderboard>(r));
@@ -114,12 +135,12 @@ export const api = {
   areas: (scope: AreaScope, period: Period, view: number[], have: string[], signal?: AbortSignal) => {
     const [w, s, e, n] = view.map((v) => v.toFixed(5));
     const q = `scope=${scope}&period=${period}&w=${w}&s=${s}&e=${e}&n=${n}&have=${have.map(encodeURIComponent).join(',')}`;
-    return fetch(`${SERVER}/api/areas?${q}`, { signal }).then((r) => json<AreaMap>(r));
+    return request(`/api/areas?${q}`, { signal }).then((r) => json<AreaMap>(r));
   },
   /** The drawn pixels of a chunk, as runs: each pixel's team only, never who drew it. */
   chunk: (cx: number, cy: number, signal?: AbortSignal) =>
-    fetch(`${SERVER}/api/chunks/${cx}/${cy}`, { signal }).then((r) => json<ChunkRuns>(r)),
+    request(`/api/chunks/${cx}/${cy}`, { signal }).then((r) => json<ChunkRuns>(r)),
   heat: (level: number, a: Area, signal?: AbortSignal) =>
-    fetch(`${SERVER}/api/heat?level=${level}&${box(a)}`, { signal }).then((r) => json<{ level: number; cells: number[] }>(r)),
-  edits: (a: Area) => fetch(`${SERVER}/api/edits?${box(a)}`).then((r) => json<{ edits: EditTuple[]; truncated: boolean }>(r)),
+    request(`/api/heat?level=${level}&${box(a)}`, { signal }).then((r) => json<{ level: number; cells: number[] }>(r)),
+  edits: (a: Area) => request(`/api/edits?${box(a)}`).then((r) => json<{ edits: EditTuple[]; truncated: boolean }>(r)),
 };

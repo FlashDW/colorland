@@ -4,9 +4,12 @@ import 'maplibre-gl/dist/maplibre-gl.css';
 import './styles.css';
 import { App } from './App';
 import { ErrorBoundary } from './ErrorBoundary';
+import { isApp } from './native';
 import { keepPageInPlace } from './pageFix';
 
 keepPageInPlace();
+// The iPhone app behaves like an app, not a page (see .app in styles.css).
+if (isApp) document.documentElement.classList.add('app');
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
