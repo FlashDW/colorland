@@ -128,6 +128,23 @@ jobs:
           echo "::group::What the app printed (with the page's console)"
           cat "$out/console.txt"
           echo "::endgroup::"
+          # Why the page restarted: the crash report of WebKit's page process (if it crashed), and
+          # what WebKit logged about it (e.g. a memory limit, or a page that stopped answering).
+          if grep -q "WebView process terminated" "$out/console.txt"; then
+            echo "::group::Why the page restarted (WebKit's crash reports and log)"
+            for report in $( { ls -t ~/Library/Logs/DiagnosticReports/*.ips 2> /dev/null || true; } | { grep -iE "WebContent|GPU" || true; } | head -2); do
+              echo "== $report"
+              head -c 6000 "$report"
+              echo
+            done
+            xcrun simctl spawn "$udid" log show --last 15m --style compact \
+              --predicate 'process BEGINSWITH "com.apple.WebKit" OR subsystem BEGINSWITH "com.apple.WebKit"' > "$out/webkit-log.txt" 2>&1 &
+            reader=$!
+            for _ in $(seq 1 120); do kill -0 "$reader" 2> /dev/null || break; sleep 1; done
+            kill "$reader" 2> /dev/null || true
+            { grep -iE "terminat|crash|memory|limit|kill|jetsam|exceed|unresponsive|watchdog" "$out/webkit-log.txt" || true; } | tail -60
+            echo "::endgroup::"
+          fi
           # A small copy of the screenshot right in the log, for anyone who can't download artifacts.
           if sips -Z 720 "$out/first-launch.png" --out "$RUNNER_TEMP/small.png" > /dev/null; then
             echo "::group::The screenshot, small (PNG as base64)"
