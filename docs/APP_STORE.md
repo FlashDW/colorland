@@ -22,7 +22,9 @@ costs Apple's **$99 a year** for the Apple Developer Program; GitHub's Macs are 
   must offer Sign in with Apple too. Someone who made their account with Google on the website can
   give it a password in their profile there, then log in to the app with their username.
 - **The build** (`.github/workflows/ios.yml`): every change to the game is built for the iPhone
-  simulator on GitHub's Macs, so a broken app shows up as a red ✗ on GitHub. Run by hand with
+  simulator on GitHub's Macs and opened there on the biggest iPhone, so an app that doesn't build,
+  closes by itself or comes up blank shows up as a red ✗ on GitHub. Each run keeps a screenshot
+  of the app's first screen (open the run → **Artifacts** → `simulator`). Run by hand with
   **upload** ticked, it builds the real, signed app and sends it to Apple.
 
 ## 1. Join the Apple Developer Program
@@ -150,7 +152,8 @@ npm run ios:screenshots -- "C:\path\to\the\folder"
 
 It makes 1320 × 2868 copies of every `.png` in that folder, in a `For the App Store` folder next to
 them. Good ones: your trail on a walk, a loop filling in, the leaderboard, your profile with levels
-and achievements.
+and achievements. (The screenshot each GitHub build keeps is already this size, but it only shows
+the sign-up screen.)
 
 **Text** (change anything you like):
 
