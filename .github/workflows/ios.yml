@@ -1,6 +1,7 @@
-# The iPhone app (see docs/APP_STORE.md). Every change to it is built for the iOS Simulator, to
-# check it still compiles. Run it by hand (Actions → iOS app → Run workflow) with "upload" ticked
-# to build it for real and send it to TestFlight; that needs the secrets listed in the guide.
+# The iPhone app (see docs/APP_STORE.md). Every change to it is built for the iOS Simulator and
+# opened there, to check it still compiles and starts (the run keeps a screenshot). Run it by
+# hand (Actions → iOS app → Run workflow) with "upload" ticked to build it for real and send it to
+# TestFlight; that needs the secrets listed in the guide.
 name: iOS app
 
 on:
@@ -11,6 +12,7 @@ on:
       - 'client/**'
       - 'shared/**'
       - 'capacitor.config.json'
+      - 'scripts/pick-simulator.mjs'
       - 'package.json'
       - 'package-lock.json'
       - '.github/workflows/ios.yml'
@@ -57,15 +59,71 @@ jobs:
       - name: Build for the simulator
         if: ${{ !inputs.upload }}
         run: |
+          # CAPACITOR_DEBUG=true: this build writes the page's console to the app's output, which
+          # the next step reads. (App Store builds leave it off.)
           if ! xcodebuild -project ios/App/App.xcodeproj -scheme App -configuration Debug \
               -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
               -derivedDataPath build -skipPackagePluginValidation -skipMacroValidation \
-              CODE_SIGNING_ALLOWED=NO build > xcodebuild.log 2>&1; then
-            grep -E "error:|error -|fatal" xcodebuild.log | sort -u | head -40 | while IFS= read -r line; do echo "::error::$line"; done
+              CODE_SIGNING_ALLOWED=NO CAPACITOR_DEBUG=true build > xcodebuild.log 2>&1; then
+            { grep -E "error:|error -|fatal" xcodebuild.log || true; } | sort -u | head -40 | while IFS= read -r line; do echo "::error::$line"; done
             tail -80 xcodebuild.log
             exit 1
           fi
           tail -5 xcodebuild.log
+
+      - name: Open the app in the simulator
+        if: ${{ !inputs.upload }}
+        timeout-minutes: 15
+        run: |
+          app=build/Build/Products/Debug-iphonesimulator/App.app
+          bundle=$(node -p "require('./capacitor.config.json').appId")
+          out="$RUNNER_TEMP/simulator"
+          mkdir -p "$out"
+
+          # The biggest iPhone on the newest iOS (its screenshots are the size the App Store asks for).
+          read -r udid name <<< "$(xcrun simctl list devices available -j | node scripts/pick-simulator.mjs)"
+          [ -n "$udid" ] || { echo "::error::No iPhone simulator on this Mac."; exit 1; }
+          echo "Opening Colorland on $name ($udid)"
+          xcrun simctl bootstatus "$udid" -b > /dev/null
+          xcrun simctl status_bar "$udid" override --time 9:41 --batteryState charged --batteryLevel 100 \
+            --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 || true
+          codesign --force --deep --sign - "$app"
+          xcrun simctl install "$udid" "$app"
+          xcrun simctl launch --console-pty "$udid" "$bundle" > "$out/console.txt" 2>&1 &
+          launcher=$!
+
+          # The game hides the launch screen once it is on screen (appReady in client/src/native.ts).
+          for _ in $(seq 1 90); do
+            grep -qE "To Native -> +SplashScreen hide" "$out/console.txt" && break
+            sleep 1
+          done
+          sleep 20 # time for the map to draw
+          xcrun simctl io "$udid" screenshot "$out/first-launch.png" > /dev/null
+          running=$(xcrun simctl spawn "$udid" launchctl list | grep -c "UIKitApplication:$bundle" || true)
+          kill "$launcher" 2> /dev/null || true
+
+          { grep -E "\[error\]|JS ERROR" "$out/console.txt" || true; } | sort -u | head -20 | while IFS= read -r line; do echo "::warning::$line"; done
+          failed=""
+          if ! grep -q "WebView loaded" "$out/console.txt"; then
+            echo "::error::The app's page never loaded."; failed=1
+          elif ! grep -qE "To Native -> +SplashScreen hide" "$out/console.txt"; then
+            echo "::error::The page loaded, but the game never came up."; failed=1
+          fi
+          [ "${running:-0}" -gt 0 ] || { echo "::error::The app closed by itself."; failed=1; }
+          if [ -n "$failed" ]; then
+            tail -60 "$out/console.txt"
+            exit 1
+          fi
+          echo "::notice::Colorland opened on $name and is running. The screenshot is under this run's Artifacts (simulator)."
+
+      - name: Keep the screenshot and the app's output
+        if: ${{ !cancelled() && !inputs.upload }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: simulator
+          path: ${{ runner.temp }}/simulator
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Sign, build and upload to TestFlight
         if: ${{ inputs.upload }}
@@ -110,7 +168,7 @@ jobs:
           if ! xcode-project build-ipa --project ios/App/App.xcodeproj --scheme App --config Release \
               --archive-flags="-skipPackagePluginValidation -skipMacroValidation"; then
             # Xcode's own output is in the tools' log, not on screen.
-            grep -hE "error:|error -" /tmp/xcodebuild_logs/*.log | sort -u | head -40 | while IFS= read -r line; do echo "::error::$line"; done
+            { grep -hE "error:|error -" /tmp/xcodebuild_logs/*.log || true; } | sort -u | head -40 | while IFS= read -r line; do echo "::error::$line"; done
             tail -60 /tmp/xcodebuild_logs/*.log
             exit 1
           fi

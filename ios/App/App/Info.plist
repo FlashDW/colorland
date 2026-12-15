@@ -59,6 +59,8 @@
 	</array>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Colorland colors the map for your team where you walk, so it uses your location while the app is open. Other players never see where you are.</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>Colorland colors the map for your team where you walk, so it uses your location while the app is open. Other players never see where you are.</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>UIViewControllerBasedStatusBarAppearance</key>
