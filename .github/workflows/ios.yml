@@ -14,6 +14,7 @@ on:
       - 'capacitor.config.json'
       - 'vite.config.ts'
       - 'scripts/pick-simulator.mjs'
+      - 'scripts/check-screenshot.mjs'
       - 'package.json'
       - 'package-lock.json'
       - '.github/workflows/ios.yml'
@@ -109,12 +110,22 @@ jobs:
             echo "::error::The app's page never loaded."; failed=1
           elif ! grep -qE "To Native -> +SplashScreen hide" "$out/console.txt"; then
             echo "::error::The page loaded, but the game never came up."; failed=1
+          elif ! node scripts/check-screenshot.mjs "$out/first-launch.png"; then
+            echo "::error::The game came up, but the screen looks empty (see the screenshot)."; failed=1
           fi
           [ "${running:-0}" -gt 0 ] || { echo "::error::The app closed by itself."; failed=1; }
-          if [ -n "$failed" ]; then
-            tail -60 "$out/console.txt"
-            exit 1
+
+          echo "::group::What the app printed (with the page's console)"
+          cat "$out/console.txt"
+          echo "::endgroup::"
+          # A small copy of the screenshot right in the log, for anyone who can't download artifacts.
+          if sips -Z 720 "$out/first-launch.png" --out "$RUNNER_TEMP/small.png" > /dev/null; then
+            echo "::group::The screenshot, small (PNG as base64)"
+            base64 -i "$RUNNER_TEMP/small.png"
+            echo
+            echo "::endgroup::"
           fi
+          [ -z "$failed" ] || exit 1
           echo "::notice::Colorland opened on $name and is running. The screenshot is under this run's Artifacts (simulator)."
 
       - name: Keep the screenshot and the app's output
