@@ -3,7 +3,7 @@ import react from '@vitejs/plugin-react';
 
 const target = `http://localhost:${process.env.PORT ?? 3001}`;
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   root: 'client',
   plugins: [react()],
   server: {
@@ -20,5 +20,13 @@ export default defineConfig({
       '/socket.io': { target, ws: true },
     },
   },
-  build: { outDir: '../dist', emptyOutDir: true, chunkSizeWarningLimit: 1500 },
-});
+  build: {
+    outDir: '../dist',
+    emptyOutDir: true,
+    chunkSizeWarningLimit: 1500,
+    // The iPhone app (npm run app:build) runs on iOS 16.4 and later (IPHONEOS_DEPLOYMENT_TARGET in
+    // ios/App/App.xcodeproj): its code must be readable by that iOS's WebKit, whatever Vite's own
+    // default becomes. Change both together.
+    ...(mode === 'app' ? { target: ['ios16.4', 'safari16.4'] } : {}),
+  },
+}));

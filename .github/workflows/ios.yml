@@ -12,6 +12,7 @@ on:
       - 'client/**'
       - 'shared/**'
       - 'capacitor.config.json'
+      - 'vite.config.ts'
       - 'scripts/pick-simulator.mjs'
       - 'package.json'
       - 'package-lock.json'

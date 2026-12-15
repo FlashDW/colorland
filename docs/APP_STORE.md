@@ -7,7 +7,7 @@ costs Apple's **$99 a year** for the Apple Developer Program; GitHub's Macs are 
 ## What's ready
 
 - **The app** (`ios/`): the game's own pages inside an iPhone app ([Capacitor](https://capacitorjs.com)),
-  talking to the live server. iPhone only, upright only. It uses the phone's location directly,
+  talking to the live server. iPhone only (iOS 16.4 or later), upright only. It uses the phone's location directly,
   buzzes when a loop closes, and keeps the screen on while you draw. Its icon and launch screen
   are the Colorland logo.
 - **What Apple asks of every app like this**, already in the game: deleting your account in the
