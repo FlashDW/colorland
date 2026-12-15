@@ -3,7 +3,7 @@ import type { AuthResult, LoginProvider, ServerConfig } from '../../shared/proto
 import { api } from './api';
 import { IconClose, Logo } from './icons';
 import { ProviderButtons } from './SignInButtons';
-import { SERVER } from './native';
+import { isApp, SERVER } from './native';
 
 type View = 'create' | 'login' | 'forgot' | 'sent' | 'pick';
 
@@ -150,7 +150,7 @@ export function Onboarding({
             <label className="field">
               <span>{view === 'login' && signIn.email ? 'Username or email' : 'Username'}</span>
               <input
-                autoFocus={!signIn.google && !signIn.apple}
+                autoFocus={!isApp && !signIn.google && !signIn.apple}
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder={view === 'create' ? 'e.g. pixelwalker' : signIn.email ? 'Your username or email' : 'Your username'}
