@@ -3,6 +3,7 @@ import type { AuthResult, LoginProvider, ServerConfig } from '../../shared/proto
 import { api } from './api';
 import { IconClose, Logo } from './icons';
 import { ProviderButtons } from './SignInButtons';
+import { SERVER } from './native';
 
 type View = 'create' | 'login' | 'forgot' | 'sent' | 'pick';
 
@@ -303,11 +304,11 @@ export function Onboarding({
         {view !== 'sent' && (
           <p className="modal-privacy">
             {(view === 'create' || view === 'pick') && 'By making an account, you agree to the '}
-            <a className="link small-link" href="/terms" target="_blank" rel="noopener">
+            <a className="link small-link" href={`${SERVER}/terms`} target="_blank" rel="noopener">
               Terms of use
             </a>
             {view === 'create' || view === 'pick' ? ' and ' : ' · '}
-            <a className="link small-link" href="/privacy" target="_blank" rel="noopener">
+            <a className="link small-link" href={`${SERVER}/privacy`} target="_blank" rel="noopener">
               Privacy policy
             </a>
             {(view === 'create' || view === 'pick') && '.'}

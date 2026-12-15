@@ -263,6 +263,9 @@ const COUNTRY_NAMES = new Map<string, string>(
  */
 export const OWNER = { username: 'wbk2011', madeBefore: Date.UTC(2026, 11, 16) };
 
+/** Where the app's pages run: the iPhone app (Capacitor), and an Android one should there be one. */
+export const APP_ORIGINS = new Set(['capacitor://localhost', 'https://localhost', 'http://localhost']);
+
 export function createApp(opts: AppOptions) {
   const L = opts.gridLevel;
   const store = new Store(opts.dbPath, L);
@@ -370,6 +373,24 @@ export function createApp(opts: AppOptions) {
 
   const tiles = new TileRenderer(store, L);
   const app = express();
+  // The iPhone app runs these same pages from its own origin (see APP_ORIGINS) and calls this
+  // server from there, which browsers allow only when the server says so. (Log-ins are tokens the
+  // pages send themselves, never cookies, so this lets no other site act as a player.)
+  app.use((req, res, next) => {
+    res.vary('Origin');
+    const origin = req.headers.origin;
+    if (origin && APP_ORIGINS.has(origin)) {
+      res.set({
+        'Access-Control-Allow-Origin': origin,
+        'Access-Control-Allow-Headers': 'authorization, content-type',
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Expose-Headers': 'Retry-After',
+        'Access-Control-Max-Age': '3600',
+      });
+      if (req.method === 'OPTIONS') return void res.status(204).end();
+    }
+    next();
+  });
   app.use(express.json({ limit: '16kb' }));
   const http = createServer(app);
   const io = new Server(http, { cors: { origin: true } });

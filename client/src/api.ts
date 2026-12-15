@@ -16,6 +16,8 @@ import type {
   SignInReply,
 } from '../../shared/protocol';
 
+import { SERVER } from './native';
+
 const TOKEN_KEY = 'colorland.token';
 
 export const getToken = () => localStorage.getItem(TOKEN_KEY);
@@ -34,7 +36,7 @@ async function json<T>(r: Response): Promise<T> {
 }
 
 const post = (path: string, body: object, token?: string | null) =>
-  fetch(path, {
+  fetch(SERVER + path, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
     body: JSON.stringify(body),
@@ -44,7 +46,7 @@ type Area = { x0: number; y0: number; x1: number; y1: number };
 const box = (a: Area) => `x0=${a.x0}&y0=${a.y0}&x1=${a.x1}&y1=${a.y1}`;
 
 export const api = {
-  config: () => fetch('/api/config').then((r) => json<ServerConfig>(r)),
+  config: () => fetch(`${SERVER}/api/config`).then((r) => json<ServerConfig>(r)),
   /** A new account; with an email, a link to confirm it is sent there. */
   register: (username: string, password: string, email?: string) =>
     post('/api/register', { username, password, ...(email ? { email } : {}) }).then((r) => json<AuthResult>(r)),
@@ -76,7 +78,7 @@ export const api = {
   /** For whoever looks after the game: reported players, and what can be done about them. */
   admin: {
     reports: (token: string) =>
-      fetch('/api/admin/reports', { headers: { authorization: `Bearer ${token}` } }).then((r) => json<{ players: ReportedPlayer[] }>(r)),
+      fetch(`${SERVER}/api/admin/reports`, { headers: { authorization: `Bearer ${token}` } }).then((r) => json<{ players: ReportedPlayer[] }>(r)),
     rename: (token: string, username: string) =>
       post('/api/admin/rename', { username }, token).then((r) => json<{ ok: true; username: string }>(r)),
     remove: (token: string, username: string) => post('/api/admin/remove', { username }, token).then((r) => json<{ ok: true }>(r)),
@@ -88,9 +90,9 @@ export const api = {
   setPassword: (token: string, password: string, current?: string) =>
     post('/api/password', { password, current }, token).then((r) => json<{ ok: true; signedOutOthers: boolean }>(r)),
   me: (token: string) =>
-    fetch('/api/me', { headers: { authorization: `Bearer ${token}` } }).then((r) => json<PlayerStats>(r)),
+    fetch(`${SERVER}/api/me`, { headers: { authorization: `Bearer ${token}` } }).then((r) => json<PlayerStats>(r)),
   player: (username: string) =>
-    fetch(`/api/players/${encodeURIComponent(username)}`).then((r) => json<PlayerStats>(r)),
+    fetch(`${SERVER}/api/players/${encodeURIComponent(username)}`).then((r) => json<PlayerStats>(r)),
   /**
    * A leaderboard. Every scope but the world is for an area: the one around cell `where`, or one
    * picked on the map (`{ area: id }`). With a token it includes your place.
@@ -103,7 +105,7 @@ export const api = {
     signal?: AbortSignal,
   ) => {
     const at = !where ? '' : 'area' in where ? `&area=${encodeURIComponent(where.area)}` : `&x=${where.x}&y=${where.y}`;
-    return fetch(`/api/leaderboard?scope=${scope}&period=${period}${at}`, {
+    return fetch(`${SERVER}/api/leaderboard?scope=${scope}&period=${period}${at}`, {
       signal,
       headers: token ? { authorization: `Bearer ${token}` } : {},
     }).then((r) => json<Leaderboard>(r));
@@ -112,12 +114,12 @@ export const api = {
   areas: (scope: AreaScope, period: Period, view: number[], have: string[], signal?: AbortSignal) => {
     const [w, s, e, n] = view.map((v) => v.toFixed(5));
     const q = `scope=${scope}&period=${period}&w=${w}&s=${s}&e=${e}&n=${n}&have=${have.map(encodeURIComponent).join(',')}`;
-    return fetch(`/api/areas?${q}`, { signal }).then((r) => json<AreaMap>(r));
+    return fetch(`${SERVER}/api/areas?${q}`, { signal }).then((r) => json<AreaMap>(r));
   },
   /** The drawn pixels of a chunk, as runs: each pixel's team only, never who drew it. */
   chunk: (cx: number, cy: number, signal?: AbortSignal) =>
-    fetch(`/api/chunks/${cx}/${cy}`, { signal }).then((r) => json<ChunkRuns>(r)),
+    fetch(`${SERVER}/api/chunks/${cx}/${cy}`, { signal }).then((r) => json<ChunkRuns>(r)),
   heat: (level: number, a: Area, signal?: AbortSignal) =>
-    fetch(`/api/heat?level=${level}&${box(a)}`, { signal }).then((r) => json<{ level: number; cells: number[] }>(r)),
-  edits: (a: Area) => fetch(`/api/edits?${box(a)}`).then((r) => json<{ edits: EditTuple[]; truncated: boolean }>(r)),
+    fetch(`${SERVER}/api/heat?level=${level}&${box(a)}`, { signal }).then((r) => json<{ level: number; cells: number[] }>(r)),
+  edits: (a: Area) => fetch(`${SERVER}/api/edits?${box(a)}`).then((r) => json<{ edits: EditTuple[]; truncated: boolean }>(r)),
 };

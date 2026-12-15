@@ -23,6 +23,7 @@ import { buttonAt, settlePage } from './pageFix';
 import { FX_FADE, FX_HOLD, FillFx, type FxRegion, type ReplayFx } from './fillFx';
 // MapLibre 6 ships its worker as a separate ES module; let Vite bundle it.
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
+import { SERVER } from './native';
 
 setWorkerUrl(workerUrl);
 
@@ -572,7 +573,7 @@ export class CanvasMap {
   }
 
   private tileUrl() {
-    return `${location.origin}/tiles/{z}/{x}/{y}.png?v=${this.overviewVersion}`;
+    return `${SERVER || location.origin}/tiles/{z}/{x}/{y}.png?v=${this.overviewVersion}`;
   }
 
   /** A fresh cache-busting value: never reused, even across server restarts or page loads. */

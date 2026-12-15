@@ -4,6 +4,7 @@ import { TEAMS, TEAM_NAMES, type Team } from '../../shared/protocol';
 import type { CanvasMap, Pad } from './canvasMap';
 import { IconAlert, IconReplay, IconWalk } from './icons';
 import { demoScene, type DemoScene } from './tutorialDemo';
+import { buzz } from './native';
 
 /**
  * How to play, shown right after making an account (and again from your profile). The game's own
@@ -164,7 +165,7 @@ export function Tutorial({
       if (!begun) begun = now + DEMO_DELAY_MS;
       const ms = reducedMotion() ? to : Math.min(to, from + Math.max(0, now - begun));
       if (ms !== lastMs) {
-        if (lastMs < s.closeAt && ms >= s.closeAt && ms - lastMs < 250) navigator.vibrate?.([18, 40, 28]);
+        if (lastMs < s.closeAt && ms >= s.closeAt && ms - lastMs < 250) buzz([18, 40, 28]);
         setFlooded(ms >= s.floodedAt - 150);
         map.showReplay(ms);
         lastMs = ms;

@@ -214,3 +214,21 @@ test('a player sends at most 20 reports a day', async () => {
   for (const n of names) statuses.push((await post('/api/report', { username: n, reason: 'other' }, gus)).status);
   assert.deepEqual([statuses.filter((s) => s === 200).length, statuses.filter((s) => s === 429).length], [20, 1]);
 });
+
+test('the iPhone app\'s pages may call the server from their own origin; other sites get no such answer', async () => {
+  const preflight = await fetch(`${url}/api/login`, {
+    method: 'OPTIONS',
+    headers: { origin: 'capacitor://localhost', 'access-control-request-method': 'POST', 'access-control-request-headers': 'content-type' },
+  });
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get('access-control-allow-origin'), 'capacitor://localhost');
+  assert.match(preflight.headers.get('access-control-allow-headers') ?? '', /authorization/);
+  for (const path of ['/api/config', '/tiles/3/4/2.png', '/api/leaderboard?scope=world&period=all']) {
+    const r = await fetch(`${url}${path}`, { headers: { origin: 'capacitor://localhost' } });
+    assert.equal(r.headers.get('access-control-allow-origin'), 'capacitor://localhost', path);
+    assert.match(r.headers.get('vary') ?? '', /Origin/i, path);
+  }
+  const elsewhere = await fetch(`${url}/api/config`, { headers: { origin: 'https://example.com' } });
+  assert.equal(elsewhere.headers.get('access-control-allow-origin'), null);
+  assert.match(elsewhere.headers.get('vary') ?? '', /Origin/i, 'caches keep the two answers apart');
+});

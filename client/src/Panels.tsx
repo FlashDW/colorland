@@ -18,6 +18,7 @@ import { IconClose, IconHelp } from './icons';
 import { AchievementList, LevelCard, levelLine } from './Levels';
 import { AppleButton, GoogleButton } from './SignInButtons';
 import { isBlocked, setBlocked, useBlocked } from './blocked';
+import { SERVER } from './native';
 
 const fmt = (n: number) => n.toLocaleString();
 
@@ -983,11 +984,11 @@ export function ProfilePanel({
           {isMe && (
             <p className="small muted privacy-note">
               Nobody can see which pixels are yours: the map only shows each pixel's team. Leaderboards list how many you hold.{' '}
-              <a className="link inline" href="/privacy" target="_blank" rel="noopener">
+              <a className="link inline" href={`${SERVER}/privacy`} target="_blank" rel="noopener">
                 Privacy policy
               </a>
               {' · '}
-              <a className="link inline" href="/terms" target="_blank" rel="noopener">
+              <a className="link inline" href={`${SERVER}/terms`} target="_blank" rel="noopener">
                 Terms of use
               </a>
             </p>

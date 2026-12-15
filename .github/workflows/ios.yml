@@ -1,0 +1,117 @@
+# The iPhone app (see docs/APP_STORE.md). Every change to it is built for the iOS Simulator, to
+# check it still compiles. Run it by hand (Actions → iOS app → Run workflow) with "upload" ticked
+# to build it for real and send it to TestFlight; that needs the secrets listed in the guide.
+name: iOS app
+
+on:
+  push:
+    branches: [main, claude/**]
+    paths:
+      - 'ios/**'
+      - 'client/**'
+      - 'shared/**'
+      - 'capacitor.config.json'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/ios.yml'
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: Build for real and upload to TestFlight
+        type: boolean
+        default: false
+      version:
+        description: Version people see in the App Store (raise it for each release)
+        type: string
+        default: '1.0'
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ inputs.upload && 'Build and upload to TestFlight' || 'Build for the simulator' }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Use the newest Xcode
+        run: |
+          # (Not a beta: those can't send apps to the App Store.)
+          latest=$(ls -d /Applications/Xcode_[0-9]*.app | grep -viE 'beta|_rc|release_candidate' | sort -t_ -k2 -n | tail -1)
+          sudo xcode-select -s "$latest"
+          xcodebuild -version
+
+      - name: Build the game's pages into the app
+        run: |
+          npm ci --no-audit --no-fund
+          npm run app:build
+
+      - name: Build for the simulator
+        if: ${{ !inputs.upload }}
+        run: |
+          if ! xcodebuild -project ios/App/App.xcodeproj -scheme App -configuration Debug \
+              -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+              -derivedDataPath build -skipPackagePluginValidation -skipMacroValidation \
+              CODE_SIGNING_ALLOWED=NO build > xcodebuild.log 2>&1; then
+            grep -E "error:|error -|fatal" xcodebuild.log | sort -u | head -40 | while IFS= read -r line; do echo "::error::$line"; done
+            tail -80 xcodebuild.log
+            exit 1
+          fi
+          tail -5 xcodebuild.log
+
+      - name: Build and upload to TestFlight
+        if: ${{ inputs.upload }}
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY: ${{ secrets.ASC_KEY }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          for name in ASC_KEY_ID ASC_ISSUER_ID ASC_KEY TEAM_ID; do
+            if [ -z "${!name}" ]; then echo "::error::The secret for $name is missing (see docs/APP_STORE.md)."; exit 1; fi
+          done
+          key="$RUNNER_TEMP/AuthKey_$ASC_KEY_ID.p8"
+          printf '%s\n' "$ASC_KEY" > "$key"
+          auth=(-allowProvisioningUpdates -authenticationKeyPath "$key" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+          build=$((GITHUB_RUN_NUMBER * 10 + GITHUB_RUN_ATTEMPT))
+          echo "Version $VERSION, build $build"
+          if ! xcodebuild -project ios/App/App.xcodeproj -scheme App -configuration Release \
+              -destination 'generic/platform=iOS' -archivePath build/App.xcarchive \
+              -skipPackagePluginValidation -skipMacroValidation "${auth[@]}" \
+              DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGN_STYLE=Automatic \
+              MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$build" archive > archive.log 2>&1; then
+            grep -E "error:|error -|fatal" archive.log | sort -u | head -40 | while IFS= read -r line; do echo "::error::$line"; done
+            tail -80 archive.log
+            exit 1
+          fi
+          cat > "$RUNNER_TEMP/export.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>teamID</key><string>$TEAM_ID</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>uploadSymbols</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          if ! xcodebuild -exportArchive -archivePath build/App.xcarchive -exportPath build/export \
+              -exportOptionsPlist "$RUNNER_TEMP/export.plist" "${auth[@]}" > export.log 2>&1; then
+            grep -E "error:|error -|fatal" export.log | sort -u | head -40 | while IFS= read -r line; do echo "::error::$line"; done
+            tail -80 export.log
+            exit 1
+          fi
+          tail -20 export.log
+          echo "::notice::Uploaded version $VERSION ($build). It shows in App Store Connect → TestFlight once Apple has processed it (usually 5–30 minutes)."
+          rm -f "$key"

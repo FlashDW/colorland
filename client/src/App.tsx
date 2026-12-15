@@ -37,6 +37,7 @@ import { useLocation, type GeoState } from './useLocation';
 import { askForCompass, useHeading } from './useHeading';
 import { LocationHelp } from './LocationHelp';
 import { clearTrip, extendTrail, holdFix, lateFixes, loadTrip, RESUME_MAX_MS, saveTrip, type Fix, type SavedTrip, type Walk } from './trip';
+import { appReady, buzz, isApp, keepScreenOn, SERVER } from './native';
 
 type Panel = null | { kind: 'leaderboard' } | { kind: 'profile'; username: string } | { kind: 'location' };
 type Toast = { id: number; text: string; tone: 'ok' | 'info' | 'error' };
@@ -47,6 +48,10 @@ type Replay = { plan: ReplayPlan; truncated: boolean; pos: number; playing: bool
 const NO_WALK: Walk = { painted: 0, meters: 0, loops: 0 };
 /** A link from one of the game's emails that opened this page (taken out of the address). */
 const EMAIL_LINK = takeEmailLink();
+
+/** Played from a server on someone's own computer (Play on computer / Play on phone), not the live site or the app. */
+const playedAtHome =
+  !SERVER && /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)|\.trycloudflare\.com$/.test(location.hostname);
 
 const SIM_KEY = 'colorland.sim';
 const SCOPE_KEY = 'colorland.scope';
@@ -211,6 +216,7 @@ export function App() {
   live.current = { here, me, geo, replay, drawing, zoom, walk };
 
   const say = useCallback((text: string, tone: Toast['tone'] = 'info') => setToast({ id: Date.now(), text, tone }), []);
+  useEffect(appReady, []);
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(() => setToast(null), toast.tone === 'error' ? 3200 : 2400);
@@ -246,7 +252,8 @@ export function App() {
       api.config().then(
         (c) => {
           if (stopped) return;
-          setConfig(c);
+          // The Google and Apple buttons are for web pages: the app offers the other ways in.
+          setConfig(isApp ? { ...c, signIn: { ...c.signIn, google: null, apple: null } } : c);
           setConfigError(false);
         },
         () => {
@@ -331,7 +338,8 @@ export function App() {
   useEffect(() => {
     if (!config) return;
     // Visitors connect without a token: they see live pixels and boards, but cannot draw.
-    const s = io({ auth: token ? { token } : {}, transports: ['websocket', 'polling'] });
+    const opts = { auth: token ? { token } : {}, transports: ['websocket', 'polling'] };
+    const s = SERVER ? io(SERVER, opts) : io(opts);
     socket.current = s;
     let connectedBefore = false;
     s.on('connect', () => {
@@ -358,7 +366,7 @@ export function App() {
     // A loop was filled in (just before its pixels come): it floods in on the map.
     s.on('fill', (ev: FillEvent) => {
       cm.current?.fill(ev);
-      if (ev.mine && !document.hidden) navigator.vibrate?.([18, 40, 28]);
+      if (ev.mine && !document.hidden) buzz([18, 40, 28]);
     });
     s.on('fillDone', ({ id }: { id: number }) => cm.current?.fillDone(id));
     s.on('me', (m: PlayerStats) => {
@@ -564,29 +572,7 @@ export function App() {
   }, [drawing, follow, geoKey, !!replay, tour]);
 
   // Keep the screen on while drawing: phones stop sending your location once it goes dark.
-  useEffect(() => {
-    if (!drawing || !('wakeLock' in navigator)) return;
-    let lock: WakeLockSentinel | null = null;
-    let stopped = false;
-    const acquire = () => {
-      if (document.visibilityState !== 'visible') return;
-      navigator.wakeLock.request('screen').then(
-        (l) => {
-          if (stopped) void l.release();
-          else lock = l;
-        },
-        () => {},
-      );
-    };
-    acquire();
-    // The lock is let go whenever the page is hidden: take it again on coming back.
-    document.addEventListener('visibilitychange', acquire);
-    return () => {
-      stopped = true;
-      document.removeEventListener('visibilitychange', acquire);
-      void lock?.release();
-    };
-  }, [drawing]);
+  useEffect(() => (drawing ? keepScreenOn() : undefined), [drawing]);
 
   // Phones stop running a page that is in the background (another app, or the screen locked), so
   // drawing pauses there. Coming back, say so, and how long it was away.
@@ -994,7 +980,11 @@ export function App() {
       <div className="fatal">
         <Logo size={28} />
         <p>Connecting to the Colorland server…</p>
-        <p className="small muted">It may still be starting. Keep the Colorland window open on the computer running the game.</p>
+        <p className="small muted">
+          {playedAtHome
+            ? 'It may still be starting. Keep the Colorland window open on the computer running the game.'
+            : 'Check that you’re online. Trying again…'}
+        </p>
       </div>
     );
   }

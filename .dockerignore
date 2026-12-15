@@ -1,9 +1,12 @@
 .git
 node_modules
 dist
+dist-app
 data
 *.db
 *.db-*
 .env
 *.zip
 colorland*log.txt
+ios
+.github

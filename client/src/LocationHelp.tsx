@@ -1,10 +1,12 @@
 import { useState } from 'react';
 import { Sheet } from './Panels';
+import { isApp } from './native';
 
-type Device = 'iphone-safari' | 'iphone-other' | 'android' | 'computer';
+type Device = 'app' | 'iphone-safari' | 'iphone-other' | 'android' | 'computer';
 
 /** Which steps to show first (the others are a tap away). */
 function thisDevice(): Device {
+  if (isApp) return 'app';
   const ua = navigator.userAgent;
   // (iPads ask for the desktop site, so they look like Macs, but with a touch screen.)
   const ios = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
@@ -14,6 +16,7 @@ function thisDevice(): Device {
 }
 
 const LABEL: Record<Device, string> = {
+  app: 'The Colorland app (iPhone)',
   'iphone-safari': 'iPhone or iPad (Safari)',
   'iphone-other': 'iPhone or iPad (Chrome, Firefox or Edge)',
   android: 'Android',
@@ -23,6 +26,22 @@ const LABEL: Record<Device, string> = {
 /** How to turn location back on, step by step. */
 function Steps({ device }: { device: Device }) {
   switch (device) {
+    case 'app':
+      return (
+        <ol className="help-steps">
+          <li>
+            Open the <b>Settings</b> app, then <b>Privacy &amp; Security</b> → <b>Location Services</b>, and make sure it is on.
+          </li>
+          <li>
+            Then {isApp ? <a className="link inline" href="app-settings:">open Colorland’s settings</a> : <>open <b>Settings</b> → <b>Apps</b> → <b>Colorland</b></>}{' '}
+            → <b>Location</b>: choose <b>While Using the App</b>, and turn on <b>Precise Location</b> (the map needs to know
+            which street you are on).
+          </li>
+          <li>
+            Come back here and tap <b>Try again</b>.
+          </li>
+        </ol>
+      );
     case 'iphone-safari':
       return (
         <ol className="help-steps">
@@ -124,20 +143,20 @@ export function LocationHelp({
         </button>
         {failed && (
           <p className="small help-failed" role="status">
-            Still off. Check the steps above, then try again. Reloading the page can help too.
+            Still off. Check the steps above, then try again. {isApp ? 'Closing and opening Colorland again' : 'Reloading the page'} can help too.
           </p>
         )}
-        <details className="help-other">
+        {!isApp && <details className="help-other">
           <summary>On another device</summary>
           {(Object.keys(LABEL) as Device[])
-            .filter((d) => d !== device)
+            .filter((d) => d !== device && d !== 'app')
             .map((d) => (
               <div key={d}>
                 <h4>{LABEL[d]}</h4>
                 <Steps device={d} />
               </div>
             ))}
-        </details>
+        </details>}
       </div>
     </Sheet>
   );

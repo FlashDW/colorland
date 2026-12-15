@@ -1,57 +1,54 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { haversine } from '../../shared/grid';
+import { isApp } from './native';
 
 export type GeoState =
   | { status: 'idle' | 'locating' | 'denied' | 'unavailable' }
   | { status: 'ok'; lat: number; lng: number; accuracy: number; simulated: boolean };
 
-/**
- * Wraps the Geolocation API. When `simulated` is given (testing tools), it replaces the device
- * position entirely. The second value asks the device for a fresh fix right now (see refresh).
- */
-export function useLocation(
-  enabled: boolean,
-  simulated: { lat: number; lng: number } | null,
-): [GeoState, () => Promise<GeoState>] {
-  const [real, setReal] = useState<GeoState>({ status: 'idle' });
-  const [watchRun, setWatchRun] = useState(0);
-  const watchId = useRef<number | null>(null);
+type Fix = { lat: number; lng: number; accuracy: number };
+/** Why no fix came: location not allowed (or turned off), too slow (it keeps trying), or none to be had. */
+type Trouble = 'denied' | 'timeout' | 'unavailable';
+type Options = { enableHighAccuracy: boolean; maximumAge: number; timeout: number };
 
-  useEffect(() => {
-    if (!enabled || simulated) return;
-    if (!('geolocation' in navigator)) {
-      setReal({ status: 'unavailable' });
-      return;
-    }
-    setReal((s) => (s.status === 'ok' ? s : { status: 'locating' }));
-    watchId.current = navigator.geolocation.watchPosition(
-      (pos) => {
-        const next = { lat: pos.coords.latitude, lng: pos.coords.longitude, accuracy: pos.coords.accuracy };
-        setReal((prev) => (isJitter(prev, next) ? prev : { status: 'ok', ...next, simulated: false }));
-      },
-      (err) => {
-        if (err.code === err.PERMISSION_DENIED) return setReal({ status: 'denied' });
-        // A slow or missed update (common indoors) is not fatal: the watch keeps trying, so keep the
-        // last good fix, or keep "locating" until the first one arrives.
-        if (err.code === err.TIMEOUT) return setReal((s) => (s.status === 'ok' ? s : { status: 'locating' }));
-        setReal((s) => (s.status === 'ok' ? s : { status: 'unavailable' }));
-      },
-      { enableHighAccuracy: true, maximumAge: 5_000, timeout: 30_000 },
-    );
-    return () => {
-      if (watchId.current !== null) navigator.geolocation.clearWatch(watchId.current);
-      watchId.current = null;
-    };
-  }, [enabled, simulated === null, watchRun]);
+/** Where fixes come from: the browser's Geolocation API, or in the app, the phone's own. */
+interface Source {
+  available(): boolean;
+  /** Fixes as they come, until the returned function is called. */
+  watch(onFix: (f: Fix) => void, onTrouble: (t: Trouble) => void, o: Options): () => void;
+  once(o: Options): Promise<Fix | Trouble>;
+  /** Calls back when location may have been allowed since (in the browser's or the phone's settings). */
+  onAllowed(cb: () => void): () => void;
+}
 
-  // Once location is allowed again (in the browser's or the phone's settings), start again without
-  // waiting for a tap. (Only on a change, so a refusal is never asked about again unprompted.)
-  const blocked = real.status === 'denied' || real.status === 'unavailable';
-  useEffect(() => {
-    if (!enabled || simulated || !blocked || !navigator.permissions?.query) return;
+const fixOf = (c: { latitude: number; longitude: number; accuracy: number }): Fix => ({
+  lat: c.latitude,
+  lng: c.longitude,
+  accuracy: c.accuracy,
+});
+
+const webTrouble = (e: GeolocationPositionError): Trouble =>
+  e.code === e.PERMISSION_DENIED ? 'denied' : e.code === e.TIMEOUT ? 'timeout' : 'unavailable';
+
+const web: Source = {
+  available: () => 'geolocation' in navigator,
+  watch(onFix, onTrouble, o) {
+    const id = navigator.geolocation.watchPosition((p) => onFix(fixOf(p.coords)), (e) => onTrouble(webTrouble(e)), o);
+    return () => navigator.geolocation.clearWatch(id);
+  },
+  once: (o) =>
+    new Promise((resolve) =>
+      navigator.geolocation.getCurrentPosition(
+        (p) => resolve(fixOf(p.coords)),
+        (e) => resolve(webTrouble(e)),
+        o,
+      ),
+    ),
+  onAllowed(cb) {
+    if (!navigator.permissions?.query) return () => {};
     let perm: PermissionStatus | null = null;
     let stopped = false;
-    const onChange = () => perm?.state !== 'denied' && setWatchRun((n) => n + 1);
+    const onChange = () => perm?.state !== 'denied' && cb();
     navigator.permissions.query({ name: 'geolocation' }).then(
       (p) => {
         if (stopped) return;
@@ -64,6 +61,100 @@ export function useLocation(
       stopped = true;
       perm?.removeEventListener('change', onChange);
     };
+  },
+};
+
+// The app's errors (see @capacitor/geolocation): not allowed, location services off or restricted
+// (each fixed in the phone's settings), and too slow.
+const appTrouble = (e: unknown): Trouble => {
+  const code = String((e as { code?: unknown } | null)?.code ?? '');
+  if (/GLOC-000[378]$/.test(code)) return 'denied';
+  if (/GLOC-0010$/.test(code)) return 'timeout';
+  return 'unavailable';
+};
+const plugin = () => import('@capacitor/geolocation').then((m) => m.Geolocation);
+
+const app: Source = {
+  available: () => true,
+  watch(onFix, onTrouble, o) {
+    let stopped = false;
+    const id = plugin().then((g) =>
+      g.watchPosition(o, (p, err) => {
+        if (stopped) return;
+        if (p) onFix(fixOf(p.coords));
+        else onTrouble(appTrouble(err));
+      }),
+    );
+    id.catch((e) => !stopped && onTrouble(appTrouble(e)));
+    return () => {
+      stopped = true;
+      Promise.all([plugin(), id])
+        .then(([g, watchId]) => g.clearWatch({ id: watchId }))
+        .catch(() => {});
+    };
+  },
+  once: (o) =>
+    plugin()
+      .then((g) => g.getCurrentPosition(o))
+      .then((p) => fixOf(p.coords), appTrouble),
+  // Location is allowed in the phone's Settings: coming back to the app, look again.
+  onAllowed(cb) {
+    const look = () => {
+      if (document.visibilityState !== 'visible') return;
+      plugin()
+        .then((g) => g.checkPermissions())
+        .then((p) => p.location === 'granted' && cb(), () => {});
+    };
+    document.addEventListener('visibilitychange', look);
+    return () => document.removeEventListener('visibilitychange', look);
+  },
+};
+
+const source: Source = isApp ? app : web;
+
+/**
+ * The device's location (see Source). When `simulated` is given (testing tools), it replaces the
+ * device position entirely. The second value asks the device for a fresh fix right now (see refresh).
+ */
+export function useLocation(
+  enabled: boolean,
+  simulated: { lat: number; lng: number } | null,
+): [GeoState, () => Promise<GeoState>] {
+  const [real, setReal] = useState<GeoState>({ status: 'idle' });
+  const [watchRun, setWatchRun] = useState(0);
+  const stopWatch = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (!enabled || simulated) return;
+    if (!source.available()) {
+      setReal({ status: 'unavailable' });
+      return;
+    }
+    setReal((s) => (s.status === 'ok' ? s : { status: 'locating' }));
+    const stop = source.watch(
+      (next) => setReal((prev) => (isJitter(prev, next) ? prev : { status: 'ok', ...next, simulated: false })),
+      (trouble) => {
+        if (trouble === 'denied') return setReal({ status: 'denied' });
+        // A slow or missed update (common indoors) is not fatal: the watch keeps trying, so keep the
+        // last good fix, or keep "locating" until the first one arrives.
+        if (trouble === 'timeout') return setReal((s) => (s.status === 'ok' ? s : { status: 'locating' }));
+        setReal((s) => (s.status === 'ok' ? s : { status: 'unavailable' }));
+      },
+      { enableHighAccuracy: true, maximumAge: 5_000, timeout: 30_000 },
+    );
+    stopWatch.current = stop;
+    return () => {
+      stop();
+      if (stopWatch.current === stop) stopWatch.current = null;
+    };
+  }, [enabled, simulated === null, watchRun]);
+
+  // Once location is allowed again (in the browser's or the phone's settings), start again without
+  // waiting for a tap. (Only on a change, so a refusal is never asked about again unprompted.)
+  const blocked = real.status === 'denied' || real.status === 'unavailable';
+  useEffect(() => {
+    if (!enabled || simulated || !blocked) return;
+    return source.onAllowed(() => setWatchRun((n) => n + 1));
   }, [enabled, simulated === null, blocked]);
 
   /**
@@ -74,28 +165,22 @@ export function useLocation(
    */
   const refresh = useCallback((): Promise<GeoState> => {
     if (simulated) return Promise.resolve({ status: 'ok', lat: simulated.lat, lng: simulated.lng, accuracy: 0, simulated: true });
-    if (!('geolocation' in navigator)) return Promise.resolve({ status: 'unavailable' });
-    if (watchId.current !== null) navigator.geolocation.clearWatch(watchId.current);
-    watchId.current = null;
-    return new Promise((resolve) => {
-      navigator.geolocation.getCurrentPosition(
-        (pos) => {
-          const next: GeoState = { status: 'ok', lat: pos.coords.latitude, lng: pos.coords.longitude, accuracy: pos.coords.accuracy, simulated: false };
-          setReal(next);
-          setWatchRun((n) => n + 1);
-          resolve(next);
-        },
-        (err) => {
-          setWatchRun((n) => n + 1);
-          if (err.code === err.PERMISSION_DENIED) {
-            setReal({ status: 'denied' });
-            return resolve({ status: 'denied' });
-          }
-          // Keep whatever fix there was; the caller says this one did not come.
-          resolve({ status: err.code === err.TIMEOUT ? 'locating' : 'unavailable' });
-        },
-        { enableHighAccuracy: true, maximumAge: 0, timeout: 20_000 },
-      );
+    if (!source.available()) return Promise.resolve({ status: 'unavailable' });
+    stopWatch.current?.();
+    stopWatch.current = null;
+    return source.once({ enableHighAccuracy: true, maximumAge: 0, timeout: 20_000 }).then((got) => {
+      setWatchRun((n) => n + 1);
+      if (typeof got === 'object') {
+        const next: GeoState = { status: 'ok', ...got, simulated: false };
+        setReal(next);
+        return next;
+      }
+      if (got === 'denied') {
+        setReal({ status: 'denied' });
+        return { status: 'denied' };
+      }
+      // Keep whatever fix there was; the caller says this one did not come.
+      return { status: got === 'timeout' ? 'locating' : 'unavailable' };
     });
   }, [simulated?.lat, simulated?.lng]);
 
