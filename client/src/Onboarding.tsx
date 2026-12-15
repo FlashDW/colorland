@@ -180,10 +180,11 @@ export function Onboarding({
               />
             </div>
             {/* The app has no Google or Apple buttons (see App.tsx), so those players need a password. */}
+            {/* (It doesn't name Google or Apple: the app offers neither, see the App Store guide.) */}
             {isApp && view === 'login' && (
               <p className="small muted modal-note">
-                Joined with Google or Apple on the website? Set a password in your profile there, then log in here with
-                your username and that password.{' '}
+                Made your account on the website without a password? Set one in your profile there, then log in here
+                with your username and that password.{' '}
                 <a className="link inline" href={`${SERVER}/`} target="_blank" rel="noopener">
                   Open the website
                 </a>
@@ -240,7 +241,7 @@ export function Onboarding({
             </p>
             <p className="small muted">
               No email on your account? Log in on a device where you're still logged in and add one in your profile, or
-              sign in with Google or Apple{isApp && ' on the website'} if you connected them.
+              {isApp ? ' log in on the website another way, if your account has one.' : ' sign in with Google or Apple if you connected them.'}
             </p>
           </>
         )}
