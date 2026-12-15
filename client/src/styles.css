@@ -464,7 +464,7 @@ button:disabled { cursor: default; }
 /* ---------- visitors (no account yet) ---------- */
 .modal { position: relative; }
 .modal-close { position: absolute; top: 12px; right: 12px; }
-.modal-browse { margin: -6px 0 0; }
+.modal-browse, .modal-note { margin: -6px 0 0; }
 /* A faint edge keeps it apart from the dark space around the globe. */
 .join-btn { background: var(--ink); color: #fff; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.22), var(--shadow); }
 .join-btn:hover { background: #333; }

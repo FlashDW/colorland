@@ -179,6 +179,16 @@ export function Onboarding({
                 autoComplete={view === 'create' ? 'new-password' : 'current-password'}
               />
             </div>
+            {/* The app has no Google or Apple buttons (see App.tsx), so those players need a password. */}
+            {isApp && view === 'login' && (
+              <p className="small muted modal-note">
+                Joined with Google or Apple on the website? Set a password in your profile there, then log in here with
+                your username and that password.{' '}
+                <a className="link inline" href={`${SERVER}/`} target="_blank" rel="noopener">
+                  Open the website
+                </a>
+              </p>
+            )}
             {view === 'create' && signIn.email && (
               <label className="field">
                 <span>
@@ -230,7 +240,7 @@ export function Onboarding({
             </p>
             <p className="small muted">
               No email on your account? Log in on a device where you're still logged in and add one in your profile, or
-              sign in with Google or Apple if you connected them.
+              sign in with Google or Apple{isApp && ' on the website'} if you connected them.
             </p>
           </>
         )}
