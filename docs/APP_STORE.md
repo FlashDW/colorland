@@ -130,6 +130,9 @@ with the ✗: the red lines say what went wrong.
 - *maximum number of certificates* → in Certificates, Identifiers & Profiles, revoke an old
   **Apple Distribution** certificate you don't use, and run it again.
 - *The version should look like…* → type a version like `1.0` or `1.0.1`.
+- Grey (cancelled) with *The job was not acquired by Runner…* → GitHub had no Mac free (their
+  Macs are sometimes in short supply). Nothing is wrong: open the run and **Re-run all jobs**, or
+  try again later.
 
 ## 8. Try it on your iPhone
 
