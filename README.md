@@ -211,8 +211,9 @@ is in `server/names.ts`). On another player's profile, anyone can **Block** them
 shows as "Blocked player" on that device; they aren't told) and players who are logged in can
 **Report…** them (an offensive username, cheating, or something else, with a note).
 
-Whoever looks after the game sees the reports at the bottom of their own profile, and on any
-other player's profile gets **Owner tools**: **Give a plain name** (`player` and 4 digits; the
+Whoever looks after the game sees the reports at the bottom of their own profile (with
+**Dismiss** for each player, and a box to open any player by username), and on any other player's
+profile gets **Owner tools**: **Give a plain name** (`player` and 4 digits; the
 player is told and stays logged in), **Dismiss reports**, **Password reset link** and **Remove
 player…** (their account is deleted, as if they had deleted it themselves). Look at reports at
 least once a day: the terms promise that. These are the accounts in `ADMINS` (usernames,

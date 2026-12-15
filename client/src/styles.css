@@ -365,6 +365,7 @@ button:disabled { cursor: default; }
 .player-actions p, .owner-tools p { margin: 0; }
 .owner-tools { padding-top: 14px; border-top: 1px solid var(--line); }
 .owner-tools h4 { margin: 0; font-size: 14px; }
+.reported-head { align-self: stretch; display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
 .find-player { display: flex; gap: 10px; align-items: center; }
 .find-player input { flex: 1; min-width: 0; font: inherit; font-size: 16px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); color: var(--ink); }
 .pw-actions.wrap { flex-wrap: wrap; row-gap: 6px; }

@@ -126,9 +126,13 @@ test('whoever looks after the game can give a player a plain name, dismiss repor
   const deputy = await signUp('deputy');
   for (const path of ['/api/admin/rename', '/api/admin/remove', '/api/admin/dismiss', '/api/admin/reset-link']) {
     assert.equal((await post(path, { username: 'rudename' }, amy)).status, 403, path);
+  }
+  for (const path of ['/api/admin/rename', '/api/admin/remove', '/api/admin/reset-link']) {
     assert.equal((await post(path, { username: 'boss' }, deputy)).status, 403, `${path} on another admin`);
     assert.equal((await post(path, { username: 'boss' }, boss)).status, 400, `${path} on yourself`);
   }
+  // (Reports about anyone can be dismissed, an admin's included.)
+  assert.equal((await post('/api/admin/dismiss', { username: 'boss' }, deputy)).status, 200);
   assert.equal((await post('/api/admin/rename', { username: 'no-such-player' }, boss)).status, 404);
   assert.equal((await post('/api/admin/rename', { username: 'rudename', to: 'amy' }, boss)).status, 409, 'a taken name');
 

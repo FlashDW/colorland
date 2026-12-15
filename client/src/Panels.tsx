@@ -906,13 +906,26 @@ function OwnerReports({ token, onOpenPlayer }: { token: string; onOpenPlayer: (u
       {players?.length === 0 && <p className="small muted">No reports right now.</p>}
       {players?.map((p) => (
         <div key={p.username} className="reported">
-          <button className="link" onClick={() => onOpenPlayer(p.username)}>
-            <TeamDot team={p.team} /> {p.username}
-          </button>
+          <div className="reported-head">
+            <button className="link" onClick={() => onOpenPlayer(p.username)}>
+              <TeamDot team={p.team} /> {p.username}
+            </button>
+            <button
+              className="link small-link"
+              onClick={() =>
+                api.admin.dismiss(token, p.username).then(
+                  () => setPlayers((list) => list?.filter((q) => q.username !== p.username) ?? null),
+                  (e: Error) => setError(e.message),
+                )
+              }
+            >
+              Dismiss
+            </button>
+          </div>
           <ReportList reports={p.reports} empty="" />
         </div>
       ))}
-      {!!players?.length && <p className="small muted">Open a player to rename them, remove them or dismiss their reports.</p>}
+      {!!players?.length && <p className="small muted">Open a player to rename or remove them; Dismiss when there's nothing to do.</p>}
       <form
         className="find-player"
         onSubmit={(e) => {

@@ -628,14 +628,21 @@ export function createApp(opts: AppOptions) {
     if (!isAdmin(p)) res.status(403).json({ error: "Only the game's owner can do that." });
     return isAdmin(p) ? p! : null;
   };
-  /**
-   * The player a tool is used on: never one who also looks after the game (so one of them can't
-   * rename, remove or get into another's account), nor yourself (your profile has your own tools).
-   */
-  const targetOf = (req: Request, res: Response, admin: { id: number }) => {
+  /** The player named in the request. */
+  const namedPlayer = (req: Request, res: Response) => {
     const p = store.playerByName(String(req.body?.username ?? '').trim());
     if (!p) res.status(404).json({ error: 'No such player.' });
-    else if (p.id === admin.id) res.status(400).json({ error: 'Use your own profile for your own account.' });
+    return p ?? null;
+  };
+  /**
+   * The player a tool that changes an account is used on: never one who also looks after the game
+   * (so one of them can't rename, remove or get into another's account), nor yourself (your
+   * profile has your own tools).
+   */
+  const targetOf = (req: Request, res: Response, admin: { id: number }) => {
+    const p = namedPlayer(req, res);
+    if (!p) return null;
+    if (p.id === admin.id) res.status(400).json({ error: 'Use your own profile for your own account.' });
     else if (isAdmin(p)) res.status(403).json({ error: 'Not on an account that looks after the game.' });
     else return p;
     return null;
@@ -682,11 +689,10 @@ export function createApp(opts: AppOptions) {
     deleteAccount(target.id);
     res.json({ ok: true });
   });
-  /** Forgets the reports about a player (looked at, nothing to do). */
+  /** Forgets the reports about a player (looked at, nothing to do): anyone's, yours included. */
   app.post('/api/admin/dismiss', (req, res) => {
-    const admin = adminOf(req, res);
-    if (!admin) return;
-    const target = targetOf(req, res, admin);
+    if (!adminOf(req, res)) return;
+    const target = namedPlayer(req, res);
     if (!target) return;
     store.dismissReports(target.id);
     res.json({ ok: true });
