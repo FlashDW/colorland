@@ -353,7 +353,7 @@ export function App() {
       // The server forgets drawing with the old connection: turn it back on, and send what it missed
       // (the location effect then sends where you are, as soon as `connected` is set).
       if (live.current.drawing) s.emit('draw', { on: true });
-      if (sendHeld(s) > 1 && live.current.drawing) say('Back online. Drawing in the way you went while offline.', 'ok');
+      if (sendHeld(s) > 1 && live.current.drawing) say('Back online. Drawing the path you took while offline.', 'ok');
     });
     s.on('disconnect', (reason) => {
       setConnected(false);
