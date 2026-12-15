@@ -30,8 +30,8 @@ costs Apple's **$99 a year** for the Apple Developer Program; GitHub's Macs are 
   **Artifacts** → `simulator`). GitHub's Macs are virtual, with no real GPU, and the simulator's
   graphics often give out there as soon as the map starts drawing; the run then says so in a
   yellow warning and the screenshots come out blank or half drawn. That's GitHub's Mac, not the
-  app (the same happens with the app as it was before any of tonight's changes). Run by hand with
-  **upload** ticked, it builds the real, signed app and sends it to Apple.
+  app: older versions of the app do just the same there. Run by hand with **upload** ticked, it
+  builds the real, signed app and sends it to Apple.
 
 ## 1. Join the Apple Developer Program
 
