@@ -252,6 +252,13 @@ export class CanvasMap {
     this.updateViewport();
   }
 
+  /**
+   * The map's resolution when the build sets one (VITE_MAP_PIXEL_RATIO). Only the iPhone simulator
+   * check on GitHub does: drawing the globe at the phone's full resolution (3 pixels per point) is
+   * more than the simulator's graphics can take on GitHub's virtual Macs. Otherwise, the screen's.
+   */
+  private static readonly PIXEL_RATIO = Number(import.meta.env.VITE_MAP_PIXEL_RATIO) || undefined;
+
   async init(center?: [number, number], zoom?: number) {
     const style = await loadStyle();
     startupMark(style === BLANK_STYLE ? 'map style not reached (blank map)' : 'map style loaded');
@@ -272,6 +279,7 @@ export class CanvasMap {
       touchPitch: false,
       fadeDuration: 0,
       renderWorldCopies: false, // one world: keeps chunk maths simple at the antimeridian
+      ...(CanvasMap.PIXEL_RATIO && { pixelRatio: CanvasMap.PIXEL_RATIO }),
     });
     this.map.touchZoomRotate.disableRotation();
     this.map.keyboard.disableRotation();
