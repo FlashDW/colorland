@@ -258,7 +258,9 @@ version).
 - **When an old version can't keep up:** if a change to the server would stop older versions of
   the app working, set `MIN_APP_VERSION` in Railway → Variables to the oldest version that works
   with it (for example `1.1`) once that version is out on the App Store. Older apps then show *This
-  version of Colorland is out of date* and send the player to update, instead of starting the game.
+  version of Colorland is out of date* and send the player to update, instead of starting the game
+  (one already open switches over when it reconnects, as it does when the server restarts with the
+  new setting).
   Set `APP_STORE_URL` too, to the app's address on the App Store (App Store Connect → Colorland →
   App Information → **View on App Store**, starting `https://apps.apple.com/`), so that screen has
   a button to it. Without `MIN_APP_VERSION`, every version plays.

@@ -133,6 +133,12 @@ function awayText(seconds: number) {
   return `${plural(Math.floor(minutes / 60), 'hour')}${minutes % 60 ? ` ${plural(minutes % 60, 'minute')}` : ''}`;
 }
 
+/** The update screen's details if this app is older than the server works with (ServerConfig.app), else null. */
+function updateNeeded(c: ServerConfig): { storeUrl: string | null } | null {
+  const min = c.app?.minVersion;
+  return APP_VERSION && min && versionBefore(APP_VERSION, min) ? { storeUrl: c.app?.storeUrl ?? null } : null;
+}
+
 export function App() {
   const [config, setConfig] = useState<ServerConfig | null>(null);
   const [configError, setConfigError] = useState(false);
@@ -260,11 +266,8 @@ export function App() {
           startupMark('server answered');
           setConfigError(false);
           // An app too old for this server asks to be updated, and the game doesn't start.
-          const min = c.app?.minVersion;
-          if (APP_VERSION && min && versionBefore(APP_VERSION, min)) {
-            setOutdated({ storeUrl: c.app?.storeUrl ?? null });
-            return;
-          }
+          const old = updateNeeded(c);
+          if (old) return setOutdated(old);
           // The Google and Apple buttons are for web pages: the app offers the other ways in.
           setConfig(isApp ? { ...c, signIn: { ...c.signIn, google: null, apple: null } } : c);
         },
@@ -357,8 +360,22 @@ export function App() {
     let connectedBefore = false;
     s.on('connect', () => {
       setConnected(true);
-      if (connectedBefore) cm.current?.reload(); // we may have missed changes while offline
-      else if (subs.current.length) s.emit('subscribe', { keys: subs.current });
+      if (connectedBefore) {
+        cm.current?.reload(); // we may have missed changes while offline
+        // The server may have been updated meanwhile (it restarts to update), past what this app
+        // works with: then the update screen takes over. A walk being drawn is kept, to carry on
+        // with once the app is updated.
+        if (APP_VERSION) {
+          api.config().then((c) => {
+            const old = updateNeeded(c);
+            if (!old) return;
+            persistTrip();
+            setDrawing(false);
+            setOutdated(old);
+            setConfig(null);
+          }, () => {});
+        }
+      } else if (subs.current.length) s.emit('subscribe', { keys: subs.current });
       connectedBefore = true;
       // The server forgets drawing with the old connection: turn it back on, and send what it missed
       // (the location effect then sends where you are, as soon as `connected` is set).
