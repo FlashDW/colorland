@@ -4,7 +4,7 @@
  * contact address set in CONTACT_EMAIL. Keep it true to what the code does when that changes.
  */
 
-const UPDATED = 'December 15, 2026';
+const UPDATED = 'December 16, 2026';
 
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
@@ -57,7 +57,12 @@ There are no ads and no tracking, and nothing about you is sold or shared for ma
 server. It is used to show the leaderboards for where you are and, while drawing is on, to color the
 pixels you pass. It is kept in the server's memory only while the game is connected: it is never
 saved and never shown to anyone. If the connection drops while you draw, the places you pass are kept
-on your device until it's back (for up to 30 minutes), so they can still be drawn.</p>
+on your device until it's back (for up to a day), so they can still be drawn.</p>
+<p>In the iPhone app, drawing also carries on with the screen locked or while you use other apps.
+While drawing is on, the app keeps using your location in the background (your iPhone shows that it
+does) and keeps the places you pass on your phone until you open Colorland again, when they are sent
+and drawn. It stops when you tap Stop, after an hour without moving, or after 10 hours in the
+background. With drawing off, the app doesn't use your location in the background.</p>
 
 <h2>What the game keeps</h2>
 <ul>
@@ -85,8 +90,9 @@ It isn't saved with your account.</p>
 
 <h2>On your device</h2>
 <p>Your browser (or, on iPhone, the Colorland app) keeps your login token, a few settings, the players
-you've blocked and the drawing trip in progress in its local storage. The game sets no tracking
-cookies.</p>
+you've blocked and the drawing trip in progress in its local storage. While you draw with the screen
+locked, the app also keeps the places you pass in a file on your phone, until it sends them. The game
+sets no tracking cookies.</p>
 
 <h2>Other services the game uses</h2>
 <ul>

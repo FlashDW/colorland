@@ -27,17 +27,26 @@ While you draw, a white line over your trail shows the part you've walked since 
 closed, so you can see the ring you're making; it starts again from where you are each time a loop
 closes, and goes when you press Stop. The map follows you and a dark beam from your dot shows which way you're facing,
 from the phone's compass (there's no beam without one, e.g. on a computer). On iPhone the compass
-needs permission, asked the first time you press Start drawing or the target button. The bar at the bottom counts the pixels you have colored, the distance and the loops, and the
-screen stays on. **Keep Colorland open while you draw:** phones pause web pages that are in the
-background or behind a locked screen, so drawing pauses too. A notice above the bar says so the whole
-time you draw; coming back after the page was in the background, it says for how long drawing was
-paused, and closing the page while drawing asks first.
+needs permission, asked the first time you press Start drawing or the target button. The bar at the bottom counts the pixels you have colored, the distance and the loops.
+
+**In the iPhone app, put your phone away:** drawing carries on with the screen locked or while you
+use other apps, until you press Stop. The app keeps taking your location in the background meanwhile
+(the iPhone shows that it does) and keeps the places you pass; opening Colorland again draws them in,
+joined up as you walked them, loops included. It stops by itself after an hour without moving or 10
+hours in the background, and says so when you're back. (If it can't draw in the background, it keeps
+the screen on and asks you to keep it open, as the website does.) **On the website, keep Colorland
+open while you draw:** phones pause web pages that are in the background or behind a locked screen,
+so drawing pauses too, and the screen stays on while you draw. A notice above the bar says so the
+whole time you draw; coming back after the page was in the background, it says for how long drawing
+was paused, and closing the page while drawing asks first.
 
 **No signal on the way?** Keep walking: the places you pass are kept on the phone and drawn in as
-soon as the connection is back (up to 30 minutes later), joined up as you walked them, loops
-included. **The page reloaded?** Phones sometimes reload a page that was put away. Coming back
-within 30 minutes, a card offers to **Resume** the trip, with its count so far; the line carries on
-from where it stopped. **Location off?** The notice at the top opens step-by-step help for your
+soon as the connection is back (up to a day later), joined up as you walked them, loops
+included. **The page reloaded, or the app was closed?** Phones sometimes reload a page that was put
+away, and iOS can close an app in the background. Coming back within 30 minutes, a card offers to
+**Resume** the trip, with its count so far (in the app, after drawing in what it recorded until it
+closed); the line carries on from where it stopped. If only the app's page was reloaded while it
+went on recording, drawing simply carries on. **Location off?** The notice at the top opens step-by-step help for your
 device (browsers don't ask a second time once location was refused); once it is allowed, the game
 picks it up by itself.
 
@@ -329,11 +338,15 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
   It rejects imprecise (`MAX_ACCURACY_M`, 150 m) and
   implausible fixes (faster than `MAX_SPEED_MPS`, 120 m/s, over more than 250 m), draws nothing from
   fixes worse than `DRAW_ACCURACY_M` (40 m), and starts a new stretch after a 2-minute or 1 km gap.
-  A fix may say how long ago it was taken (`age`, up to 30 minutes): the client holds fixes taken
+  A fix may say how long ago it was taken (`age`, up to a day): the client holds fixes taken
   while the connection is down (or whose answer timed out) and sends them once it is back, starting
   with the last one the server had, so gaps are timed by when they were walked; a fix older than
   the last one the connection had draws nothing (`client/src/trip.ts`). The trip in progress is also
-  saved on the device, so it can be resumed after a reload. Simulated locations and Wi-Fi-grade precision (`RELAXED_ACCURACY_M`, 5 km) are allowed only in
+  saved on the device, so it can be resumed after a reload. In the iPhone app, a recorder
+  (`ios/App/App/BackgroundTripPlugin.swift`, used from `client/src/backgroundTrip.ts`) takes the
+  fixes while the app is in the background and drawing is on, and the page sends them the same way
+  when it is back. `draw` carries the trip's id (`trip`), so a trip turned on again on a later
+  connection goes on with the same trail, and a loop closes across the gap. Simulated locations and Wi-Fi-grade precision (`RELAXED_ACCURACY_M`, 5 km) are allowed only in
   development or, with `--local-tools`, for a browser on the host computer that is not coming through
   a tunnel or proxy; simulated locations also for the accounts in `LOCATION_TESTERS`. Locations are kept in memory per connection and never sent to other players;
   changes go out per 256×256 chunk, only to chunks someone is looking at (`runs`: runs of cells of

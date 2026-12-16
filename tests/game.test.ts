@@ -657,6 +657,38 @@ test('going out and back the same way fills nothing; a loop closed near the trai
   await setDrawing(s, false);
 });
 
+test('a trip goes on across connections: back near its trail after reconnecting still closes a loop', async () => {
+  // (The iPhone app reconnects each time it comes back from the background, as a page does after a dead zone.)
+  const { body } = await register('pocket');
+  const drawTrip = (s: Socket, trip: number) => s.emitWithAck('draw', { on: true, trip }) as Promise<DrawStatus>;
+  /** Out east along a line on one connection; back on another, round a square to the north of it, ending a pixel short of it. */
+  const outAndBack = async (p: Cell, trips: [number, number]) => {
+    const out = await joinGame(body.token);
+    assert.ok((await goTo(out, p)).ok);
+    assert.deepEqual(await drawTrip(out, trips[0]), { ok: true, drawing: true });
+    await walk(out, row(p, 6));
+    out.disconnect();
+    const back = await joinGame(body.token);
+    assert.deepEqual(await drawTrip(back, trips[1]), { ok: true, drawing: true });
+    // The page first sends the last fix the server had, so the line goes on from it.
+    await step(back, { x: p.x + 5, y: p.y });
+    let loops = 0, filled = 0;
+    for (const c of [
+      ...lineCells({ x: p.x + 5, y: p.y - 1 }, { x: p.x + 5, y: p.y - 3 }),
+      ...lineCells({ x: p.x + 4, y: p.y - 3 }, { x: p.x + 2, y: p.y - 3 }),
+      { x: p.x + 2, y: p.y - 2 },
+    ]) {
+      const d = await step(back, c);
+      loops += d.loops ?? 0;
+      filled += d.filled ?? 0;
+    }
+    await setDrawing(back, false);
+    return [loops, filled];
+  };
+  assert.deepEqual(await outAndBack(at(300, 20), [77, 77]), [1, 4], 'the same trip: its trail is still there to get back near');
+  assert.deepEqual(await outAndBack(at(320, 20), [78, 79]), [0, 0], 'a new trip: a new trail');
+});
+
 test('loops of any size fill in: big ones in the background, while the game carries on', async () => {
   const dev = createApp({ ...baseOpts, dbPath: join(dir, 'bigloop.db'), devLocationAllowed: true });
   const base = `http://localhost:${await dev.listen()}`;

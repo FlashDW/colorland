@@ -46,8 +46,16 @@ export function supportPage({ contact, email }: { contact?: string; email: boole
 <h2>How to play</h2>
 <p>You're on one of four teams. Tap <strong>Start drawing</strong> and walk, run or ride (as a
 passenger): your path is drawn on the map in your team's color. Come back to your own trail to close
-a loop, and everything inside it becomes your team's. Keep the game open on screen while you move;
+a loop, and everything inside it becomes your team's. In the iPhone app, you can lock your phone and
+put it away while you move (see below). On the website, keep the game open on screen while you move;
 it keeps the screen on while you draw.</p>
+
+<h2>Drawing with the phone locked</h2>
+<p>In the iPhone app, drawing goes on when you lock your phone or switch to another app, until you
+tap <strong>Stop</strong>. Meanwhile your iPhone shows that Colorland is using your location (a blue
+bubble or a location arrow at the top of the screen). Open Colorland again and your walk is drawn
+in. It stops by itself after an hour without moving or after 10 hours, and if you swipe Colorland
+away in the app switcher. Location allowed <strong>While Using the App</strong> is all it needs.</p>
 
 <h2>My location isn't working</h2>
 <p>In the iPhone app:</p>

@@ -36,16 +36,18 @@ export function buzz(pattern: number[]) {
  */
 export function keepScreenOn(): () => void {
   if (isApp) {
-    const plugin = import('@capacitor-community/keep-awake').then((m) => m.KeepAwake);
+    // (The module, not the plugin: a promise that resolves to a Capacitor plugin never settles, as
+    // the plugin answers to `then` too.)
+    const plugin = import('@capacitor-community/keep-awake');
     let stopped = false;
     plugin
-      .then((k) => {
-        if (!stopped) return k.keepAwake();
+      .then(({ KeepAwake }) => {
+        if (!stopped) return KeepAwake.keepAwake();
       })
       .catch(() => {});
     return () => {
       stopped = true;
-      plugin.then((k) => k.allowSleep()).catch(() => {});
+      plugin.then(({ KeepAwake }) => KeepAwake.allowSleep()).catch(() => {});
     };
   }
   if (!('wakeLock' in navigator)) return () => {};

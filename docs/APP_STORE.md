@@ -8,8 +8,9 @@ costs Apple's **$99 a year** for the Apple Developer Program; GitHub's Macs are 
 
 - **The app** (`ios/`): the game's own pages inside an iPhone app ([Capacitor](https://capacitorjs.com)),
   talking to the live server. iPhone only (iOS 16.4 or later), upright only. It uses the phone's location directly,
-  buzzes when a loop closes, and keeps the screen on while you draw. Its icon and launch screen
-  are the Colorland logo.
+  buzzes when a loop closes, and goes on drawing with the screen locked (or in another app) until
+  you tap Stop, then draws in the walk when you open it again. Its icon and launch screen are the
+  Colorland logo.
 - **What Apple asks of every app like this**, already in the game: deleting your account in the
   app; a filter for offensive usernames, reporting and blocking players, and tools for you to deal
   with reports; the [privacy policy](https://colorland-production.up.railway.app/privacy),
@@ -142,9 +143,13 @@ App Store Connect → Colorland → **TestFlight** → **Internal Testing** → 
 iPhone and open the invitation (by email, or it shows in TestFlight). Internal testing needs no
 review.
 
-Check: making an account, the location question, drawing on a walk (the screen stays on), closing
-a loop (the phone buzzes), the leaderboard, Privacy policy / Terms / Help (they open in Safari),
-and deleting a test account.
+Check: making an account, the location question, drawing on a walk, closing a loop (the phone
+buzzes), the leaderboard, Privacy policy / Terms / Help (they open in Safari), and deleting a test
+account. Then **drawing with the phone locked**: tap Start drawing, lock the phone and walk for a
+few minutes with it in your pocket (the time at the top of the lock screen turns into a blue
+bubble or shows a location arrow while Colorland draws), then unlock it: the walk is drawn in, and a
+message says so. Tap Stop: the blue bubble goes. Do this once before submitting, and record it
+(see the review notes in step 9).
 
 ## 9. The App Store page
 
@@ -220,11 +225,24 @@ for tracking**:
 - Let that account set its location by hand: in Railway → Variables, set
   `LOCATION_TESTERS` to `wbk2011,AppReview` (a list replaces the default, so keep your own name in
   it). It then gets the **Simulate location** panel described in the README.
+- **A video of drawing with the phone locked.** The app uses location in the background (only
+  while drawing is on), and Apple looks closely at apps that do: reviewers often ask to see it.
+  Record one on your walk from step 8: start a screen recording (Control Center → the record
+  button), open Colorland, tap Start drawing, lock the phone, walk for a minute or two, unlock it
+  (the recording shows the walk being drawn in), tap Stop, and stop the recording. Add it under
+  **App Review Information → Attachment**, or upload it somewhere and put the link in the notes.
 - Notes:
 
   ```
   Colorland is played outdoors: the player's trail is drawn on a shared world map as they walk,
-  and closing a loop fills it in for their team. Location is used only while the app is open.
+  and closing a loop fills it in for their team.
+
+  Background location: when the player taps Start drawing, drawing carries on with the screen
+  locked or in another app, so they can walk with the phone in their pocket, the way a run tracker
+  records a run. The app uses the "While Using" permission (it never asks for Always), iOS shows
+  the location indicator the whole time, and it stops as soon as the player taps Stop (or by
+  itself after an hour without moving, or 10 hours). When drawing is off, location is used only
+  while the app is open. A video of this is attached.
 
   The demo account can draw without walking: it has a "Simulate location" panel (top left, marked
   TEST). Tick it, tap "Move here" to put yourself at the center of the map, tap Start drawing, then
@@ -277,8 +295,20 @@ version).
   server) into `dist-app/` and copies them into the iOS project (`npx cap sync ios`). Opening
   `ios/App/App.xcodeproj` in Xcode on a Mac runs it in the simulator or on a phone.
 - In the app (`client/src/native.ts`), location comes from `@capacitor/geolocation`, the buzz from
-  `@capacitor/haptics`, and keeping the screen on from `@capacitor-community/keep-awake`; the
-  website keeps using the browser's own.
+  `@capacitor/haptics`, and keeping the screen on (only if it can't draw in the background) from
+  `@capacitor-community/keep-awake`; the website keeps using the browser's own.
+- **Drawing in the background** is the app's own plugin, `ios/App/App/BackgroundTripPlugin.swift`
+  (registered in `ColorlandViewController.swift`, which the scene delegate and storyboard use). It
+  runs only between Start drawing and Stop: a `CLLocationManager` with background updates and the
+  blue indicator (`UIBackgroundModes` `location` in `Info.plist`, under the "While Using"
+  permission), recording fixes to a file only while the app is in the background, since iOS pauses
+  the web page then. The page takes them when it is back (`client/src/backgroundTrip.ts`) and sends
+  them as late fixes; after the app was closed meanwhile, opening it draws them in and offers to
+  carry on. It stops by itself after an hour within about 50 m, 10 hours in the background, or if
+  location access is taken away, and the page then says why.
+- A Capacitor plugin answers to any method name, `then` too, so a promise must never resolve to one
+  (it never settles): use `import('@capacitor/geolocation').then(({ Geolocation }) => …)`, not
+  `.then((m) => m.Geolocation)`.
 - The server answers the app's origin (`capacitor://localhost`) with CORS headers (`APP_ORIGINS`
   in `server/app.ts`).
 - The upload uses [Codemagic's open-source CLI tools](https://github.com/codemagic-ci-cd/cli-tools):

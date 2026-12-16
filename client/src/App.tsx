@@ -37,7 +37,8 @@ import { LeaderboardPanel, ProfilePanel, TeamScore, type BoardState } from './Pa
 import { useLocation, type GeoState } from './useLocation';
 import { askForCompass, useHeading } from './useHeading';
 import { LocationHelp } from './LocationHelp';
-import { clearTrip, extendTrail, holdFix, lateFixes, loadTrip, RESUME_MAX_MS, saveTrip, type Fix, type SavedTrip, type Walk } from './trip';
+import { clearTrip, extendTrail, holdFix, holdFixes, lateFixes, loadTrip, RESUME_MAX_MS, saveTrip, stoppedText, type Fix, type SavedTrip, type Walk } from './trip';
+import { canDrawInBackground, startRecording, stopRecording, takeRecorded } from './backgroundTrip';
 import { APP_VERSION, appReady, buzz, isApp, keepScreenOn, SERVER } from './native';
 import { startupMark } from './startupLog';
 
@@ -48,6 +49,9 @@ type Celebration = { id: number; title: string; text: string };
 /** A time-lapse playing: `pos` is how far into it (ms; see shared/replay.ts). */
 type Replay = { plan: ReplayPlan; truncated: boolean; pos: number; playing: boolean };
 const NO_WALK: Walk = { painted: 0, meters: 0, loops: 0 };
+/** Held-back fixes are sent this many at a time, each lot drawn before the next goes. */
+const HELD_BATCH = 200;
+const BACKGROUND_WALK = 'Drawing in where you walked while Colorland was in the background.';
 /** A link from one of the game's emails that opened this page (taken out of the address). */
 const EMAIL_LINK = takeEmailLink();
 
@@ -176,13 +180,32 @@ export function App() {
   /** Drawing is on: every move you make colors your trail. */
   const [drawing, setDrawing] = useState(false);
   const [walk, setWalk] = useState<Walk>(NO_WALK);
-  /** A trip that was being drawn when the page went away (phones reload pages they put away): it can carry on. */
-  const [resumable, setResumable] = useState<SavedTrip | null>(loadTrip);
-  // Fixes taken while drawing that the server hasn't had (the connection was down), and the last one
-  // it did have: once back online they are sent, so the whole route is drawn (see trip.ts).
-  const trip = useRef(resumable?.trip ?? 0);
-  const held = useRef<Fix[]>(resumable?.held ?? []);
-  const lastSent = useRef<Fix | null>(resumable?.last ?? null);
+  /** The trip that was being drawn when the page went away (phones reload pages they put away), if any. */
+  const [savedTrip] = useState(loadTrip);
+  /**
+   * A trip that can be carried on (a card offers it), up to RESUME_MAX_MS after it was last drawing.
+   * In the app, that's known once what it recorded meanwhile is in (see the effect for it below).
+   */
+  const [resumable, setResumable] = useState<SavedTrip | null>(() =>
+    !canDrawInBackground && savedTrip && Date.now() - savedTrip.at <= RESUME_MAX_MS ? savedTrip : null,
+  );
+  /** In the app, a trip it went on recording while the page was closed: that carries on by itself. */
+  const [autoResume, setAutoResume] = useState<SavedTrip | null>(null);
+  // Fixes taken while drawing that the server hasn't had (the connection was down, or the app was in
+  // the background), and the last one it did have: they are sent as soon as it can have them, so the
+  // whole route is drawn (see trip.ts).
+  const trip = useRef(savedTrip?.trip ?? 0);
+  const held = useRef<Fix[]>(savedTrip?.held ?? []);
+  const lastSent = useRef<Fix | null>(savedTrip?.last ?? null);
+  /**
+   * While set, fixes are held back, not sent: what the app recorded in the background is being taken,
+   * and goes first (the server draws fixes in the order they come, and skips ones older than the last).
+   */
+  const holdBack = useRef(canDrawInBackground);
+  /** The app is recording this trip for while it's in the background (backgroundTrip.ts). */
+  const [inBackground, setInBackground] = useState(false);
+  /** When a walk recorded in the background was last drawn in (then no "back online" message). */
+  const drainedAt = useRef(0);
   /** The trail being drawn since the last loop closed, highlighted on the map (see extendTrail). */
   const trail = useRef<number[][]>([]);
   const [trailVersion, setTrailVersion] = useState(0);
@@ -223,8 +246,8 @@ export function App() {
   const flewHome = useRef(false);
 
   // Latest values for map and socket callbacks.
-  const live = useRef({ here, me, geo, replay, drawing, zoom, walk });
-  live.current = { here, me, geo, replay, drawing, zoom, walk };
+  const live = useRef({ here, me, geo, replay, drawing, zoom, walk, resumable, autoResume });
+  live.current = { here, me, geo, replay, drawing, zoom, walk, resumable, autoResume };
 
   const say = useCallback((text: string, tone: Toast['tone'] = 'info') => setToast({ id: Date.now(), text, tone }), []);
   useEffect(appReady, []);
@@ -291,8 +314,12 @@ export function App() {
     setTok(null);
     setMe(null);
     setDrawing(false);
+    stopRecording();
+    setInBackground(false);
     clearTrip();
     setResumable(null);
+    setAutoResume(null);
+    holdBack.current = false;
     held.current = [];
     lastSent.current = null;
     setPanel(null);
@@ -377,10 +404,12 @@ export function App() {
         }
       } else if (subs.current.length) s.emit('subscribe', { keys: subs.current });
       connectedBefore = true;
-      // The server forgets drawing with the old connection: turn it back on, and send what it missed
-      // (the location effect then sends where you are, as soon as `connected` is set).
-      if (live.current.drawing) s.emit('draw', { on: true });
-      if (sendHeld(s) > 1 && live.current.drawing) say('Back online. Drawing the path you took while offline.', 'ok');
+      // A new connection: turn drawing back on for the trip, and send what the server missed (the
+      // location effect then sends where you are, as soon as `connected` is set).
+      if (live.current.drawing) s.emit('draw', { on: true, trip: trip.current });
+      void sendHeld(s).then((sent) => {
+        if (sent > 1 && live.current.drawing && Date.now() - drainedAt.current > 60_000) say('Back online. Drawing the path you took while offline.', 'ok');
+      });
     });
     s.on('disconnect', (reason) => {
       setConnected(false);
@@ -422,10 +451,22 @@ export function App() {
     };
   }, [token, config]);
 
-  /** Saves the trip in progress on this device, so it can carry on after a reload (see trip.ts). */
+  /**
+   * Saves the trip in progress on this device, so it can carry on after a reload (see trip.ts). Not
+   * drawing: the trip that can be carried on, with what it has still to send.
+   */
+  const persistTimer = useRef(0);
   const persistTrip = useCallback(() => {
-    const { me, drawing, walk } = live.current;
+    clearTimeout(persistTimer.current);
+    persistTimer.current = 0;
+    const { me, drawing, walk, resumable, autoResume } = live.current;
+    const waiting = resumable ?? autoResume;
     if (drawing && me) saveTrip({ user: me.username, at: Date.now(), trip: trip.current, walk, held: held.current, last: lastSent.current, trail: trail.current });
+    else if (waiting) saveTrip({ ...waiting, held: held.current, last: lastSent.current });
+  }, []);
+  /** persistTrip within a second (fixes can come back by the hundred). */
+  const persistSoon = useCallback(() => {
+    if (!persistTimer.current) persistTimer.current = window.setTimeout(persistTrip, 1000);
   }, []);
 
   // Report our position to the server. While drawing is on, it colors the trail from the last one.
@@ -438,9 +479,10 @@ export function App() {
         const keep = () => {
           if (!fix.trip || fix.trip !== trip.current) return;
           held.current = holdFix(held.current, fix, lastSent.current?.t ?? 0);
-          persistTrip();
+          persistSoon();
         };
-        if (!s?.connected) {
+        // (While held-back fixes are being sent, a new one waits its turn after them.)
+        if (!s?.connected || (!late && sendingHeld.current)) {
           keep();
           return resolve(null);
         }
@@ -454,18 +496,17 @@ export function App() {
             }
             if (r.ok && fix.trip && fix.trip === trip.current && fix.t > (lastSent.current?.t ?? 0)) {
               lastSent.current = fix;
-              held.current = held.current.filter((h) => h.t > fix.t);
-              persistTrip();
+              let sent = 0;
+              while (sent < held.current.length && held.current[sent].t <= fix.t) sent++;
+              if (sent) held.current = held.current.slice(sent);
+              persistSoon();
             }
-            // (Where you were a while ago is not news: only what it drew is.)
-            if (late) {
-              if (r.ok && r.drawn) countDrawn(r.drawn, false);
-              return resolve(r);
-            }
+            // (Where you were a while ago is not news: only what it drew is, counted by sendHeld.)
+            if (late) return resolve(r);
             if (r.ok) {
               setHere((prev) => (prev && prev.x === r.x && prev.y === r.y ? prev : { x: r.x, y: r.y }));
               setHereError('');
-              if (r.drawn) countDrawn(r.drawn, true);
+              if (r.drawn) countDrawn([r.drawn], true);
             } else {
               setHere(null);
               setHereError(r.reason);
@@ -476,40 +517,79 @@ export function App() {
       }),
     [],
   );
-  /** Adds what a fix drew to this trip, and says so when it closed a loop. */
-  const countDrawn = (drawn: DrawnStep, now: boolean) => {
-    const { painted, meters, loops = 0, filled = 0, filling = 0, bigLoops = filling ? 1 : 0 } = drawn;
-    if (live.current.drawing) setTrail(extendTrail(trail.current, drawn));
-    // (Big loops count once they are filled in: see 'loopFilled'.)
-    const smallLoops = filled ? Math.max(0, loops - bigLoops) : 0;
+  /** Adds what fixes drew to this trip, and says so when they closed a loop (`now`: just walked, not sent late). */
+  const countDrawn = (steps: DrawnStep[], now: boolean) => {
+    if (!steps.length) return;
+    let path = trail.current;
+    let painted = 0, meters = 0, smallLoops = 0, loops = 0, filled = 0, filling = 0;
+    for (const d of steps) {
+      if (live.current.drawing) path = extendTrail(path, d);
+      const { loops: l = 0, filled: f = 0, filling: g = 0, bigLoops = g ? 1 : 0 } = d;
+      painted += d.painted;
+      meters += d.meters;
+      // (Big loops count once they are filled in: see 'loopFilled'.)
+      if (f) smallLoops += Math.max(0, l - bigLoops);
+      loops += l;
+      filled += f;
+      filling += g;
+    }
+    if (path !== trail.current) setTrail(path);
     if (painted || meters) setWalk((w) => ({ painted: w.painted + painted, meters: w.meters + meters, loops: w.loops + smallLoops }));
-    if (now) setNote(drawn.note ?? '');
+    if (now) setNote(steps[steps.length - 1].note ?? '');
     if (filling) say(`Big loop closed! Filling in about ${plural(filling, 'pixel')}…`, 'ok');
     else if (filled) say(`Loop closed! ${plural(filled, 'pixel')} filled in.`, 'ok');
     else if (loops) say('Loop closed. Everything inside was already your team’s.');
   };
   const sendLocation = useCallback(
     (g: GeoState) =>
-      g.status !== 'ok'
+      g.status !== 'ok' || g.stale || holdBack.current
         ? Promise.resolve(null)
         : sendFix({ lat: g.lat, lng: g.lng, accuracy: g.accuracy, simulated: g.simulated, t: Date.now(), trip: live.current.drawing ? trip.current : 0 }, false),
     [],
   );
   /**
-   * Sends the fixes held back while offline, from the last one the server had: what was walked
-   * meanwhile is drawn. (If you stopped drawing meanwhile, drawing is on just for them.) How many.
+   * Sends the fixes held back (while offline, or recorded by the app in the background), in order,
+   * from the last one the server had: what was walked meanwhile is drawn. (If you stopped drawing
+   * meanwhile, drawing is on just for them.) A lot at a time, each drawn before the next goes; a fix
+   * that doesn't get an answer is held again, for the next time. How many it sent.
    */
-  const sendHeld = (s: Socket) => {
-    const drawingNow = live.current.drawing;
-    const late = lateFixes(held.current, lastSent.current, Date.now(), drawingNow);
-    held.current = [];
-    if (!late.length) return 0;
-    if (!drawingNow) s.emit('draw', { on: true });
-    for (const f of late) void sendFix(f, true);
-    if (!drawingNow) s.emit('draw', { on: false });
-    return late.length;
+  const sendingHeld = useRef(false);
+  const sendHeld = async (s: Socket): Promise<number> => {
+    if (sendingHeld.current || holdBack.current) return 0;
+    sendingHeld.current = true;
+    let sent = 0;
+    try {
+      for (let first = true; s.connected && !holdBack.current; first = false) {
+        const drawingNow = live.current.drawing;
+        // (Each lot starts with the last fix the server had, so the line goes on from it.)
+        const late = lateFixes(held.current, lastSent.current, Date.now(), drawingNow);
+        if (!late.length || (!first && late.length === 1 && late[0] === lastSent.current)) break;
+        const lot = late.slice(0, HELD_BATCH);
+        const upTo = lot[lot.length - 1].t;
+        held.current = held.current.filter((h) => h.t > upTo);
+        persistSoon();
+        if (!drawingNow) s.emit('draw', { on: true });
+        const answers = await Promise.all(lot.map((f) => sendFix(f, true)));
+        if (!drawingNow && !live.current.drawing) s.emit('draw', { on: false });
+        countDrawn(answers.flatMap((r) => (r?.ok && r.drawn ? [r.drawn] : [])), false);
+        sent += lot.length;
+        if (answers.includes(null)) break;
+      }
+    } finally {
+      sendingHeld.current = false;
+    }
+    return sent;
   };
-  const geoKey = geo.status === 'ok' ? `${geo.lat},${geo.lng},${geo.accuracy},${geo.simulated}` : geo.status;
+  /** Sends what is held back, then where you are now (held back meanwhile). */
+  const catchUp = () => {
+    const s = socket.current;
+    if (!s?.connected) return;
+    void sendHeld(s).then(() => {
+      const g = live.current.geo;
+      if (g.status === 'ok') void sendLocation(g);
+    });
+  };
+  const geoKey = geo.status === 'ok' ? `${geo.lat},${geo.lng},${geo.accuracy},${geo.simulated},${!!geo.stale}` : geo.status;
   useEffect(() => {
     if (geo.status !== 'ok') {
       setHere(null);
@@ -601,22 +681,26 @@ export function App() {
     if (drawing && follow && geo.status === 'ok' && !replay && !tour) cm.current?.follow(geo.lng, geo.lat);
   }, [drawing, follow, geoKey, !!replay, tour]);
 
-  // Keep the screen on while drawing: phones stop sending your location once it goes dark.
-  useEffect(() => (drawing ? keepScreenOn() : undefined), [drawing]);
+  // Keep the screen on while drawing: phones stop sending your location once it goes dark. (Not while
+  // the app records the trip in the background: it goes on drawing with the screen locked.)
+  useEffect(() => (drawing && !inBackground ? keepScreenOn() : undefined), [drawing, inBackground]);
 
-  // Phones stop running a page that is in the background (another app, or the screen locked), so
-  // drawing pauses there. Coming back, say so, and how long it was away.
+  // Phones stop running a page that is in the background (another app, or the screen locked), so on
+  // the website drawing pauses there: coming back, say so, and how long it was away. The app records
+  // the walk meanwhile, and draws it in when the page is back.
   useEffect(() => {
     if (!drawing) return;
     let hiddenAt = 0;
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') {
         hiddenAt = Date.now();
+        if (inBackground) holdBack.current = true;
         persistTrip(); // the phone may close the page while it is away
       } else if (hiddenAt) {
         const seconds = Math.round((Date.now() - hiddenAt) / 1000);
         hiddenAt = 0;
-        if (seconds >= 3) setPaused({ id: Date.now(), seconds });
+        if (inBackground) void takeBackground();
+        else if (seconds >= 3) setPaused({ id: Date.now(), seconds });
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
@@ -630,7 +714,23 @@ export function App() {
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('beforeunload', onLeave);
     };
-  }, [drawing]);
+  }, [drawing, inBackground]);
+  /** Back from the background, in the app: what it recorded meanwhile is drawn in, before anything newer. */
+  const takeBackground = async () => {
+    const r = await takeRecorded();
+    // (Gone again meanwhile: it goes on holding back.)
+    holdBack.current = document.visibilityState === 'hidden';
+    if (r && r.trip === trip.current && live.current.drawing) {
+      held.current = holdFixes(held.current, r.fixes, lastSent.current?.t ?? 0);
+      persistTrip();
+      if (r.fixes.length > 2) {
+        drainedAt.current = Date.now();
+        say(BACKGROUND_WALK, 'ok');
+      }
+      if (r.stopped) stopDrawing(stoppedText(r.stopped));
+    }
+    catchUp();
+  };
   useEffect(() => {
     if (!paused) return;
     const t = setTimeout(() => setPaused(null), 15_000);
@@ -642,12 +742,66 @@ export function App() {
   useEffect(() => {
     if (drawing) persistTrip();
   }, [drawing, walk]);
+  // On opening: a trip that was being drawn when the page went away. Too long ago to carry on, what it
+  // held back is still sent, and then it's done with. In the app, what it recorded meanwhile joins it
+  // first; if it is still recording (iOS closed only the page), the trip carries on by itself.
+  useEffect(() => {
+    if (!canDrawInBackground) {
+      if (savedTrip && !resumable) clearTrip();
+      return;
+    }
+    void takeRecorded().then((r) => {
+      const saved = savedTrip;
+      if (saved && r?.trip === saved.trip) {
+        held.current = holdFixes(held.current, r.fixes, lastSent.current?.t ?? 0);
+        const at = Math.max(saved.at, r.fixes[r.fixes.length - 1]?.t ?? 0);
+        const going = { ...saved, at, held: held.current, last: lastSent.current };
+        if (r.recording) {
+          saveTrip(going);
+          setAutoResume(going); // (it stays held back till then: see below)
+        } else {
+          holdBack.current = false;
+          if (Date.now() - at <= RESUME_MAX_MS) {
+            saveTrip(going);
+            setResumable(going);
+          } else clearTrip();
+          if (r.stopped) say(stoppedText(r.stopped));
+        }
+        if (r.fixes.length > 2) {
+          drainedAt.current = Date.now();
+          if (!r.stopped) say(BACKGROUND_WALK, 'ok');
+        }
+      } else {
+        // (Recording, or recorded, with no trip here to go with it.)
+        if (r?.trip) stopRecording();
+        holdBack.current = false;
+        if (saved && Date.now() - saved.at <= RESUME_MAX_MS) setResumable(saved);
+        else if (saved) clearTrip();
+      }
+      catchUp();
+    });
+  }, []);
+  // The trip the app went on recording carries on, once the server is there.
+  useEffect(() => {
+    if (!autoResume || !connected || !me) return;
+    setAutoResume(null);
+    holdBack.current = false;
+    if (autoResume.user !== me.username) {
+      stopRecording();
+      clearTrip();
+      return catchUp();
+    }
+    // (If it can't carry on just now, the card offers it.)
+    setResumable(autoResume);
+    startDrawing(autoResume, true);
+  }, [autoResume, connected, me?.username]);
   // A trip cut off by a reload can be carried on for a while, then the offer goes.
   useEffect(() => {
     if (!resumable) return;
     const t = setTimeout(() => {
       setResumable(null);
       clearTrip();
+      stopRecording();
     }, Math.max(0, resumable.at + RESUME_MAX_MS - Date.now()));
     return () => clearTimeout(t);
   }, [resumable]);
@@ -656,12 +810,13 @@ export function App() {
     if (me && resumable && resumable.user !== me.username) {
       setResumable(null);
       clearTrip();
+      stopRecording();
     }
   }, [me?.username]);
 
-  /** Starts drawing: a new trip, or (`resume`) carrying on one a reload cut off. */
-  const startDrawing = (resume?: SavedTrip) => {
-    askForCompass(); // iPhones ask first, and only from a tap
+  /** Starts drawing: a new trip, or (`resume`) carrying on one a reload cut off (`auto`: not from a tap). */
+  const startDrawing = (resume?: SavedTrip, auto = false) => {
+    if (!auto) askForCompass(); // iPhones ask first, and only from a tap
     if (!token) return setJoin('create');
     const s = socket.current;
     if (!s?.connected) return say('Reconnecting… try again in a moment.', 'error');
@@ -674,40 +829,51 @@ export function App() {
     setTrail(resume?.trail ?? []);
     setResumable(null);
     setDrawing(true);
+    live.current.drawing = true; // (for what runs before the next render)
     // (Carrying on, what was held back and drawn in on opening the page counts too.)
     setWalk((w) => (resume ? { painted: resume.walk.painted + w.painted, meters: resume.walk.meters + w.meters, loops: resume.walk.loops + w.loops } : NO_WALK));
     setPaused(null);
     setNote('');
     setFollow(true);
-    s.timeout(10_000).emit('draw', { on: true }, (err: Error | null, r: DrawStatus) => {
+    s.timeout(10_000).emit('draw', { on: true, trip: trip.current }, (err: Error | null, r: DrawStatus) => {
       if (err || !r.ok) {
         setDrawing(false);
+        live.current.drawing = false;
         if (resume) setResumable(resume);
         return say(err ? 'No answer from the server. Try again.' : r.ok ? '' : r.error, 'error');
       }
+      if (!live.current.drawing) return; // (stopped meanwhile)
+      // In the app, drawing goes on while it's in the background (the phone locked, say).
+      const id = trip.current;
+      void startRecording(id).then((ok) => live.current.drawing && trip.current === id && setInBackground(ok));
       // Carry on from where the trip got to (drawing in anything held back), then start the trail
       // where you are now (pixels under you turn your color straight away).
-      if (resume) sendHeld(s);
+      if (resume) catchUp();
       const g = live.current.geo;
       if (g.status === 'ok') {
-        void sendLocation(g);
+        if (!resume) void sendLocation(g);
         const m = cm.current;
         if (m && live.current.zoom < LIVE_MIN_ZOOM + 2) m.flyTo(g.lng, g.lat);
       }
     });
   };
-  const stopDrawing = () => {
+  /** Stops drawing (`message`: why, when it wasn't you). */
+  const stopDrawing = (message?: string) => {
     setDrawing(false);
+    live.current.drawing = false; // (what is held back is then sent with drawing on just for it)
     setNote('');
     setPaused(null);
+    stopRecording();
+    setInBackground(false);
     clearTrip();
     setTrail([]);
     socket.current?.emit('draw', { on: false });
     say(
-      walk.painted || walk.meters
-        ? `Stopped drawing. This trip: ${plural(walk.painted, 'pixel')} · ${formatDistance(walk.meters)}${walk.loops ? ` · ${plural(walk.loops, 'loop')}` : ''}.`
-        : 'Stopped drawing.',
-      'ok',
+      message ??
+        (walk.painted || walk.meters
+          ? `Stopped drawing. This trip: ${plural(walk.painted, 'pixel')} · ${formatDistance(walk.meters)}${walk.loops ? ` · ${plural(walk.loops, 'loop')}` : ''}.`
+          : 'Stopped drawing.'),
+      message ? 'info' : 'ok',
     );
   };
 
@@ -1198,6 +1364,7 @@ export function App() {
                   onClick={() => {
                     setResumable(null);
                     clearTrip();
+                    stopRecording();
                   }}
                   aria-label="Dismiss"
                 >
@@ -1219,10 +1386,16 @@ export function App() {
                 </div>
               ) : (
                 <div className="keep-open" role="note">
-                  <IconAlert />
-                  <span>
-                    <b>Keep Colorland open</b> with the screen on. Drawing pauses if you switch apps or lock your phone.
-                  </span>
+                  {inBackground ? <IconWalk /> : <IconAlert />}
+                  {inBackground ? (
+                    <span>
+                      <b>Put your phone away</b> if you like: Colorland keeps drawing with the screen locked, until you tap Stop.
+                    </span>
+                  ) : (
+                    <span>
+                      <b>Keep Colorland open</b> with the screen on. Drawing pauses if you switch apps or lock your phone.
+                    </span>
+                  )}
                 </div>
               ))}
             <div className={`draw-bar${drawing ? ' on' : ''}`}>
@@ -1256,7 +1429,7 @@ export function App() {
                 )}
               </div>
               {drawing ? (
-                <button className="draw-btn stop" onClick={stopDrawing}>
+                <button className="draw-btn stop" onClick={() => stopDrawing()}>
                   <IconStop />
                   Stop
                 </button>

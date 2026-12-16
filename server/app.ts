@@ -204,6 +204,17 @@ const LOOP_REACH = 2;
  * 2,500 km: older ones are forgotten.
  */
 const LOOP_PATH_MAX = 200_000;
+/**
+ * The stretch of trail being drawn, for getting back near it (GPS that doesn't quite meet up): every
+ * pixel walked, in order (with repeats), and when each was last walked on (its position in the walk,
+ * counted from the stretch's start, `walkStart` being how many of the oldest have been forgotten).
+ */
+interface Stretch {
+  walk: Cell[];
+  walkStart: number;
+  lastWalked: Map<number, number>;
+}
+const newStretch = (): Stretch => ({ walk: [], walkStart: 0, lastWalked: new Map() });
 /** Loops with up to this many pixels inside are filled in at once; bigger ones in the background. */
 const FILL_NOW = 20_000;
 /** Pixels filled per turn in the background (a few hundredths of a second, so the game stays quick). */
@@ -278,6 +289,13 @@ export function createApp(opts: AppOptions) {
   const places = new Places(store, opts.placeProvider ?? null, L, opts.placeWaitMs, opts.shapeProvider ?? null);
   const drawAccuracy = opts.drawAccuracyMeters ?? 40;
   const clock = opts.now ?? Date.now;
+  /**
+   * The trip each player is drawing (by player id), with its stretch of trail, kept across connections
+   * for as long as fixes can come late: a phone coming back from the background (the iPhone app
+   * records the walk meanwhile) or out of a dead zone reconnects, and getting back near the trail
+   * should still close a loop then (see 'draw').
+   */
+  const trips = new Map<number, { trip: number; stretch: Stretch; at: number }>();
 
   // ---- achievements and levels (see shared/levels.ts) ----
   /** Counts a stretch of drawing toward the player's achievements. */
@@ -1549,42 +1567,51 @@ export function createApp(opts: AppOptions) {
     /** Drawing is on for this device; `trail` is the last point drawn from (null: a new stretch starts). */
     let drawing = false;
     let trail: PlayerLocation | null = null;
-
-    /**
-     * The current stretch of trail, for getting back near it (GPS that doesn't quite meet up): every
-     * pixel walked, in order (with repeats), and when each was last walked on (its position in the
-     * walk, counted from the stretch's start).
-     */
-    let walk: Cell[] = [];
-    /** How many of the oldest pixels walked have been forgotten (very long stretches only). */
-    let walkStart = 0;
-    let lastWalked = new Map<number, number>();
+    /** The stretch of trail being drawn (the trip's, kept in `trips`, while drawing a trip). */
+    let stretch = newStretch();
     const keyOf = (c: Cell) => c.x * n + c.y;
     const restartTrail = () => {
-      walk = [];
-      walkStart = 0;
-      lastWalked = new Map();
+      stretch.walk = [];
+      stretch.walkStart = 0;
+      stretch.lastWalked = new Map();
     };
     const tread = (c: Cell) => {
-      if (walk.length >= LOOP_PATH_MAX) {
+      const s = stretch;
+      if (s.walk.length >= LOOP_PATH_MAX) {
         const drop = LOOP_PATH_MAX / 2;
-        walk = walk.slice(drop);
-        walkStart += drop;
-        lastWalked = new Map();
-        walk.forEach((p, k) => lastWalked.set(keyOf(p), walkStart + k));
+        s.walk = s.walk.slice(drop);
+        s.walkStart += drop;
+        s.lastWalked = new Map();
+        s.walk.forEach((p, k) => s.lastWalked.set(keyOf(p), s.walkStart + k));
       }
-      lastWalked.set(keyOf(c), walkStart + walk.length);
-      walk.push(c);
+      s.lastWalked.set(keyOf(c), s.walkStart + s.walk.length);
+      s.walk.push(c);
     };
     /** Takes back the last pixels trodden (only ones that were new to the trail). */
     const untread = (count: number) => {
-      for (let k = 0; k < count; k++) lastWalked.delete(keyOf(walk.pop()!));
+      for (let k = 0; k < count; k++) stretch.lastWalked.delete(keyOf(stretch.walk.pop()!));
     };
 
-    socket.on('draw', guard('draw', { ok: false, error: SERVER_ERROR } as DrawStatus, (msg: { on?: unknown }, ack) => {
+    // Drawing on or off. A page drawing a trip says which (`trip`, its own id for it): turned on again
+    // for the same trip, on this connection or a later one, the trip goes on where it got to.
+    socket.on('draw', guard('draw', { ok: false, error: SERVER_ERROR } as DrawStatus, (msg: { on?: unknown; trip?: unknown }, ack) => {
       drawing = msg?.on === true;
       trail = null;
-      restartTrail();
+      const trip = typeof msg?.trip === 'number' && Number.isFinite(msg.trip) && msg.trip > 0 ? msg.trip : 0;
+      const kept = trips.get(player.id);
+      const now = clock();
+      if (drawing && trip && kept?.trip === trip && now - kept.at <= LATE_FIX_MAX_MS) {
+        stretch = kept.stretch;
+        kept.at = now;
+      } else {
+        // (Off: the trip is over. On without a trip: drawing in fixes from one that is.)
+        if (kept && (kept.stretch === stretch || (drawing && trip))) trips.delete(player.id);
+        stretch = newStretch();
+        if (drawing && trip) {
+          for (const [id, t] of trips) if (now - t.at > LATE_FIX_MAX_MS) trips.delete(id);
+          trips.set(player.id, { trip, stretch, at: now });
+        }
+      }
       if (typeof ack === 'function') ack({ ok: true, drawing });
     }));
 
@@ -1645,10 +1672,10 @@ export function createApp(opts: AppOptions) {
      * older part of this trip's trail closes one too.
      */
     const stepOnto = (c: Cell, view: TeamView, out: Loops) => {
-      const last = walk[walk.length - 1];
+      const last = stretch.walk[stretch.walk.length - 1];
       if (last && last.x === c.x && last.y === c.y) return;
       if (!isCellInt(c.x) || !isCellInt(c.y)) return;
-      const now = walkStart + walk.length;
+      const now = stretch.walkStart + stretch.walk.length;
       const known = view.isTeam(c.x, c.y);
       tread(c);
       if (known) return; // already the team's: nothing new can be surrounded
@@ -1661,7 +1688,7 @@ export function createApp(opts: AppOptions) {
         for (let dx = -LOOP_REACH; dx <= LOOP_REACH; dx++) {
           if (Math.max(Math.abs(dx), Math.abs(dy)) < 2) continue; // touching: handled above
           const p = { x: c.x + dx, y: c.y + dy };
-          const k = lastWalked.get(keyOf(p));
+          const k = stretch.lastWalked.get(keyOf(p));
           if (k === undefined || now - k <= 4 || !view.isTeam(p.x, p.y)) continue;
           const d = dx * dx + dy * dy;
           if (d < toDist || (d === toDist && k < toAt)) [to, toAt, toDist] = [p, k, d];
@@ -1696,6 +1723,8 @@ export function createApp(opts: AppOptions) {
         return { painted: 0, meters: 0, note: `Waiting for a more precise location to draw (now ±${Math.round(accuracy)} m).` };
       }
       const prev = trail;
+      const kept = trips.get(player.id);
+      if (kept?.stretch === stretch) kept.at = clock();
       let walked = [here.cell];
       let meters = 0;
       let restart = !prev;

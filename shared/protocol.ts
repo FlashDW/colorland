@@ -200,14 +200,19 @@ export interface LocationPayload {
   accuracy: number;
   simulated?: boolean;
   /**
-   * How long ago (ms) the device took this fix, for fixes held back while the connection was down
-   * and sent once it is back (up to LATE_FIX_MAX_MS late). Missing: just now.
+   * How long ago (ms) the device took this fix, for fixes sent late: held back while the connection
+   * was down, or recorded by the iPhone app while it was in the background (up to LATE_FIX_MAX_MS
+   * late). Missing: just now.
    */
   age?: number;
 }
 
-/** Fixes held back while offline are still drawn when they arrive up to this late. */
-export const LATE_FIX_MAX_MS = 30 * 60_000;
+/**
+ * Fixes sent late (held back while offline, or recorded with the phone locked) are still drawn when
+ * they arrive up to this late: a day, for a walk with the phone locked and the app opened the next
+ * morning.
+ */
+export const LATE_FIX_MAX_MS = 24 * 60 * 60_000;
 
 /** What one location update drew, while drawing is on. */
 export interface DrawnStep {

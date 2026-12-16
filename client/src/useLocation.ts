@@ -4,7 +4,18 @@ import { isApp } from './native';
 
 export type GeoState =
   | { status: 'idle' | 'locating' | 'denied' | 'unavailable' }
-  | { status: 'ok'; lat: number; lng: number; accuracy: number; simulated: boolean };
+  | {
+      status: 'ok';
+      lat: number;
+      lng: number;
+      accuracy: number;
+      simulated: boolean;
+      /**
+       * In the app: where you were when Colorland went to the background, and no fix has come since.
+       * Still shown, but no longer where you are, so it isn't sent as that.
+       */
+      stale?: boolean;
+    };
 
 type Fix = { lat: number; lng: number; accuracy: number };
 /** Why no fix came: location not allowed (or turned off), too slow (it keeps trying), or none to be had. */
@@ -72,13 +83,15 @@ const appTrouble = (e: unknown): Trouble => {
   if (/GLOC-0010$/.test(code)) return 'timeout';
   return 'unavailable';
 };
-const plugin = () => import('@capacitor/geolocation').then((m) => m.Geolocation);
+// (The module, not the plugin: a Capacitor plugin answers to any method, `then` too, so a promise
+// that resolves to one never settles.)
+const plugin = () => import('@capacitor/geolocation');
 
 const app: Source = {
   available: () => true,
   watch(onFix, onTrouble, o) {
     let stopped = false;
-    const id = plugin().then((g) =>
+    const id = plugin().then(({ Geolocation: g }) =>
       g.watchPosition(o, (p, err) => {
         if (stopped) return;
         if (p) onFix(fixOf(p.coords));
@@ -87,22 +100,23 @@ const app: Source = {
     );
     id.catch((e) => !stopped && onTrouble(appTrouble(e)));
     return () => {
+      if (stopped) return;
       stopped = true;
       Promise.all([plugin(), id])
-        .then(([g, watchId]) => g.clearWatch({ id: watchId }))
+        .then(([{ Geolocation: g }, watchId]) => g.clearWatch({ id: watchId }))
         .catch(() => {});
     };
   },
   once: (o) =>
     plugin()
-      .then((g) => g.getCurrentPosition(o))
+      .then(({ Geolocation: g }) => g.getCurrentPosition(o))
       .then((p) => fixOf(p.coords), appTrouble),
   // Location is allowed in the phone's Settings: coming back to the app, look again.
   onAllowed(cb) {
     const look = () => {
       if (document.visibilityState !== 'visible') return;
       plugin()
-        .then((g) => g.checkPermissions())
+        .then(({ Geolocation: g }) => g.checkPermissions())
         .then((p) => p.location === 'granted' && cb(), () => {});
     };
     document.addEventListener('visibilitychange', look);
@@ -123,9 +137,28 @@ export function useLocation(
   const [real, setReal] = useState<GeoState>({ status: 'idle' });
   const [watchRun, setWatchRun] = useState(0);
   const stopWatch = useRef<(() => void) | null>(null);
+  // In the app, the watch stops while Colorland is in the background, where the page is paused and
+  // can't take fixes anyway, and starts again on coming back. (A walk with the screen locked is drawn
+  // from what the app's own recorder took meanwhile: see backgroundTrip.ts.)
+  const [inView, setInView] = useState(() => !isApp || document.visibilityState !== 'hidden');
+  useEffect(() => {
+    if (!isApp) return;
+    const look = () => {
+      const shown = document.visibilityState !== 'hidden';
+      if (!shown) {
+        // Now, before the page is paused.
+        stopWatch.current?.();
+        stopWatch.current = null;
+        setReal((s) => (s.status === 'ok' ? { ...s, stale: true } : s));
+      }
+      setInView(shown);
+    };
+    document.addEventListener('visibilitychange', look);
+    return () => document.removeEventListener('visibilitychange', look);
+  }, []);
 
   useEffect(() => {
-    if (!enabled || simulated) return;
+    if (!enabled || simulated || !inView) return;
     if (!source.available()) {
       setReal({ status: 'unavailable' });
       return;
@@ -147,7 +180,7 @@ export function useLocation(
       stop();
       if (stopWatch.current === stop) stopWatch.current = null;
     };
-  }, [enabled, simulated === null, watchRun]);
+  }, [enabled, simulated === null, watchRun, inView]);
 
   // Once location is allowed again (in the browser's or the phone's settings), start again without
   // waiting for a tap. (Only on a change, so a refusal is never asked about again unprompted.)
@@ -194,7 +227,7 @@ export function useLocation(
  * real moves, and clearly more precise fixes, go through.
  */
 function isJitter(prev: GeoState, next: { lat: number; lng: number; accuracy: number }) {
-  if (prev.status !== 'ok' || prev.simulated) return false;
+  if (prev.status !== 'ok' || prev.simulated || prev.stale) return false;
   if (next.accuracy < prev.accuracy * 0.7) return false;
   const moved = haversine(prev.lat, prev.lng, next.lat, next.lng);
   return moved < Math.max(10, 0.75 * Math.min(prev.accuracy, next.accuracy));

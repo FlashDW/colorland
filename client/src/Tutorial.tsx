@@ -5,6 +5,7 @@ import type { CanvasMap, Pad } from './canvasMap';
 import { IconAlert, IconReplay, IconWalk } from './icons';
 import { demoScene, type DemoScene } from './tutorialDemo';
 import { buzz } from './native';
+import { canDrawInBackground } from './backgroundTrip';
 
 /**
  * How to play, shown right after making an account (and again from your profile). The game's own
@@ -409,9 +410,15 @@ function StepContent({
               <span className="tour-li-icon" aria-hidden>
                 <IconAlert />
               </span>
-              <span>
-                <b>Keep Colorland open</b> with the screen on. Drawing pauses if you switch apps or lock your phone.
-              </span>
+              {canDrawInBackground ? (
+                <span>
+                  <b>Put your phone away</b> while you walk: Colorland keeps drawing with the screen locked, until you tap Stop.
+                </span>
+              ) : (
+                <span>
+                  <b>Keep Colorland open</b> with the screen on. Drawing pauses if you switch apps or lock your phone.
+                </span>
+              )}
             </li>
             <li>
               <span className="tour-li-icon" aria-hidden>
