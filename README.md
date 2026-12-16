@@ -31,9 +31,12 @@ needs permission, asked the first time you press Start drawing or the target but
 
 **In the iPhone app, put your phone away:** drawing carries on with the screen locked or while you
 use other apps, until you press Stop. The app keeps taking your location in the background meanwhile
-(the iPhone shows that it does) and keeps the places you pass; opening Colorland again draws them in,
-joined up as you walked them, loops included. It stops by itself after an hour without moving or 10
-hours in the background, and says so when you're back. (If it can't draw in the background, it keeps
+(the iPhone shows that it does) and sends it to the server as you go, about every 10 seconds, so your
+trail is drawn live, loops included, and other players see it as it happens. Without signal it keeps
+the places you pass and sends them once it can, or when you open Colorland again, joined up as you
+walked them. Back in the app, the bar counts what was drawn meanwhile and a message sums it up. It
+stops by itself after an hour without moving or 10 hours in the background, and says so when you're
+back. (If it can't draw in the background, it keeps
 the screen on and asks you to keep it open, as the website does.) **On the website, keep Colorland
 open while you draw:** phones pause web pages that are in the background or behind a locked screen,
 so drawing pauses too, and the screen stays on while you draw. A notice above the bar says so the
@@ -344,11 +347,19 @@ or over HTTPS, so deploy behind TLS for phones. Settings are listed in `.env.exa
   the last one the connection had draws nothing (`client/src/trip.ts`). The trip in progress is also
   saved on the device, so it can be resumed after a reload. In the iPhone app, a recorder
   (`ios/App/App/BackgroundTripPlugin.swift`, used from `client/src/backgroundTrip.ts`) takes the
-  fixes while the app is in the background and drawing is on, and the page sends them the same way
-  when it is back. `draw` carries the trip's id (`trip`), so a trip turned on again on a later
-  connection goes on with the same trail, and a loop closes across the gap. Simulated locations and Wi-Fi-grade precision (`RELAXED_ACCURACY_M`, 5 km) are allowed only in
+  fixes while the app is in the background and drawing is on, and sends them itself as it goes
+  (`POST /api/trip` with the player's login: `{ trip, fixes }`, each fix with its `age`, every 10
+  seconds or so, 250 at a time, from the last one the server has, retrying with backoff), so the
+  walk is drawn live. The answer says what each fix drew, which the recorder keeps for the page to
+  count when it is back, with the fixes it couldn't send, which the page sends the same way as
+  held ones. Going into the background, the page hands the recorder what it hadn't sent. `draw`
+  carries the trip's id (`trip`), so a trip turned on again on a later connection goes on with the
+  same trail, and a loop closes across the gap. A trip's trail is shared by the page's connections
+  and the recorder's uploads: the line goes on from its last point whichever sent it, and a fix
+  taken before that point (sent twice, by both) draws nothing. Uploads for a trip the player has
+  moved on from since (another device started a new one) are refused (409). Simulated locations and Wi-Fi-grade precision (`RELAXED_ACCURACY_M`, 5 km) are allowed only in
   development or, with `--local-tools`, for a browser on the host computer that is not coming through
-  a tunnel or proxy; simulated locations also for the accounts in `LOCATION_TESTERS`. Locations are kept in memory per connection and never sent to other players;
+  a tunnel or proxy; simulated locations also for the accounts in `LOCATION_TESTERS`. Locations are kept in memory per connection (and a trip's last point for up to a day, so it can carry on) and never sent to other players;
   changes go out per 256×256 chunk, only to chunks someone is looking at (`runs`: runs of cells of
   one team, `shared/runs.ts`), with their team only, never who drew them.
 - **Accounts**: passwords are hashed with scrypt; each device gets its own session token, stored

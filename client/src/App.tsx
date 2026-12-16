@@ -37,8 +37,23 @@ import { LeaderboardPanel, ProfilePanel, TeamScore, type BoardState } from './Pa
 import { useLocation, type GeoState } from './useLocation';
 import { askForCompass, useHeading } from './useHeading';
 import { LocationHelp } from './LocationHelp';
-import { clearTrip, extendTrail, holdFix, holdFixes, lateFixes, loadTrip, RESUME_MAX_MS, saveTrip, stoppedText, type Fix, type SavedTrip, type Walk } from './trip';
-import { canDrawInBackground, startRecording, stopRecording, takeRecorded } from './backgroundTrip';
+import {
+  addSteps,
+  afterRecorded,
+  clearTrip,
+  extendTrail,
+  holdFix,
+  lateFixes,
+  loadTrip,
+  RESUME_MAX_MS,
+  saveTrip,
+  stoppedText,
+  type Fix,
+  type Recorded,
+  type SavedTrip,
+  type Walk,
+} from './trip';
+import { canDrawInBackground, handOver, startRecording, stopRecording, takeRecorded } from './backgroundTrip';
 import { APP_VERSION, appReady, buzz, isApp, keepScreenOn, SERVER } from './native';
 import { startupMark } from './startupLog';
 
@@ -129,6 +144,10 @@ function leaderFill(scores: Record<Team, number> | undefined): string {
   return top > 0 && leaders.length === 1 ? TEAM_FILL[leaders[0]] : '';
 }
 const plural = (n: number, word: string) => `${n.toLocaleString()} ${word}${n === 1 ? '' : 's'}`;
+/** What the app drew while it was in the background (`more`: and the rest of the walk is being drawn in now). */
+const lockedWalkText = (w: Walk, more: boolean) =>
+  `While Colorland was in the background: ${plural(w.painted, 'pixel')} · ${formatDistance(w.meters)}${w.loops ? ` · ${plural(w.loops, 'loop')}` : ''}.` +
+  (more ? ' Drawing in the rest of your walk.' : '');
 /** "40 seconds", "3 minutes", "1 hour 5 minutes" */
 function awayText(seconds: number) {
   if (seconds < 60) return plural(seconds, 'second');
@@ -517,25 +536,26 @@ export function App() {
       }),
     [],
   );
-  /** Adds what fixes drew to this trip, and says so when they closed a loop (`now`: just walked, not sent late). */
-  const countDrawn = (steps: DrawnStep[], now: boolean) => {
+  /**
+   * Adds what fixes drew to this trip, and says so when they closed a loop (`now`: just walked, not
+   * sent late; `quiet`: not saying so, as what the app drew in the background is summed up instead).
+   */
+  const countDrawn = (steps: DrawnStep[], now: boolean, quiet = false) => {
     if (!steps.length) return;
-    let path = trail.current;
-    let painted = 0, meters = 0, smallLoops = 0, loops = 0, filled = 0, filling = 0;
-    for (const d of steps) {
-      if (live.current.drawing) path = extendTrail(path, d);
-      const { loops: l = 0, filled: f = 0, filling: g = 0, bigLoops = g ? 1 : 0 } = d;
-      painted += d.painted;
-      meters += d.meters;
-      // (Big loops count once they are filled in: see 'loopFilled'.)
-      if (f) smallLoops += Math.max(0, l - bigLoops);
-      loops += l;
-      filled += f;
-      filling += g;
+    if (live.current.drawing) {
+      const path = steps.reduce(extendTrail, trail.current);
+      if (path !== trail.current) setTrail(path);
     }
-    if (path !== trail.current) setTrail(path);
-    if (painted || meters) setWalk((w) => ({ painted: w.painted + painted, meters: w.meters + meters, loops: w.loops + smallLoops }));
+    const add = addSteps(NO_WALK, steps);
+    if (add.painted || add.meters) setWalk((w) => addSteps(w, steps));
     if (now) setNote(steps[steps.length - 1].note ?? '');
+    if (quiet) return;
+    let loops = 0, filled = 0, filling = 0;
+    for (const d of steps) {
+      loops += d.loops ?? 0;
+      filled += d.filled ?? 0;
+      filling += d.filling ?? 0;
+    }
     if (filling) say(`Big loop closed! Filling in about ${plural(filling, 'pixel')}…`, 'ok');
     else if (filled) say(`Loop closed! ${plural(filled, 'pixel')} filled in.`, 'ok');
     else if (loops) say('Loop closed. Everything inside was already your team’s.');
@@ -694,7 +714,11 @@ export function App() {
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') {
         hiddenAt = Date.now();
-        if (inBackground) holdBack.current = true;
+        if (inBackground) {
+          // The app sends the walk from here on, starting with what the server hasn't had yet.
+          holdBack.current = true;
+          handOver(trip.current, held.current, lastSent.current);
+        }
         persistTrip(); // the phone may close the page while it is away
       } else if (hiddenAt) {
         const seconds = Math.round((Date.now() - hiddenAt) / 1000);
@@ -715,21 +739,30 @@ export function App() {
       window.removeEventListener('beforeunload', onLeave);
     };
   }, [drawing, inBackground]);
-  /** Back from the background, in the app: what it recorded meanwhile is drawn in, before anything newer. */
+  /**
+   * Back from the background, in the app: what it drew meanwhile counts toward the trip, and what it
+   * recorded and couldn't send is drawn in now, before anything newer.
+   */
   const takeBackground = async () => {
     const r = await takeRecorded();
     // (Gone again meanwhile: it goes on holding back.)
     holdBack.current = document.visibilityState === 'hidden';
     if (r && r.trip === trip.current && live.current.drawing) {
-      held.current = holdFixes(held.current, r.fixes, lastSent.current?.t ?? 0);
+      ({ held: held.current, last: lastSent.current } = afterRecorded(held.current, lastSent.current, r));
+      countDrawn(r.drawn, false, true);
       persistTrip();
-      if (r.fixes.length > 2) {
-        drainedAt.current = Date.now();
-        say(BACKGROUND_WALK, 'ok');
-      }
+      sayRecorded(r);
       if (r.stopped) stopDrawing(stoppedText(r.stopped));
     }
     catchUp();
+  };
+  /** Says what the app drew in the background, and whether the rest of the walk is being drawn in now. */
+  const sayRecorded = (r: Recorded) => {
+    const more = r.fixes.length > 2;
+    if (more || r.drawn.length) drainedAt.current = Date.now();
+    const w = addSteps(NO_WALK, r.drawn);
+    if (w.painted || w.meters) say(lockedWalkText(w, more), 'ok');
+    else if (more) say(BACKGROUND_WALK, 'ok');
   };
   useEffect(() => {
     if (!paused) return;
@@ -753,9 +786,17 @@ export function App() {
     void takeRecorded().then((r) => {
       const saved = savedTrip;
       if (saved && r?.trip === saved.trip) {
-        held.current = holdFixes(held.current, r.fixes, lastSent.current?.t ?? 0);
-        const at = Math.max(saved.at, r.fixes[r.fixes.length - 1]?.t ?? 0);
-        const going = { ...saved, at, held: held.current, last: lastSent.current };
+        ({ held: held.current, last: lastSent.current } = afterRecorded(held.current, lastSent.current, r));
+        const at = Math.max(saved.at, r.fixes[r.fixes.length - 1]?.t ?? 0, r.sent?.t ?? 0);
+        // (What the app drew meanwhile counts toward the trip, and its trail.)
+        const going = {
+          ...saved,
+          at,
+          held: held.current,
+          last: lastSent.current,
+          walk: addSteps(saved.walk, r.drawn),
+          trail: r.drawn.reduce(extendTrail, saved.trail),
+        };
         if (r.recording) {
           saveTrip(going);
           setAutoResume(going); // (it stays held back till then: see below)
@@ -767,10 +808,8 @@ export function App() {
           } else clearTrip();
           if (r.stopped) say(stoppedText(r.stopped));
         }
-        if (r.fixes.length > 2) {
-          drainedAt.current = Date.now();
-          if (!r.stopped) say(BACKGROUND_WALK, 'ok');
-        }
+        if (!r.stopped) sayRecorded(r);
+        else if (r.fixes.length > 2 || r.drawn.length) drainedAt.current = Date.now();
       } else {
         // (Recording, or recorded, with no trip here to go with it.)
         if (r?.trip) stopRecording();
@@ -845,7 +884,7 @@ export function App() {
       if (!live.current.drawing) return; // (stopped meanwhile)
       // In the app, drawing goes on while it's in the background (the phone locked, say).
       const id = trip.current;
-      void startRecording(id).then((ok) => live.current.drawing && trip.current === id && setInBackground(ok));
+      void startRecording(id, token).then((ok) => live.current.drawing && trip.current === id && setInBackground(ok));
       // Carry on from where the trip got to (drawing in anything held back), then start the trail
       // where you are now (pixels under you turn your color straight away).
       if (resume) catchUp();

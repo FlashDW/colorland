@@ -20,8 +20,11 @@ import {
   TEAMS,
   TEAM_CODE,
   TEAM_COLORS,
+  TRIP_UPLOAD_MAX,
+  TRIP_UPLOAD_PATH,
   teamOfCode,
   type ChunkRuns,
+  type DrawnStep,
   type DrawStatus,
   type EditTuple,
   type FillEvent,
@@ -657,10 +660,24 @@ test('going out and back the same way fills nothing; a loop closed near the trai
   await setDrawing(s, false);
 });
 
+// ---- trips: drawing across connections, and the walk the iPhone app sends while the phone is locked ----
+/** A precise fix in the middle of a cell, as the iPhone app sends it: taken `age` ms ago. */
+const fixIn = (c: Cell, age = 0) => ({ ...spot(c), accuracy: 5, age });
+/** The iPhone app sending fixes for a trip, as the player `token` (to `base`: the main test server by default). */
+async function upload(token: string | undefined, body: object, base = url) {
+  const r = await fetch(`${base}${TRIP_UPLOAD_PATH}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    body: JSON.stringify(body),
+  });
+  return { status: r.status, body: (await r.json()) as any, retryAfter: r.headers.get('retry-after') };
+}
+const total = (steps: DrawnStep[], k: 'painted' | 'meters' | 'loops' | 'filled') => steps.reduce((t, d) => t + (d[k] ?? 0), 0);
+const drawTrip = (s: Socket, trip: number) => s.emitWithAck('draw', { on: true, trip }) as Promise<DrawStatus>;
+
 test('a trip goes on across connections: back near its trail after reconnecting still closes a loop', async () => {
   // (The iPhone app reconnects each time it comes back from the background, as a page does after a dead zone.)
   const { body } = await register('pocket');
-  const drawTrip = (s: Socket, trip: number) => s.emitWithAck('draw', { on: true, trip }) as Promise<DrawStatus>;
   /** Out east along a line on one connection; back on another, round a square to the north of it, ending a pixel short of it. */
   const outAndBack = async (p: Cell, trips: [number, number]) => {
     const out = await joinGame(body.token);
@@ -687,6 +704,160 @@ test('a trip goes on across connections: back near its trail after reconnecting 
   };
   assert.deepEqual(await outAndBack(at(300, 20), [77, 77]), [1, 4], 'the same trip: its trail is still there to get back near');
   assert.deepEqual(await outAndBack(at(320, 20), [78, 79]), [0, 0], 'a new trip: a new trail');
+});
+
+test('the iPhone app sends the walk it records with the phone locked as it goes: drawn at once, on the trip\'s trail', async () => {
+  const { body } = await register('sleepwalker');
+  const p = at(340, 20);
+  // The page draws a trip; then the phone is locked, the page is paused and its connection goes.
+  const page = await joinGame(body.token);
+  assert.ok((await goTo(page, p)).ok);
+  assert.deepEqual(await drawTrip(page, 91), { ok: true, drawing: true });
+  const before = await walk(page, row(p, 4));
+  page.disconnect();
+  // Somebody watching that part of the map sees the walk as the app sends it.
+  const watcher = await connected(connect(url, { transports: ['websocket'], forceNew: true }));
+  watcher.emit('subscribe', { keys: [`${p.x >> 8}:${p.y >> 8}`] });
+  await new Promise((r) => setTimeout(r, 50));
+  const seen = new Promise<ChunkRuns>((res) => watcher.on('runs', res));
+  const sent = await upload(body.token, { trip: 91, fixes: row({ x: p.x + 4, y: p.y }, 4).map((c) => fixIn(c)) });
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  const drawn: DrawnStep[] = sent.body.drawn;
+  assert.equal(sent.body.ok, true);
+  // On from where the page got to: a line from its last point, no new stretch.
+  assert.equal(drawn.length, 4);
+  assert.deepEqual(drawn[0].path, [p.x + 3, p.y, p.x + 4, p.y]);
+  assert.ok(drawn.every((d) => d.painted === 1 && d.meters > 12 && !d.restart), JSON.stringify(drawn));
+  const live = await seen;
+  assert.deepEqual([live.cx, live.cy], [p.x >> 8, p.y >> 8]);
+  assert.equal(live.runs[2], TEAM_CODE[body.team as keyof typeof TEAM_CODE]);
+  assert.equal(drawnIn(p.x, p.y - 1, p.x + 7, p.y + 1).length, 8);
+  // Back in the page, on a new connection: the trip goes on from the phone's last point.
+  const back = await joinGame(body.token);
+  assert.deepEqual(await drawTrip(back, 91), { ok: true, drawing: true });
+  const next = await step(back, { x: p.x + 8, y: p.y });
+  assert.deepEqual(next.path, [p.x + 7, p.y, p.x + 8, p.y]);
+  assert.equal(next.restart, undefined);
+  assert.equal(drawnIn(p.x, p.y - 1, p.x + 8, p.y + 1).length, 9, 'one line, nothing across');
+  // Eight steps of a pixel (12.5 m, said as 13), counted once each, whichever device sent them.
+  assert.equal(before.meters + total(drawn, 'meters') + next.meters, 8 * 13);
+  assert.equal((await me(body.token)).progress!.distance, 8 * 13);
+});
+
+test('a walk sent twice, by the phone and by the page, or an upload sent again, is drawn and counted once', async () => {
+  let clock = Date.now();
+  const twin = createApp({ ...baseOpts, dbPath: join(dir, 'twice.db'), now: () => clock });
+  const base = `http://localhost:${await twin.listen()}`;
+  try {
+    const { token } = await (
+      await fetch(`${base}/api/register`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username: 'twice', password: 'secret123' }),
+      })
+    ).json();
+    const T = clock;
+    /** A fix in cell p + i, taken at T + `taken` (the clock is at T + `now`). */
+    const fix = (i: number, taken: number, now: number) => fixIn({ x: p.x + i, y: p.y }, now - taken);
+    const p = at(0, 30);
+    const page = await connected(connect(base, { auth: { token }, transports: ['websocket'], forceNew: true }));
+    assert.ok((await goTo(page, p)).ok);
+    assert.deepEqual(await drawTrip(page, 7), { ok: true, drawing: true });
+    const steps: DrawnStep[] = [];
+    for (const i of [0, 1, 2]) {
+      clock = T + 1000 * (i + 1);
+      steps.push(await step(page, { x: p.x + i, y: p.y }));
+    }
+    // The phone was locked as the page sent p + 2 (at T + 3 s): the app sends what it recorded from
+    // a little before that. Only what comes after the page's last point is drawn.
+    clock = T + 6000;
+    const fixes = [fix(1, 2000, 6000), fix(2, 3000, 6000), fix(3, 4000, 6000), fix(4, 5000, 6000)];
+    const first = await upload(token, { trip: 7, fixes }, base);
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    assert.equal(total(first.body.drawn, 'painted'), 2);
+    assert.ok(first.body.drawn.every((d: DrawnStep) => !d.restart));
+    steps.push(...first.body.drawn);
+    // Its answer got lost, and the app sends it again a second later (each fix a second older).
+    clock = T + 7000;
+    const again = await upload(token, { trip: 7, fixes: fixes.map((f) => ({ ...f, age: f.age + 1000 })) }, base);
+    assert.equal(again.status, 200);
+    assert.deepEqual([total(again.body.drawn, 'painted'), total(again.body.drawn, 'meters')], [0, 0]);
+    steps.push(...again.body.drawn);
+    // The page is back (on a new connection) and sends what it held from before the phone was
+    // locked, then where it is now: the old fix was drawn already, the new one goes on from the phone's.
+    clock = T + 9000;
+    const back = await connected(connect(base, { auth: { token }, transports: ['websocket'], forceNew: true }));
+    assert.deepEqual(await drawTrip(back, 7), { ok: true, drawing: true });
+    const old = await goTo(back, { x: p.x + 2, y: p.y }, { accuracy: 5, age: 6000 });
+    assert.ok(old.ok && old.drawn === undefined, JSON.stringify(old));
+    const now = await step(back, { x: p.x + 5, y: p.y });
+    assert.deepEqual(now.path, [p.x + 4, p.y, p.x + 5, p.y]);
+    steps.push(now);
+    // p to p + 5 in a line, once: 6 pixels and 5 steps of a pixel (12.5 m, said as 13).
+    assert.equal(twin.store.chunk(p.x - 5, p.y - 5, p.x + 10, p.y + 5).length, 6);
+    assert.equal(total(steps, 'painted'), 6);
+    assert.equal(total(steps, 'meters'), 5 * 13);
+    const mine = (await (await fetch(`${base}/api/me`, { headers: { authorization: `Bearer ${token}` } })).json()) as PlayerStats;
+    assert.equal(mine.progress!.distance, 5 * 13);
+  } finally {
+    await twin.close();
+  }
+});
+
+test('going out on the page and round and back with the phone locked closes a loop', async () => {
+  const { body } = await register('roundabout');
+  const p = at(380, 20);
+  const page = await joinGame(body.token);
+  assert.ok((await goTo(page, p)).ok);
+  assert.deepEqual(await drawTrip(page, 95), { ok: true, drawing: true });
+  await walk(page, row(p, 6));
+  page.disconnect();
+  // Up and back round a square north of the line, ending a pixel short of it.
+  const round = [
+    ...lineCells({ x: p.x + 5, y: p.y - 1 }, { x: p.x + 5, y: p.y - 3 }),
+    ...lineCells({ x: p.x + 4, y: p.y - 3 }, { x: p.x + 2, y: p.y - 3 }),
+    { x: p.x + 2, y: p.y - 2 },
+  ];
+  const sent = await upload(body.token, { trip: 95, fixes: round.map((c) => fixIn(c)) });
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  assert.deepEqual([total(sent.body.drawn, 'loops'), total(sent.body.drawn, 'filled')], [1, 4]);
+  for (const c of [at(383, 18), at(384, 18), at(383, 19), at(384, 19)]) assert.equal((await pixelAt(c))?.team, body.team);
+});
+
+test('trip uploads: a login is needed, the trip and fixes are checked, a trip moved on from is over, and they are throttled', async () => {
+  const { body } = await register('uploader');
+  const p = at(400, 20);
+  assert.equal((await upload(undefined, { trip: 1, fixes: [fixIn(p)] })).status, 401);
+  assert.equal((await upload('nope', { trip: 1, fixes: [fixIn(p)] })).status, 401);
+  for (const bad of [{ fixes: [fixIn(p)] }, { trip: 0, fixes: [] }, { trip: 'x', fixes: [] }, { trip: 1 }, { trip: 1, fixes: {} }]) {
+    assert.deepEqual(await upload(body.token, bad), { status: 400, body: { ok: false, error: 'Bad upload.' }, retryAfter: null }, JSON.stringify(bad));
+  }
+  // As many fixes as an upload may have (more than other requests' size limit) are fine; one more isn't.
+  const many = Array.from({ length: TRIP_UPLOAD_MAX }, () => fixIn(p));
+  const full = await upload(body.token, { trip: 1, fixes: many });
+  assert.equal(full.status, 200, JSON.stringify(full.body));
+  assert.equal(full.body.drawn.length, TRIP_UPLOAD_MAX);
+  assert.equal(total(full.body.drawn, 'painted'), 1);
+  assert.equal((await upload(body.token, { trip: 1, fixes: [...many, fixIn(p)] })).status, 400);
+  // Bad fixes are skipped, the rest drawn.
+  const mixed = await upload(body.token, { trip: 1, fixes: [{ lat: 'x' }, null, fixIn({ x: p.x + 1, y: p.y })] });
+  assert.equal(mixed.status, 200);
+  assert.deepEqual(mixed.body.drawn.map((d: DrawnStep) => d.painted), [1]);
+  // The player started another trip since (on the page): the app's is over, and isn't drawn.
+  const page = await joinGame(body.token);
+  assert.ok((await goTo(page, { x: p.x + 1, y: p.y })).ok);
+  assert.deepEqual(await drawTrip(page, 2), { ok: true, drawing: true });
+  const over = await upload(body.token, { trip: 1, fixes: [fixIn({ x: p.x + 2, y: p.y })] });
+  assert.deepEqual([over.status, over.body], [409, { ok: false, error: 'That trip is over.' }]);
+  assert.equal(app.store.pixel(p.x + 2, p.y), undefined);
+  // That trip's own uploads go on.
+  assert.equal((await upload(body.token, { trip: 2, fixes: [fixIn({ x: p.x + 2, y: p.y })] })).status, 200);
+  assert.equal((await pixelAt({ x: p.x + 2, y: p.y }))?.team, body.team);
+  // An upload every few seconds is usual; a flood is turned away for a while.
+  let status = 200, retryAfter: string | null = null;
+  for (let i = 0; i < 130 && status === 200; i++) ({ status, retryAfter } = await upload(body.token, { trip: 2, fixes: [] }));
+  assert.equal(status, 429);
+  assert.ok(Number(retryAfter) > 0 && Number(retryAfter) <= 60, `Retry-After: ${retryAfter}`);
 });
 
 test('loops of any size fill in: big ones in the background, while the game carries on', async () => {

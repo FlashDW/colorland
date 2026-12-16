@@ -1,4 +1,4 @@
-import { LATE_FIX_MAX_MS } from '../../shared/protocol';
+import { LATE_FIX_MAX_MS, type DrawnStep } from '../../shared/protocol';
 
 /**
  * Keeping a trip going through dead zones and reloads.
@@ -13,7 +13,8 @@ import { LATE_FIX_MAX_MS } from '../../shared/protocol';
  * goes, so after a reload it can carry on (see loadTrip), with whatever was held back.
  *
  * The iPhone app also records the walk while it is in the background (the phone locked), where the
- * page stops: those fixes are held here too once the page is back (backgroundTrip.ts).
+ * page stops, and sends it to the server itself as it goes: what it couldn't send is held here too
+ * once the page is back, and what it drew counts toward the trip (backgroundTrip.ts).
  */
 
 /** A location fix taken while drawing: `t` is when (by this device's clock), `trip` which trip it was on. */
@@ -28,6 +29,21 @@ export interface Fix {
 
 /** What you have drawn since pressing Start drawing. */
 export type Walk = { painted: number; meters: number; loops: number };
+
+/**
+ * A walk with what these steps drew added: pixels, metres, and loops that took something. (Big ones,
+ * filled in the background, count once they are done: see 'loopFilled'.)
+ */
+export function addSteps(w: Walk, steps: DrawnStep[]): Walk {
+  let { painted, meters, loops } = w;
+  for (const d of steps) {
+    const { loops: l = 0, filled: f = 0, filling: g = 0, bigLoops = g ? 1 : 0 } = d;
+    painted += d.painted;
+    meters += d.meters;
+    if (f) loops += Math.max(0, l - bigLoops);
+  }
+  return { painted, meters, loops };
+}
 
 /**
  * At most this many fixes are held, the newest (hours of walking: the app's recording keeps one every
@@ -139,26 +155,67 @@ export interface Recorded {
    * too many fixes waiting, or location was turned off for the app.
    */
   stopped?: StopReason;
-  /** The fixes, in the order they were taken (as fixes held for that trip). */
+  /** The fixes it hasn't sent the server, in the order they were taken (as fixes held for that trip). */
   fixes: Fix[];
+  /** What the fixes it did send drew, in order. */
+  drawn: DrawnStep[];
+  /** The last fix of the trip the server has (sent by the app, or by the page before it went away). */
+  sent: Fix | null;
 }
 
 const REASONS: StopReason[] = ['still', 'time', 'full', 'denied'];
 
-/** The app's answer, checked: fixes with anything missing or out of range are left out. */
+/** A fix from the app ({ lat, lng, accuracy, t }), if it is a whole one. */
+function appFix(raw: unknown, trip: number): Fix | null {
+  const { lat, lng, accuracy, t } = (raw ?? {}) as Record<string, unknown>;
+  if (!isNum(lat) || !isNum(lng) || !isNum(accuracy) || !isNum(t)) return null;
+  if (Math.abs(lat) > 90 || Math.abs(lng) > 180 || accuracy < 0 || t <= 0) return null;
+  return { lat, lng, accuracy, simulated: false, t, trip };
+}
+
+/** A step the server drew (as the app kept it), if it is a whole one: only what the page uses of it. */
+function drawnStep(raw: unknown): DrawnStep | null {
+  const d = (raw ?? {}) as Record<string, unknown>;
+  if (!isNum(d.painted) || !isNum(d.meters)) return null;
+  const step: DrawnStep = { painted: d.painted, meters: d.meters };
+  for (const k of ['loops', 'filled', 'filling', 'bigLoops'] as const) {
+    const v = d[k];
+    if (isNum(v)) step[k] = v;
+  }
+  if (Array.isArray(d.path) && d.path.length % 2 === 0 && d.path.every(isNum)) step.path = d.path;
+  if (d.restart === true) step.restart = true;
+  return step;
+}
+
+/** The app's answer, checked: fixes and steps with anything missing or out of range are left out. */
 export function parseRecorded(raw: unknown): Recorded {
   const r = (raw ?? {}) as Record<string, unknown>;
   const trip = isNum(r.trip) && r.trip > 0 ? r.trip : 0;
   const fixes: Fix[] = [];
-  for (const f of Array.isArray(r.fixes) ? (r.fixes as Record<string, unknown>[]) : []) {
-    const { lat, lng, accuracy, t } = f ?? {};
-    if (!isNum(lat) || !isNum(lng) || !isNum(accuracy) || !isNum(t)) continue;
-    if (Math.abs(lat) > 90 || Math.abs(lng) > 180 || accuracy < 0 || t <= 0) continue;
-    fixes.push({ lat, lng, accuracy, simulated: false, t, trip });
+  for (const f of Array.isArray(r.fixes) ? r.fixes : []) {
+    const fix = appFix(f, trip);
+    if (fix) fixes.push(fix);
   }
   fixes.sort((a, b) => a.t - b.t);
+  const drawn: DrawnStep[] = [];
+  for (const d of Array.isArray(r.drawn) ? r.drawn : []) {
+    const step = drawnStep(d);
+    if (step) drawn.push(step);
+  }
   const stopped = REASONS.find((s) => s === r.stopped);
-  return { trip, recording: r.recording === true, ...(stopped && { stopped }), fixes };
+  return { trip, recording: r.recording === true, ...(stopped && { stopped }), fixes, drawn, sent: appFix(r.sent, trip) };
+}
+
+/**
+ * Taking what the app recorded: the fixes held (and the last one the server had) once it says what
+ * the server has had since (they were sent from the app), with the fixes it couldn't send.
+ */
+export function afterRecorded(held: Fix[], last: Fix | null, r: Recorded): { held: Fix[]; last: Fix | null } {
+  if (r.sent && r.sent.t > (last?.t ?? 0)) {
+    last = r.sent;
+    held = held.filter((f) => f.t > r.sent!.t);
+  }
+  return { held: holdFixes(held, r.fixes, last?.t ?? 0), last };
 }
 
 /** What to tell the player when recording stopped by itself. */

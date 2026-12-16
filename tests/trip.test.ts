@@ -1,6 +1,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { HELD_MAX, TRAIL_MAX, extendTrail, holdFix, holdFixes, lateFixes, parseRecorded, parseTrip, stoppedText, type Fix, type SavedTrip } from '../client/src/trip.js';
+import {
+  HELD_MAX,
+  TRAIL_MAX,
+  addSteps,
+  afterRecorded,
+  extendTrail,
+  holdFix,
+  holdFixes,
+  lateFixes,
+  parseRecorded,
+  parseTrip,
+  stoppedText,
+  type Fix,
+  type SavedTrip,
+} from '../client/src/trip.js';
 import { LATE_FIX_MAX_MS } from '../shared/protocol.js';
 
 const fix = (t: number, trip = 7): Fix => ({ lat: 41.39 + t / 1e9, lng: 2.16, accuracy: 6, simulated: false, t, trip });
@@ -55,12 +69,65 @@ test("the app's recording is read back as fixes for its trip, leaving out anythi
       { lat: 41.38, lng: 2.16, accuracy: 9.5, simulated: false, t: 2000, trip: 1_765_000_000_000 },
       { lat: 41.39, lng: 2.17, accuracy: 6, simulated: false, t: 3000, trip: 1_765_000_000_000 },
     ],
+    drawn: [],
+    sent: null,
   });
   // Stopped by itself, and why; an unknown reason or nothing at all reads as nothing.
-  assert.deepEqual(parseRecorded({ trip: 5, recording: false, stopped: 'still', fixes: [] }), { trip: 5, recording: false, stopped: 'still', fixes: [] });
-  assert.deepEqual(parseRecorded({ trip: 5, stopped: 'bored' }), { trip: 5, recording: false, fixes: [] });
-  assert.deepEqual(parseRecorded(null), { trip: 0, recording: false, fixes: [] });
+  const none = { fixes: [], drawn: [], sent: null };
+  assert.deepEqual(parseRecorded({ trip: 5, recording: false, stopped: 'still', fixes: [] }), { trip: 5, recording: false, stopped: 'still', ...none });
+  assert.deepEqual(parseRecorded({ trip: 5, stopped: 'bored' }), { trip: 5, recording: false, ...none });
+  assert.deepEqual(parseRecorded(null), { trip: 0, recording: false, ...none });
   for (const reason of ['still', 'time', 'full', 'denied'] as const) assert.match(stoppedText(reason), /^Drawing stopped/);
+});
+
+test('what the app sent the server itself comes back: what it drew, and the last fix the server has', () => {
+  const r = parseRecorded({
+    trip: 7,
+    recording: true,
+    fixes: [{ lat: 41.39, lng: 2.17, accuracy: 6, t: 9000 }],
+    drawn: [
+      { painted: 1, meters: 13, path: [10, 20, 11, 20] },
+      { painted: 5, meters: 13, loops: 1, filled: 4, path: [11, 20, 12, 20] },
+      { painted: 0, meters: 0, path: [12, 20], restart: true, note: 'not needed' },
+      { painted: 'x', meters: 1 },
+      { painted: 1, meters: 2, path: [1, 2, 3] },
+      null,
+    ],
+    sent: { lat: 41.38, lng: 2.16, accuracy: 5, t: 8000 },
+  });
+  assert.deepEqual(r.drawn, [
+    { painted: 1, meters: 13, path: [10, 20, 11, 20] },
+    { painted: 5, meters: 13, loops: 1, filled: 4, path: [11, 20, 12, 20] },
+    { painted: 0, meters: 0, path: [12, 20], restart: true },
+    { painted: 1, meters: 2 },
+  ]);
+  assert.deepEqual(r.sent, { lat: 41.38, lng: 2.16, accuracy: 5, simulated: false, t: 8000, trip: 7 });
+  assert.equal(parseRecorded({ trip: 7, sent: { lat: 41, lng: 2 } }).sent, null);
+  // Counted toward the trip: pixels, metres, and loops that took something.
+  assert.deepEqual(addSteps({ painted: 10, meters: 100, loops: 1 }, r.drawn), { painted: 17, meters: 128, loops: 2 });
+  // A big loop (filled in the background) counts once it is done, not here.
+  assert.deepEqual(addSteps({ painted: 0, meters: 0, loops: 0 }, [{ painted: 3, meters: 13, loops: 1, filled: 0, filling: 30_000, bigLoops: 1 }]), {
+    painted: 3,
+    meters: 13,
+    loops: 0,
+  });
+});
+
+test('taking what the app recorded: the server goes on from the last fix the app sent, then what it held', () => {
+  const held = [fix(1000), fix(2000), fix(3000)];
+  const taken = (sent: Fix | null, fixes: Fix[]) =>
+    afterRecorded(held, fix(500), { trip: 7, recording: true, fixes, drawn: [], sent });
+  // The app sent up to 4 s (what the page held included): what's left is what it couldn't send.
+  const after = taken(fix(4000), [fix(5000), fix(6000)]);
+  assert.deepEqual([after.last?.t, after.held.map((f) => f.t)], [4000, [5000, 6000]]);
+  // It sent up to 2 s: the page's own from after that go too, in order.
+  const some = taken(fix(2000), [fix(2500), fix(3500)]);
+  assert.deepEqual([some.last?.t, some.held.map((f) => f.t)], [2000, [2500, 3000, 3500]]);
+  // It sent nothing (no signal all along): everything is held, from the page's last.
+  const none = taken(null, [fix(4000)]);
+  assert.deepEqual([none.last?.t, none.held.map((f) => f.t)], [500, [1000, 2000, 3000, 4000]]);
+  // What it says the server has is older than what the page sent: the page's stands.
+  assert.equal(afterRecorded(held, fix(2500), { trip: 7, recording: true, fixes: [], drawn: [], sent: fix(2000) }).last?.t, 2500);
 });
 
 test('back online, the held fixes are sent after the last one the server had, leaving out ones too old', () => {

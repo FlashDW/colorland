@@ -33,6 +33,8 @@ import {
   PERIODS,
   PERIOD_MS,
   TEAM_CODE,
+  TRIP_UPLOAD_MAX,
+  TRIP_UPLOAD_PATH,
   noTeams,
   type AreaMap,
   type AreaScope,
@@ -54,6 +56,7 @@ import {
   type ServerConfig,
   type SignInReply,
   type Team,
+  type TripUploadReply,
 } from '../shared/protocol.js';
 import { runsOf, spansOf } from '../shared/runs.js';
 import { holesAt, inSpans, spanIndex, type SpanIndex } from './enclose.js';
@@ -215,6 +218,17 @@ interface Stretch {
   lastWalked: Map<number, number>;
 }
 const newStretch = (): Stretch => ({ walk: [], walkStart: 0, lastWalked: new Map() });
+/**
+ * A trip being drawn, kept across connections (see `trips`): its stretch, its last point (whichever
+ * device sent it: a page's connection, or the iPhone app while the phone is locked) and when it last
+ * drew.
+ */
+interface KeptTrip {
+  trip: number;
+  stretch: Stretch;
+  last: PlayerLocation | null;
+  at: number;
+}
 /** Loops with up to this many pixels inside are filled in at once; bigger ones in the background. */
 const FILL_NOW = 20_000;
 /** Pixels filled per turn in the background (a few hundredths of a second, so the game stays quick). */
@@ -295,7 +309,7 @@ export function createApp(opts: AppOptions) {
    * records the walk meanwhile) or out of a dead zone reconnects, and getting back near the trail
    * should still close a loop then (see 'draw').
    */
-  const trips = new Map<number, { trip: number; stretch: Stretch; at: number }>();
+  const trips = new Map<number, KeptTrip>();
 
   // ---- achievements and levels (see shared/levels.ts) ----
   /** Counts a stretch of drawing toward the player's achievements. */
@@ -414,7 +428,9 @@ export function createApp(opts: AppOptions) {
     }
     next();
   });
-  app.use(express.json({ limit: '16kb' }));
+  // (The iPhone app's trip uploads are bigger: see TRIP_UPLOAD_PATH.)
+  const smallJson = express.json({ limit: '16kb' });
+  app.use((req, res, next) => (req.path === TRIP_UPLOAD_PATH ? next() : smallJson(req, res, next)));
   const http = createServer(app);
   const io = new Server(http, { cors: { origin: true } });
 
@@ -1532,43 +1548,29 @@ export function createApp(opts: AppOptions) {
     };
   const SERVER_ERROR = 'Something went wrong on the server. Try again.';
 
-  io.on('connection', (socket: Socket) => {
-    socket.emit('leaderboard', worldBoard());
-
-    socket.on('subscribe', guard('subscribe', undefined, (msg: { keys?: unknown }) => {
-      const keys = msg?.keys;
-      if (!Array.isArray(keys)) return;
-      const wanted = new Set(
-        keys
-          .slice(0, 400)
-          .filter((k): k is string => typeof k === 'string' && /^\d+:\d+$/.test(k))
-          .map((k) => `c:${k}`),
-      );
-      for (const room of socket.rooms) {
-        if (room.startsWith('c:') && !wanted.has(room)) socket.leave(room);
-      }
-      socket.join([...wanted]);
-    }));
-
-    const player = socket.data.player as Player | null;
-    if (!player) {
-      // Visitors get live pixels and boards (above); drawing needs an account.
-      const signUp = 'Sign up or log in to draw.';
-      socket.on('draw', (_msg: unknown, ack?: (r: DrawStatus) => void) => typeof ack === 'function' && ack({ ok: false, error: signUp }));
-      socket.on('location', (_loc: unknown, ack?: (s: LocationStatus) => void) => typeof ack === 'function' && ack({ ok: false, reason: signUp }));
-      return;
-    }
-    socket.join(`p:${player.id}`);
-    socket.emit('me', { ...ownStats(player.id), account: accountOf(player.id) });
-    const perks = socket.data.perks as ReturnType<typeof perksFor>;
-
+  /**
+   * Drawing for one of a player's devices: where it last was, whether drawing is on, and the trail
+   * it is drawing. Each live connection has one, and so does the iPhone app sending a walk itself
+   * while the phone is locked (see TRIP_UPLOAD_PATH). While drawing a trip, the trail is the trip's,
+   * kept in `trips` and shared by all of them: the line goes on from the trip's last point whichever
+   * device sends the next fix, and a fix taken before that point isn't drawn again.
+   */
+  const drawerFor = (player: Player, perks: ReturnType<typeof perksFor>) => {
     /** Where this device last was (never sent to other players). */
     let location: PlayerLocation | null = null;
-    /** Drawing is on for this device; `trail` is the last point drawn from (null: a new stretch starts). */
+    /**
+     * Drawing is on for this device; `trail` is the last point drawn from (null: a new stretch starts),
+     * when it isn't drawing a trip (a trip's is the trip's: see tripOf).
+     */
     let drawing = false;
     let trail: PlayerLocation | null = null;
     /** The stretch of trail being drawn (the trip's, kept in `trips`, while drawing a trip). */
     let stretch = newStretch();
+    /** The trip this device is drawing, if it is drawing one (and it hasn't been taken over since). */
+    const tripOf = () => {
+      const kept = trips.get(player.id);
+      return kept?.stretch === stretch ? kept : null;
+    };
     const keyOf = (c: Cell) => c.x * n + c.y;
     const restartTrail = () => {
       stretch.walk = [];
@@ -1594,7 +1596,7 @@ export function createApp(opts: AppOptions) {
 
     // Drawing on or off. A page drawing a trip says which (`trip`, its own id for it): turned on again
     // for the same trip, on this connection or a later one, the trip goes on where it got to.
-    socket.on('draw', guard('draw', { ok: false, error: SERVER_ERROR } as DrawStatus, (msg: { on?: unknown; trip?: unknown }, ack) => {
+    const draw = (msg: { on?: unknown; trip?: unknown }): DrawStatus => {
       drawing = msg?.on === true;
       trail = null;
       const trip = typeof msg?.trip === 'number' && Number.isFinite(msg.trip) && msg.trip > 0 ? msg.trip : 0;
@@ -1609,11 +1611,11 @@ export function createApp(opts: AppOptions) {
         stretch = newStretch();
         if (drawing && trip) {
           for (const [id, t] of trips) if (now - t.at > LATE_FIX_MAX_MS) trips.delete(id);
-          trips.set(player.id, { trip, stretch, at: now });
+          trips.set(player.id, { trip, stretch, last: null, at: now });
         }
       }
-      if (typeof ack === 'function') ack({ ok: true, drawing });
-    }));
+      return { ok: true, drawing };
+    };
 
     /**
      * Which cells are the player's team's during one move: the map, the pixels this move has
@@ -1722,9 +1724,10 @@ export function createApp(opts: AppOptions) {
       if (!here.simulated && accuracy > perks.drawAccuracy) {
         return { painted: 0, meters: 0, note: `Waiting for a more precise location to draw (now ±${Math.round(accuracy)} m).` };
       }
-      const prev = trail;
-      const kept = trips.get(player.id);
-      if (kept?.stretch === stretch) kept.at = clock();
+      // (Drawing a trip, the line goes on from the trip's last point, whichever device sent it.)
+      const kept = tripOf();
+      if (kept) kept.at = clock();
+      const prev = kept ? kept.last : trail;
       let walked = [here.cell];
       let meters = 0;
       let restart = !prev;
@@ -1740,7 +1743,8 @@ export function createApp(opts: AppOptions) {
           restart = true;
         }
       }
-      trail = here;
+      if (kept) kept.last = here;
+      else trail = here;
       const loops: Loops = { inside: [], later: [], links: [], count: 0, shapes: [] };
       const view = teamView(player.team);
       for (const c of walked) stepOnto(c, view, loops);
@@ -1778,29 +1782,32 @@ export function createApp(opts: AppOptions) {
       };
     };
 
-    socket.on('location', guard('location', { ok: false, reason: SERVER_ERROR } as LocationStatus, (loc: LocationPayload, ack) => {
-      const reply = (s: LocationStatus) => typeof ack === 'function' && ack(s);
+    const locate = (loc: LocationPayload): LocationStatus => {
       const lat = Number(loc?.lat);
       const lng = Number(loc?.lng);
       const accuracy = Number(loc?.accuracy);
       if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 85.05 || Math.abs(lng) > 180) {
-        return reply({ ok: false, reason: 'Invalid location.' });
+        return { ok: false, reason: 'Invalid location.' };
       }
       // A fix held back while the connection was down is timed by when it was taken. (The device's
       // own clock only measures how late it is, so the two clocks needn't agree.)
       const age = loc?.age === undefined ? 0 : Number(loc.age);
-      if (!Number.isFinite(age) || age < 0) return reply({ ok: false, reason: 'Invalid location.' });
-      if (age > LATE_FIX_MAX_MS + 60_000) return reply({ ok: false, reason: 'Location too old.' });
+      if (!Number.isFinite(age) || age < 0) return { ok: false, reason: 'Invalid location.' };
+      if (age > LATE_FIX_MAX_MS + 60_000) return { ok: false, reason: 'Location too old.' };
       const at = clock() - age;
       // Taken before the last fix this connection had (a held-back one that came too late): it is
       // where the player was, not where they are, and the trail has already moved on.
-      if (location && at < location.at) return reply({ ok: true, x: location.cell.x, y: location.cell.y });
+      if (location && at < location.at) return { ok: true, x: location.cell.x, y: location.cell.y };
+      // The same for a trip being drawn: taken before its last point, sent by another device (the
+      // iPhone app while the phone was locked, say), it was drawn past already.
+      const kept = drawing ? tripOf() : null;
+      if (kept?.last && at < kept.last.at) return { ok: true, x: kept.last.cell.x, y: kept.last.cell.y };
       const simulated = loc?.simulated === true;
       // (A refused fix leaves the last good one in place: the next is checked against it.)
-      if (simulated && !perks.simulate) return reply({ ok: false, reason: 'Simulated locations are disabled.' });
+      if (simulated && !perks.simulate) return { ok: false, reason: 'Simulated locations are disabled.' };
       if (!simulated) {
         if (!Number.isFinite(accuracy) || accuracy > perks.maxAccuracy) {
-          return reply({ ok: false, reason: `Location too imprecise (±${Math.round(accuracy)} m).` });
+          return { ok: false, reason: `Location too imprecise (±${Math.round(accuracy)} m).` };
         }
         const prev = location;
         if (prev && !prev.simulated) {
@@ -1808,7 +1815,7 @@ export function createApp(opts: AppOptions) {
           const dist = haversine(prev.lat, prev.lng, lat, lng);
           // Allow jitter within the reported accuracy but reject implausible teleports.
           if (dist / dt > opts.maxSpeedMps && dist > 250 + accuracy) {
-            return reply({ ok: false, reason: 'Location jump rejected.' });
+            return { ok: false, reason: 'Location jump rejected.' };
           }
         }
       }
@@ -1819,7 +1826,102 @@ export function createApp(opts: AppOptions) {
       void places.ensure(cell.x, cell.y);
       hoods.warmAround(lng, lat);
       const drawn = drawing ? drawTo(location, accuracy) : undefined;
-      reply({ ok: true, x: cell.x, y: cell.y, ...(drawn && { drawn }) });
+      return { ok: true, x: cell.x, y: cell.y, ...(drawn && { drawn }) };
+    };
+
+    return { draw, locate };
+  };
+  type Drawer = ReturnType<typeof drawerFor>;
+
+  // ---- the walk the iPhone app sends while the phone is locked ----
+  /**
+   * The page is paused while the phone is locked, so the iPhone app sends the walk it records itself,
+   * as it goes (TRIP_UPLOAD_PATH), and it is drawn at once, on the trip's trail, as if the page had
+   * sent it: other players see it as it happens. Each player's app has a drawer here for the trip it
+   * says. A trip the player has moved on from since isn't drawn (the app is told it is over); with no
+   * trip kept (the server restarted), the app's carries on. The answer says what each fix drew, for
+   * the page to count when it is back.
+   */
+  const phones = new Map<number, { trip: number; team: Team; drawer: Drawer; at: number }>();
+  /** (An upload every 10 seconds or so is usual; a backlog after a dead zone comes a few at a time.) */
+  const tripUploads = new Throttle(120, 60_000);
+  app.post(TRIP_UPLOAD_PATH, express.json({ limit: '256kb' }), (req, res) => {
+    const reply = (status: number, r: TripUploadReply) => res.status(status).json(r);
+    const player = playerOf(req);
+    if (!player) return reply(401, { ok: false, error: 'Unknown player' });
+    const trip: unknown = req.body?.trip;
+    const fixes: unknown = req.body?.fixes;
+    if (typeof trip !== 'number' || !Number.isFinite(trip) || trip <= 0 || !Array.isArray(fixes) || fixes.length > TRIP_UPLOAD_MAX) {
+      return reply(400, { ok: false, error: 'Bad upload.' });
+    }
+    const now = clock();
+    const key = String(player.id);
+    const wait = tripUploads.retryAfter(key, now);
+    if (wait) {
+      res.set('Retry-After', String(Math.ceil(wait / 1000)));
+      return reply(429, { ok: false, error: 'Too many uploads.' });
+    }
+    tripUploads.record(key, now);
+    const kept = trips.get(player.id);
+    if (kept && kept.trip !== trip && now - kept.at <= LATE_FIX_MAX_MS) return reply(409, { ok: false, error: 'That trip is over.' });
+    for (const [id, ph] of phones) if (now - ph.at > LATE_FIX_MAX_MS) phones.delete(id);
+    let phone = phones.get(player.id);
+    if (!phone || phone.trip !== trip || phone.team !== player.team) {
+      phone = { trip, team: player.team, drawer: drawerFor(player, perksFor(req.socket.remoteAddress, req.headers, player)), at: now };
+      phones.set(player.id, phone);
+    }
+    phone.at = now;
+    phone.drawer.draw({ on: true, trip });
+    const drawn: DrawnStep[] = [];
+    try {
+      for (const f of fixes) {
+        const r = phone.drawer.locate(f as LocationPayload);
+        // (A fix too imprecise to draw with isn't news to a page that is away.)
+        if (r.ok && r.drawn && !r.drawn.note) drawn.push(r.drawn);
+      }
+    } catch (e) {
+      console.error(`[trip] ${(e as Error)?.stack ?? e}`);
+      return reply(500, { ok: false, error: SERVER_ERROR });
+    }
+    reply(200, { ok: true, drawn });
+  });
+
+  io.on('connection', (socket: Socket) => {
+    socket.emit('leaderboard', worldBoard());
+
+    socket.on('subscribe', guard('subscribe', undefined, (msg: { keys?: unknown }) => {
+      const keys = msg?.keys;
+      if (!Array.isArray(keys)) return;
+      const wanted = new Set(
+        keys
+          .slice(0, 400)
+          .filter((k): k is string => typeof k === 'string' && /^\d+:\d+$/.test(k))
+          .map((k) => `c:${k}`),
+      );
+      for (const room of socket.rooms) {
+        if (room.startsWith('c:') && !wanted.has(room)) socket.leave(room);
+      }
+      socket.join([...wanted]);
+    }));
+
+    const player = socket.data.player as Player | null;
+    if (!player) {
+      // Visitors get live pixels and boards (above); drawing needs an account.
+      const signUp = 'Sign up or log in to draw.';
+      socket.on('draw', (_msg: unknown, ack?: (r: DrawStatus) => void) => typeof ack === 'function' && ack({ ok: false, error: signUp }));
+      socket.on('location', (_loc: unknown, ack?: (s: LocationStatus) => void) => typeof ack === 'function' && ack({ ok: false, reason: signUp }));
+      return;
+    }
+    socket.join(`p:${player.id}`);
+    socket.emit('me', { ...ownStats(player.id), account: accountOf(player.id) });
+    const drawer = drawerFor(player, socket.data.perks as ReturnType<typeof perksFor>);
+    socket.on('draw', guard('draw', { ok: false, error: SERVER_ERROR } as DrawStatus, (msg: { on?: unknown; trip?: unknown }, ack) => {
+      const r = drawer.draw(msg);
+      if (typeof ack === 'function') ack(r);
+    }));
+    socket.on('location', guard('location', { ok: false, reason: SERVER_ERROR } as LocationStatus, (loc: LocationPayload, ack) => {
+      const r = drawer.locate(loc);
+      if (typeof ack === 'function') ack(r);
     }));
   });
 

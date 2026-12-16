@@ -214,6 +214,18 @@ export interface LocationPayload {
  */
 export const LATE_FIX_MAX_MS = 24 * 60 * 60_000;
 
+/**
+ * Where the iPhone app sends the walk it records while the phone is locked, as it goes (POST, with the
+ * player's login as a bearer token): `{ trip, fixes }`, each fix a LocationPayload saying how late it
+ * is. They are drawn at once, on the trip's trail, so other players see the walk as it happens. The
+ * answer is a TripUploadReply.
+ */
+export const TRIP_UPLOAD_PATH = '/api/trip';
+/** At most this many fixes in one upload. */
+export const TRIP_UPLOAD_MAX = 500;
+/** What an upload drew: each fix's DrawnStep, in order (those that could be drawn), for the page to count. */
+export type TripUploadReply = { ok: true; drawn: DrawnStep[] } | { ok: false; error: string };
+
 /** What one location update drew, while drawing is on. */
 export interface DrawnStep {
   /** Pixels that turned your team's color (the trail and any loop filled in). */

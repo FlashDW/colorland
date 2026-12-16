@@ -53,9 +53,11 @@ it keeps the screen on while you draw.</p>
 <h2>Drawing with the phone locked</h2>
 <p>In the iPhone app, drawing goes on when you lock your phone or switch to another app, until you
 tap <strong>Stop</strong>. Meanwhile your iPhone shows that Colorland is using your location (a blue
-bubble or a location arrow at the top of the screen). Open Colorland again and your walk is drawn
-in. It stops by itself after an hour without moving or after 10 hours, and if you swipe Colorland
-away in the app switcher. Location allowed <strong>While Using the App</strong> is all it needs.</p>
+bubble or a location arrow at the top of the screen). Your trail is drawn as you walk, every 10
+seconds or so, and other players see it as it happens. Where you have no signal, it's drawn once you
+do, or when you open Colorland again; back in the app, the bar counts what you drew meanwhile. It
+stops by itself after an hour without moving or after 10 hours, and if you swipe Colorland away in
+the app switcher. Location allowed <strong>While Using the App</strong> is all it needs.</p>
 
 <h2>My location isn't working</h2>
 <p>In the iPhone app:</p>

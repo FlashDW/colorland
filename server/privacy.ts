@@ -55,14 +55,17 @@ There are no ads and no tracking, and nothing about you is sold or shared for ma
 <h2>Your location</h2>
 <p>While the game is open and you've allowed location, your device sends its location to the game's
 server. It is used to show the leaderboards for where you are and, while drawing is on, to color the
-pixels you pass. It is kept in the server's memory only while the game is connected: it is never
+pixels you pass. It is kept only in the server's memory, while the game is connected and, while you
+draw, the last place drawn for up to a day after, so the trip can carry on from there: it is never
 saved and never shown to anyone. If the connection drops while you draw, the places you pass are kept
 on your device until it's back (for up to a day), so they can still be drawn.</p>
 <p>In the iPhone app, drawing also carries on with the screen locked or while you use other apps.
 While drawing is on, the app keeps using your location in the background (your iPhone shows that it
-does) and keeps the places you pass on your phone until you open Colorland again, when they are sent
-and drawn. It stops when you tap Stop, after an hour without moving, or after 10 hours in the
-background. With drawing off, the app doesn't use your location in the background.</p>
+does) and sends the places you pass to the game's server as you go, about every 10 seconds, where
+they are used the same way: the pixels you pass are colored as you walk. Without a connection, it
+keeps them on your phone and sends them once it can, or when you open Colorland again. It stops when
+you tap Stop, after an hour without moving, or after 10 hours in the background. With drawing off,
+the app doesn't use your location in the background.</p>
 
 <h2>What the game keeps</h2>
 <ul>

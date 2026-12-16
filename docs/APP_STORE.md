@@ -9,8 +9,8 @@ costs Apple's **$99 a year** for the Apple Developer Program; GitHub's Macs are 
 - **The app** (`ios/`): the game's own pages inside an iPhone app ([Capacitor](https://capacitorjs.com)),
   talking to the live server. iPhone only (iOS 16.4 or later), upright only. It uses the phone's location directly,
   buzzes when a loop closes, and goes on drawing with the screen locked (or in another app) until
-  you tap Stop, then draws in the walk when you open it again. Its icon and launch screen are the
-  Colorland logo.
+  you tap Stop, sending the walk to the server as it goes, so it's drawn live. Its icon and launch
+  screen are the Colorland logo.
 - **What Apple asks of every app like this**, already in the game: deleting your account in the
   app; a filter for offensive usernames, reporting and blocking players, and tools for you to deal
   with reports; the [privacy policy](https://colorland-production.up.railway.app/privacy),
@@ -147,9 +147,10 @@ Check: making an account, the location question, drawing on a walk, closing a lo
 buzzes), the leaderboard, Privacy policy / Terms / Help (they open in Safari), and deleting a test
 account. Then **drawing with the phone locked**: tap Start drawing, lock the phone and walk for a
 few minutes with it in your pocket (the time at the top of the lock screen turns into a blue
-bubble or shows a location arrow while Colorland draws), then unlock it: the walk is drawn in, and a
-message says so. Tap Stop: the blue bubble goes. Do this once before submitting, and record it
-(see the review notes in step 9).
+bubble or shows a location arrow while Colorland draws). Your trail is drawn as you walk: on a
+computer, the website shows it growing every 10 seconds or so. Then unlock the phone: the bar counts
+what was drawn meanwhile, and a message sums it up. Tap Stop: the blue bubble goes. Do this once
+before submitting, and record it (see the review notes in step 9).
 
 ## 9. The App Store page
 
@@ -229,7 +230,7 @@ for tracking**:
   while drawing is on), and Apple looks closely at apps that do: reviewers often ask to see it.
   Record one on your walk from step 8: start a screen recording (Control Center → the record
   button), open Colorland, tap Start drawing, lock the phone, walk for a minute or two, unlock it
-  (the recording shows the walk being drawn in), tap Stop, and stop the recording. Add it under
+  (the recording shows the trail drawn meanwhile), tap Stop, and stop the recording. Add it under
   **App Review Information → Attachment**, or upload it somewhere and put the link in the notes.
 - Notes:
 
@@ -239,7 +240,8 @@ for tracking**:
 
   Background location: when the player taps Start drawing, drawing carries on with the screen
   locked or in another app, so they can walk with the phone in their pocket, the way a run tracker
-  records a run. The app uses the "While Using" permission (it never asks for Always), iOS shows
+  records a run, and their trail appears on the shared map as they go. The app uses the "While
+  Using" permission (it never asks for Always), iOS shows
   the location indicator the whole time, and it stops as soon as the player taps Stop (or by
   itself after an hour without moving, or 10 hours). When drawing is off, location is used only
   while the app is open. A video of this is attached.
@@ -302,10 +304,14 @@ version).
   runs only between Start drawing and Stop: a `CLLocationManager` with background updates and the
   blue indicator (`UIBackgroundModes` `location` in `Info.plist`, under the "While Using"
   permission), recording fixes to a file only while the app is in the background, since iOS pauses
-  the web page then. The page takes them when it is back (`client/src/backgroundTrip.ts`) and sends
-  them as late fixes; after the app was closed meanwhile, opening it draws them in and offers to
-  carry on. It stops by itself after an hour within about 50 m, 10 hours in the background, or if
-  location access is taken away, and the page then says why.
+  the web page then. It sends them to the server itself every 10 seconds or so (`POST /api/trip`,
+  with the login the page gave it, kept in memory only; a `URLSession` request in a background
+  task, retried with backoff without signal), so the walk is drawn live, and keeps what each upload
+  drew. The page takes what's left when it is back (`client/src/backgroundTrip.ts`): what was drawn
+  counts toward the trip, and the fixes it couldn't send go as late fixes; after the app was closed
+  meanwhile, opening it draws them in and offers to carry on. It stops by itself after an hour
+  within about 50 m, 10 hours in the background, or if location access is taken away, and the page
+  then says why.
 - A Capacitor plugin answers to any method name, `then` too, so a promise must never resolve to one
   (it never settles): use `import('@capacitor/geolocation').then(({ Geolocation }) => …)`, not
   `.then((m) => m.Geolocation)`.
