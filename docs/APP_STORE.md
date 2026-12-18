@@ -13,9 +13,9 @@ costs Apple's **$99 a year** for the Apple Developer Program; GitHub's Macs are 
   screen are the paper.irl logo.
 - **What Apple asks of every app like this**, already in the game: deleting your account in the
   app; a filter for offensive usernames, reporting and blocking players, and tools for you to deal
-  with reports; the [privacy policy](https://colorland-production.up.railway.app/privacy),
-  [terms of use](https://colorland-production.up.railway.app/terms) and
-  [help page](https://colorland-production.up.railway.app/support); the privacy manifest; the text
+  with reports; the [privacy policy](https://paper-irl.up.railway.app/privacy),
+  [terms of use](https://paper-irl.up.railway.app/terms) and
+  [help page](https://paper-irl.up.railway.app/support); the privacy manifest; the text
   iPhones show when asking for location; and the export answer (the app uses no encryption beyond
   HTTPS, so you're never asked about it).
 - **Sign-in** in the app is username and password. The Google and Apple buttons are hidden there:
@@ -196,11 +196,11 @@ the sign-up screen.)
   ```
 
 - Keywords: `walk,map,territory,paint,team,steps,outdoor,running,gps,location,pixel,explore`
-- Support URL: `https://colorland-production.up.railway.app/support`
-- Marketing URL (optional): `https://colorland-production.up.railway.app`
+- Support URL: `https://paper-irl.up.railway.app/support`
+- Marketing URL (optional): `https://paper-irl.up.railway.app`
 - Copyright: `2026 ` and your name
 - **App Information**: Category **Games**, subcategories **Adventure** and **Casual** (or Strategy).
-  Privacy Policy URL: `https://colorland-production.up.railway.app/privacy`.
+  Privacy Policy URL: `https://paper-irl.up.railway.app/privacy`.
 - **Pricing and Availability**: Free. Untick **China mainland**: games there need a government
   license.
 

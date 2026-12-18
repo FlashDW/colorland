@@ -194,7 +194,7 @@ hosts will not work. Railway's Hobby plan is $5 a month, which covers a game thi
    project canvas → **Attach volume**, and set the mount path to `/data`. The server finds it by
    itself (the log shows `Game data: /data/paperirl.db`; without a volume it prints a WARNING).
 4. **Settings → Networking → Generate Domain** gives the game an address such as
-   `https://colorland-production.up.railway.app`. Open it on any phone or computer.
+   `https://paper-irl.up.railway.app`. Open it on any phone or computer.
 
 From then on every push to `main` redeploys the site, and nothing needs to be running at home.
 The Play launchers still work for trying changes locally; they use their own separate database.
