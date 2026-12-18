@@ -4,7 +4,7 @@ import { useSyncExternalStore } from 'react';
  * Players you've blocked: their names are hidden from you (on leaderboards and their profile, as
  * "Blocked player"). Kept on this device only; nobody is told.
  */
-const KEY = 'colorland.blocked';
+const KEY = 'paperirl.blocked';
 
 const read = (): string[] => {
   try {

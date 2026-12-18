@@ -1,5 +1,5 @@
 /**
- * Colorland's global pixel grid.
+ * paper.irl's global pixel grid.
  *
  * The planet is divided into a fixed Web-Mercator grid: at grid level G there are
  * 2^G × 2^G cells, exactly like the pixels of a slippy-map tile pyramid at zoom (G - 8).

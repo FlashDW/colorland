@@ -6,8 +6,15 @@ import { App } from './App';
 import { ErrorBoundary } from './ErrorBoundary';
 import { isApp } from './native';
 import { keepPageInPlace } from './pageFix';
+import { carryOverOldNames } from './renamed';
 import { startupMark, startupWatch } from './startupLog';
 
+// Before anything reads what was saved on this device.
+try {
+  carryOverOldNames([localStorage, sessionStorage]);
+} catch {
+  // (This browser has no storage for pages at all.)
+}
 startupMark('page script running');
 startupWatch();
 

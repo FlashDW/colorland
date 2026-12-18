@@ -72,13 +72,13 @@ export const config = {
   /** Daily copies of the database kept next to it (0 = none). */
   backups: Number(env.BACKUPS ?? 3),
   /**
-   * The site's address, for the links in emails (PUBLIC_URL, e.g. https://colorland.example.com). On
+   * The site's address, for the links in emails (PUBLIC_URL, e.g. https://paperirl.example.com). On
    * Railway its own domain is used when this is not set.
    */
   publicUrl: env.PUBLIC_URL?.trim().replace(/\/+$/, '') || (env.RAILWAY_PUBLIC_DOMAIN ? `https://${env.RAILWAY_PUBLIC_DOMAIN}` : undefined),
   /**
    * Email (confirming addresses, password resets) through Resend: its API key and the sender, e.g.
-   * "Colorland <hello@yourdomain.com>" (a domain verified in Resend).
+   * "paper.irl <hello@yourdomain.com>" (a domain verified in Resend).
    */
   resendApiKey: env.RESEND_API_KEY?.trim() || undefined,
   mailFrom: env.MAIL_FROM?.trim() || undefined,

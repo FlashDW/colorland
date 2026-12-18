@@ -19,7 +19,7 @@ import { TEAM_COLORS, type Team } from '../shared/protocol.js';
 import { applyRuns, chunkRects, runsOf, teamRuns } from '../shared/runs.js';
 
 const LEVEL = 21;
-const dir = mkdtempSync(join(tmpdir(), 'colorland-storage-'));
+const dir = mkdtempSync(join(tmpdir(), 'paperirl-storage-'));
 const DAY = 86_400_000;
 const MINUTE = 60_000;
 const paris = lngLatToCell(2.3522, 48.8566, LEVEL);

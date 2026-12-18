@@ -66,7 +66,7 @@ type Replay = { plan: ReplayPlan; truncated: boolean; pos: number; playing: bool
 const NO_WALK: Walk = { painted: 0, meters: 0, loops: 0 };
 /** Held-back fixes are sent this many at a time, each lot drawn before the next goes. */
 const HELD_BATCH = 200;
-const BACKGROUND_WALK = 'Drawing in where you walked while Colorland was in the background.';
+const BACKGROUND_WALK = 'Drawing in where you walked while paper.irl was in the background.';
 /** A link from one of the game's emails that opened this page (taken out of the address). */
 const EMAIL_LINK = takeEmailLink();
 
@@ -74,11 +74,11 @@ const EMAIL_LINK = takeEmailLink();
 const playedAtHome =
   !SERVER && /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)|\.trycloudflare\.com$/.test(location.hostname);
 
-const SIM_KEY = 'colorland.sim';
-const SCOPE_KEY = 'colorland.scope';
-const PERIOD_KEY = 'colorland.period';
+const SIM_KEY = 'paperirl.sim';
+const SCOPE_KEY = 'paperirl.scope';
+const PERIOD_KEY = 'paperirl.period';
 /** Set (for this visit) once a visitor closes the sign-up pop-up to look around first. */
-const BROWSING_KEY = 'colorland.browsing';
+const BROWSING_KEY = 'paperirl.browsing';
 /** The scale ("1 pixel ≈ 15 m") shows from this zoom on. */
 const SCALE_MIN_ZOOM = 15.5;
 /** The leaderboard area last picked ("nearby" was the name of the neighbourhood board). */
@@ -146,7 +146,7 @@ function leaderFill(scores: Record<Team, number> | undefined): string {
 const plural = (n: number, word: string) => `${n.toLocaleString()} ${word}${n === 1 ? '' : 's'}`;
 /** What the app drew while it was in the background (`more`: and the rest of the walk is being drawn in now). */
 const lockedWalkText = (w: Walk, more: boolean) =>
-  `While Colorland was in the background: ${plural(w.painted, 'pixel')} · ${formatDistance(w.meters)}${w.loops ? ` · ${plural(w.loops, 'loop')}` : ''}.` +
+  `While paper.irl was in the background: ${plural(w.painted, 'pixel')} · ${formatDistance(w.meters)}${w.loops ? ` · ${plural(w.loops, 'loop')}` : ''}.` +
   (more ? ' Drawing in the rest of your walk.' : '');
 /** "40 seconds", "3 minutes", "1 hour 5 minutes" */
 function awayText(seconds: number) {
@@ -232,7 +232,7 @@ export function App() {
     trail.current = t;
     setTrailVersion((v) => v + 1);
   };
-  /** Set when you come back to Colorland after it was in the background while drawing. */
+  /** Set when you come back to paper.irl after it was in the background while drawing. */
   const [paused, setPaused] = useState<{ id: number; seconds: number } | null>(null);
   /** Why the last move drew nothing (location too rough), while drawing. */
   const [note, setNote] = useState('');
@@ -388,7 +388,7 @@ export function App() {
       onUserMove: () => setFollow(false),
     });
     cm.current = m;
-    (window as unknown as { __colorland: CanvasMap }).__colorland = m; // for browser tests
+    (window as unknown as { __paperirl: CanvasMap }).__paperirl = m; // for browser tests
     void m.init();
     return () => {
       m.destroy();
@@ -1214,7 +1214,7 @@ export function App() {
     return (
       <div className="fatal">
         <Logo size={28} />
-        <p>This version of Colorland is out of date.</p>
+        <p>This version of paper.irl is out of date.</p>
         <p className="small muted">
           Update it from the App Store to keep playing. Your account and everything you’ve drawn stay as they are.
         </p>
@@ -1231,10 +1231,10 @@ export function App() {
     return (
       <div className="fatal">
         <Logo size={28} />
-        <p>Connecting to the Colorland server…</p>
+        <p>Connecting to the paper.irl server…</p>
         <p className="small muted">
           {playedAtHome
-            ? 'It may still be starting. Keep the Colorland window open on the computer running the game.'
+            ? 'It may still be starting. Keep the paper.irl window open on the computer running the game.'
             : 'Check that you’re online. Trying again…'}
         </p>
       </div>
@@ -1248,7 +1248,7 @@ export function App() {
       <header className="topbar">
         <div className="brand">
           <Logo />
-          <span>Colorland</span>
+          <span>paper.irl</span>
         </div>
         <div className="top-actions">
           <button className="pill-btn" onClick={() => setPanel(boardOpen ? null : { kind: 'leaderboard' })} aria-label="Leaderboard">
@@ -1389,7 +1389,7 @@ export function App() {
               <div className="keep-open resume" role="status">
                 <IconWalk />
                 <span>
-                  <b>Drawing stopped</b> when Colorland closed {awayText(Math.max(1, Math.round((Date.now() - resumable.at) / 1000)))} ago
+                  <b>Drawing stopped</b> when paper.irl closed {awayText(Math.max(1, Math.round((Date.now() - resumable.at) / 1000)))} ago
                   {resumable.walk.painted || resumable.walk.meters
                     ? ` (${plural(resumable.walk.painted, 'pixel')} · ${formatDistance(resumable.walk.meters)} so far)`
                     : ''}
@@ -1416,7 +1416,7 @@ export function App() {
                 <div key={paused.id} className="keep-open paused" role="alert">
                   <IconAlert />
                   <span>
-                    <b>Drawing paused</b> for {awayText(paused.seconds)} while Colorland was in the background. Keep it
+                    <b>Drawing paused</b> for {awayText(paused.seconds)} while paper.irl was in the background. Keep it
                     open to draw your whole route.
                   </span>
                   <button className="keep-open-close" onClick={() => setPaused(null)} aria-label="Dismiss">
@@ -1428,11 +1428,11 @@ export function App() {
                   {inBackground ? <IconWalk /> : <IconAlert />}
                   {inBackground ? (
                     <span>
-                      <b>Put your phone away</b> if you like: Colorland keeps drawing with the screen locked, until you tap Stop.
+                      <b>Put your phone away</b> if you like: paper.irl keeps drawing with the screen locked, until you tap Stop.
                     </span>
                   ) : (
                     <span>
-                      <b>Keep Colorland open</b> with the screen on. Drawing pauses if you switch apps or lock your phone.
+                      <b>Keep paper.irl open</b> with the screen on. Drawing pauses if you switch apps or lock your phone.
                     </span>
                   )}
                 </div>

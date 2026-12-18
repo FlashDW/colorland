@@ -12,7 +12,11 @@ import { existsSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-const file = join(process.env.COLORLAND_KEY_DIR || homedir(), 'Colorland app signing key.txt');
+const folder = process.env.PAPERIRL_KEY_DIR || homedir();
+const file = join(folder, 'paper.irl app signing key.txt');
+// Made while the game was called Colorland: the same key, under the new name.
+const oldFile = join(folder, 'Colorland app signing key.txt');
+if (!existsSync(file) && existsSync(oldFile)) renameSync(oldFile, file);
 const fresh = process.argv.includes('--new');
 const made = !existsSync(file) || fresh;
 
@@ -35,7 +39,7 @@ try {
 } catch {}
 
 console.log(`
-${made ? 'Made the key' : 'You already have a key'} that signs the Colorland iPhone app:
+${made ? 'Made the key' : 'You already have a key'} that signs the paper.irl iPhone app:
 
   ${file}
 
@@ -53,7 +57,7 @@ lost or shared, revoke the certificate at developer.apple.com and make a new key
 // Open it, ready to copy.
 const open =
   process.platform === 'win32' ? ['notepad.exe', [file]] : process.platform === 'darwin' ? ['open', ['-e', file]] : null;
-if (open && !process.env.COLORLAND_KEY_DIR) {
+if (open && !process.env.PAPERIRL_KEY_DIR) {
   try {
     spawn(open[0], open[1], { detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
   } catch {}

@@ -92,7 +92,7 @@ jobs:
           # The biggest iPhone on the newest iOS (its screenshots are the size the App Store asks for).
           read -r udid name <<< "$(xcrun simctl list devices available -j | node scripts/pick-simulator.mjs)"
           [ -n "$udid" ] || { echo "::error::No iPhone simulator on this Mac."; exit 1; }
-          echo "Opening Colorland on $name ($udid)"
+          echo "Opening paper.irl on $name ($udid)"
           xcrun simctl bootstatus "$udid" -b > /dev/null
           xcrun simctl status_bar "$udid" override --time 9:41 --batteryState charged --batteryLevel 100 \
             --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 || true
@@ -201,9 +201,9 @@ jobs:
           done
           [ -z "$failed" ] || exit 1
           if [ -n "$metal" ]; then
-            echo "::notice::Colorland opened on $name and started, but the simulator's graphics failed, so there's no picture of it this time."
+            echo "::notice::paper.irl opened on $name and started, but the simulator's graphics failed, so there's no picture of it this time."
           else
-            echo "::notice::Colorland opened on $name and is running. The screenshots are under this run's Artifacts (simulator)."
+            echo "::notice::paper.irl opened on $name and is running. The screenshots are under this run's Artifacts (simulator)."
           fi
 
       - name: Keep the screenshot and the app's output
@@ -247,7 +247,7 @@ jobs:
           bundle=$(node -p "require('./capacitor.config.json').appId")
           # Every upload needs a higher build number than the last one.
           build=$((GITHUB_RUN_NUMBER * 10 + GITHUB_RUN_ATTEMPT))
-          echo "Colorland $VERSION (build $build), $bundle"
+          echo "paper.irl $VERSION (build $build), $bundle"
           sed -i '' -e "s/MARKETING_VERSION = [^;]*;/MARKETING_VERSION = $VERSION;/" \
             -e "s/CURRENT_PROJECT_VERSION = [^;]*;/CURRENT_PROJECT_VERSION = $build;/" ios/App/App.xcodeproj/project.pbxproj
 
@@ -263,4 +263,4 @@ jobs:
             exit 1
           fi
           app-store-connect publish --path "build/ios/ipa/*.ipa"
-          echo "::notice::Sent Colorland $VERSION (build $build) to App Store Connect. It shows under TestFlight once Apple has processed it, usually within 5 to 30 minutes."
+          echo "::notice::Sent paper.irl $VERSION (build $build) to App Store Connect. It shows under TestFlight once Apple has processed it, usually within 5 to 30 minutes."

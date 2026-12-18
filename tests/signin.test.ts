@@ -35,7 +35,7 @@ const mails: Mail[] = [];
 let failMail = false;
 let app: ReturnType<typeof createApp>;
 let url = '';
-const dir = mkdtempSync(join(tmpdir(), 'colorland-signin-'));
+const dir = mkdtempSync(join(tmpdir(), 'paperirl-signin-'));
 
 before(async () => {
   app = createApp({
@@ -50,14 +50,14 @@ before(async () => {
     nearbyRadius: 1024,
     hoodProvider: null,
     boardCacheMs: 0,
-    publicUrl: 'https://colorland.test',
+    publicUrl: 'https://paperirl.test',
     mailer: async (m) => {
       if (failMail) throw new Error('mail is down');
       mails.push(m);
     },
     googleClientId: 'g-client',
     appleClientId: 'a-services',
-    contactEmail: 'help@colorland.test',
+    contactEmail: 'help@paperirl.test',
     idTokens: new IdTokens({ google: 'g-client', apple: 'a-services' }, fetchKeys),
   });
   url = `http://localhost:${await app.listen()}`;
@@ -79,7 +79,7 @@ const me = async (token: string) => {
 /** The link in the last email, and its secret. */
 const lastLink = (kind: 'confirm' | 'reset') => {
   const m = mails[mails.length - 1];
-  const found = m.text.match(new RegExp(`https://colorland\\.test/\\?${kind}=([\\w-]+)`));
+  const found = m.text.match(new RegExp(`https://paperirl\\.test/\\?${kind}=([\\w-]+)`));
   assert.ok(found, m.text);
   return found[1];
 };
@@ -118,7 +118,7 @@ test('the privacy policy is served, with the contact address to ask about your d
   assert.match(r.headers.get('content-type') ?? '', /text\/html/);
   const html = await r.text();
   assert.match(html, /<h1>Privacy policy<\/h1>/);
-  assert.match(html, /mailto:help@colorland\.test/);
+  assert.match(html, /mailto:help@paperirl\.test/);
   assert.match(html, /never\s+saved and never shown to anyone/);
 });
 

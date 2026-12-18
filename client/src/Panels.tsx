@@ -179,7 +179,7 @@ export function LeaderboardPanel({
   const you = board?.you;
   const players = board
     ? scope === 'world' && period === 'all'
-      ? `${fmt(board.players)} ${board.players === 1 ? 'player' : 'players'} on Colorland`
+      ? `${fmt(board.players)} ${board.players === 1 ? 'player' : 'players'} on paper.irl`
       : [fmt(board.players), board.players === 1 ? 'player' : 'players', 'drew', scope === 'world' ? '' : 'here', when].filter(Boolean).join(' ')
     : null;
   return (

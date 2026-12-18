@@ -4,7 +4,7 @@
  * contact address set in CONTACT_EMAIL. Keep it true to what the code does when that changes.
  */
 
-const UPDATED = 'December 16, 2026';
+const UPDATED = 'December 18, 2026';
 
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
@@ -17,7 +17,7 @@ export function privacyPage({ contact }: { contact?: string }): string {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Privacy policy · Colorland</title>
+<title>Privacy policy · paper.irl</title>
 <style>
   :root { color-scheme: light; font-family: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; color: #141414; }
   body { margin: 0; background: #f4f4f3; }
@@ -34,11 +34,11 @@ export function privacyPage({ contact }: { contact?: string }): string {
 </head>
 <body>
 <main>
-<a class="back" href="/">← Back to Colorland</a>
+<a class="back" href="/">← Back to paper.irl</a>
 <h1>Privacy policy</h1>
 <p class="updated">Last updated ${UPDATED}</p>
 
-<p>Colorland is a game played on a map of the whole world: with drawing on, the places you go turn
+<p>paper.irl is a game played on a map of the whole world: with drawing on, the places you go turn
 your team's color. This page explains what the game keeps about you, why, and who else sees it.
 There are no ads and no tracking, and nothing about you is sold or shared for marketing.</p>
 
@@ -63,7 +63,7 @@ on your device until it's back (for up to a day), so they can still be drawn.</p
 While drawing is on, the app keeps using your location in the background (your iPhone shows that it
 does) and sends the places you pass to the game's server as you go, about every 10 seconds, where
 they are used the same way: the pixels you pass are colored as you walk. Without a connection, it
-keeps them on your phone and sends them once it can, or when you open Colorland again. It stops when
+keeps them on your phone and sends them once it can, or when you open paper.irl again. It stops when
 you tap Stop, after an hour without moving, or after 10 hours in the background. With drawing off,
 the app doesn't use your location in the background.</p>
 
@@ -92,7 +92,7 @@ the app doesn't use your location in the background.</p>
 It isn't saved with your account.</p>
 
 <h2>On your device</h2>
-<p>Your browser (or, on iPhone, the Colorland app) keeps your login token, a few settings, the players
+<p>Your browser (or, on iPhone, the paper.irl app) keeps your login token, a few settings, the players
 you've blocked and the drawing trip in progress in its local storage. While you draw with the screen
 locked, the app also keeps the places you pass in a file on your phone, until it sends them. The game
 sets no tracking cookies.</p>
@@ -122,7 +122,7 @@ are replaced as they age: what was deleted is gone from them within 30 days. To 
 ${reach}.</p>
 
 <h2>Children</h2>
-<p>Colorland is not meant for children under 13, and doesn't knowingly keep data about them. If you
+<p>paper.irl is not meant for children under 13, and doesn't knowingly keep data about them. If you
 think a child under 13 has made an account, ${reach} and it will be deleted.</p>
 
 <h2>Changes</h2>

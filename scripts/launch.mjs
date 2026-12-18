@@ -1,4 +1,4 @@
-// Starts Colorland for playing.
+// Starts paper.irl for playing.
 //
 //   node scripts/launch.mjs computer   play in this computer's browser
 //   node scripts/launch.mjs phone      also open a free HTTPS link (Cloudflare quick tunnel) + QR code
@@ -9,19 +9,21 @@
 // anyone coming in through the phone link gets the normal rules.
 // Everything is also written to a log file so errors can be read after the window closes.
 import { spawn } from 'node:child_process';
-import { appendFileSync, existsSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import qrcode from 'qrcode-terminal';
 
 const mode = process.argv[2] === 'phone' ? 'phone' : 'computer';
-// 5173 is the address this computer's browser has always used for Colorland, so it stays signed in.
+// 5173 is the address this computer's browser has always used for paper.irl, so it stays signed in.
 const PORT = Number(process.env.PORT ?? 5173);
 const LOCAL = `http://localhost:${PORT}`;
-const LOG = mode === 'phone' ? 'colorland-log.txt' : 'colorland-computer-log.txt';
+const LOG = mode === 'phone' ? 'paperirl-log.txt' : 'paperirl-computer-log.txt';
 const isWin = process.platform === 'win32';
 
 // ── Output ───────────────────────────────────────────────────────────────────────────────────────
-writeFileSync(LOG, `Colorland ${mode} launcher, ${new Date().toString()}\n\n`);
+// (The logs from when the game was called Colorland.)
+for (const old of ['colorland-log.txt', 'colorland-computer-log.txt']) rmSync(old, { force: true });
+writeFileSync(LOG, `paper.irl ${mode} launcher, ${new Date().toString()}\n\n`);
 const toFile = (text) => {
   try {
     appendFileSync(LOG, text);
@@ -86,7 +88,7 @@ async function buildIfNeeded() {
 }
 
 // ── Game server ──────────────────────────────────────────────────────────────────────────────────
-async function colorlandRunning() {
+async function gameRunning() {
   try {
     const r = await fetch(`${LOCAL}/api/config`, { signal: AbortSignal.timeout(2000) });
     return r.ok && typeof (await r.json()).gridLevel === 'number';
@@ -116,20 +118,20 @@ function startServer() {
   server = child;
 }
 
-/** Waits for a Colorland server on the port: ours, or (if two windows raced) the other window's. */
+/** Waits for a paper.irl server on the port: ours, or (if two windows raced) the other window's. */
 async function waitForServer(ms) {
   const until = Date.now() + ms;
   while (Date.now() < until) {
-    if (await colorlandRunning()) return true;
-    if (!server) return colorlandRunning(); // ours stopped: maybe the other window's took the port
+    if (await gameRunning()) return true;
+    if (!server) return gameRunning(); // ours stopped: maybe the other window's took the port
     await new Promise((r) => setTimeout(r, 500));
   }
   return false;
 }
 
 async function ensureServer() {
-  if (await colorlandRunning()) {
-    say('Colorland is already running on this computer, sharing it.');
+  if (await gameRunning()) {
+    say('paper.irl is already running on this computer, sharing it.');
     return;
   }
   say('Starting the game server...');
@@ -138,7 +140,7 @@ async function ensureServer() {
   if (await waitForServer(90_000)) return;
   if (portTaken) {
     fail(
-      `Another program is already using port ${PORT}, so Colorland cannot start.\n` +
+      `Another program is already using port ${PORT}, so paper.irl cannot start.\n` +
         `Close that program (or restart the computer) and try again.`,
     );
   }
@@ -153,7 +155,7 @@ function keepServerAlive() {
     if (busy || stopping) return;
     busy = true;
     try {
-      if (await colorlandRunning()) {
+      if (await gameRunning()) {
         misses = 0;
         return;
       }
@@ -161,7 +163,7 @@ function keepServerAlive() {
       if (starts.length >= 3 && Date.now() - starts[0] < 120_000) {
         fail('The game server keeps stopping (see the messages above).');
       }
-      say('\nThe game server is not running (was the other Colorland window closed?). Restarting it...');
+      say('\nThe game server is not running (was the other paper.irl window closed?). Restarting it...');
       portTaken = false;
       startServer();
       if (await waitForServer(90_000)) say('Back up. Players reconnect by themselves.\n');
@@ -230,7 +232,7 @@ function startTunnel(cloudflared) {
     shown = true;
     limitedTries = 0;
     say('\n' + line);
-    say('  Colorland is ready. Scan this with your phone camera:\n');
+    say('  paper.irl is ready. Scan this with your phone camera:\n');
     qrcode.generate(m[0], { small: true }, (q) => say(q.replace(/^/gm, '  ')));
     say(`  or open:  ${m[0]}`);
     say(`  On this computer:  ${LOCAL}\n`);
@@ -271,7 +273,7 @@ function startTunnel(cloudflared) {
 say(`Node ${process.version} on ${process.platform}`);
 const [major, minor] = process.versions.node.split('.').map(Number);
 if (major < 22 || (major === 22 && minor < 13)) {
-  fail(`Colorland needs Node.js 22.13 or newer (this computer has ${process.version}).\nGet it from https://nodejs.org`);
+  fail(`paper.irl needs Node.js 22.13 or newer (this computer has ${process.version}).\nGet it from https://nodejs.org`);
 }
 
 let cloudflared = null;
@@ -296,7 +298,7 @@ if (mode === 'phone') {
 } else {
   openBrowser(LOCAL);
   say('\n' + line);
-  say(`  Colorland is open in your browser:  ${LOCAL}`);
+  say(`  paper.irl is open in your browser:  ${LOCAL}`);
   say('  Keep this window open while you play. Close it to stop the game.');
   say('  To play on your phone too, double-click "Play on phone".');
   say(line + '\n');

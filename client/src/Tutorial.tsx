@@ -232,7 +232,7 @@ export function Tutorial({
           <div className="tour-badge" aria-hidden>
             <span />
           </div>
-          <p className="tour-kicker">Welcome to Colorland</p>
+          <p className="tour-kicker">Welcome to paper.irl</p>
           <h1 id="tour-title">You're on Team {T}</h1>
           <p className="tour-lead">
             {T} is racing {others.slice(0, -1).join(', ')} and {others[others.length - 1]} to color the real world, one step at a time.
@@ -412,11 +412,11 @@ function StepContent({
               </span>
               {canDrawInBackground ? (
                 <span>
-                  <b>Put your phone away</b> while you walk: Colorland keeps drawing with the screen locked, until you tap Stop.
+                  <b>Put your phone away</b> while you walk: paper.irl keeps drawing with the screen locked, until you tap Stop.
                 </span>
               ) : (
                 <span>
-                  <b>Keep Colorland open</b> with the screen on. Drawing pauses if you switch apps or lock your phone.
+                  <b>Keep paper.irl open</b> with the screen on. Drawing pauses if you switch apps or lock your phone.
                 </span>
               )}
             </li>

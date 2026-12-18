@@ -1,5 +1,5 @@
 /**
- * Imperative MapLibre wrapper that renders the Colorland map:
+ * Imperative MapLibre wrapper that renders the paper.irl map:
  *   basemap → white "wash" → overview raster tiles (zoomed out) → live vector pixels (zoomed in)
  *   → grid lines → area borders → you (your position, and the square your trail covers).
  *   (Area fills, for the open leaderboard, sit under the overview so pixels stay true to color.)
@@ -138,7 +138,7 @@ async function loadStyle(): Promise<StyleSpecification> {
     if (!r.ok) throw new Error(String(r.status));
     return (await r.json()) as StyleSpecification;
   } catch {
-    console.warn('[colorland] basemap style unavailable, using blank map');
+    console.warn('[paper.irl] basemap style unavailable, using blank map');
     return BLANK_STYLE;
   }
 }
@@ -309,7 +309,7 @@ export class CanvasMap {
       const tap = e.originalEvent;
       const meant = tap && 'clientX' in tap ? buttonAt(tap.clientX, tap.clientY) : null;
       if (meant) {
-        console.warn('[colorland] a tap meant for a button reached the map; putting the page back in place');
+        console.warn('[paper.irl] a tap meant for a button reached the map; putting the page back in place');
         settlePage();
         if (meant.tagName === 'INPUT') meant.focus();
         else meant.click();

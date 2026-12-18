@@ -16,7 +16,7 @@ import { noTeams, type AreaMap, type DrawStatus, type Leaderboard, type Location
 
 const LEVEL = 21;
 const DAY = 24 * 3600_000;
-const dir = mkdtempSync(join(tmpdir(), 'colorland-boards-'));
+const dir = mkdtempSync(join(tmpdir(), 'paperirl-boards-'));
 
 const PARIS = { lat: 48.8584, lng: 2.2945 };
 const LYON = { lat: 45.764, lng: 4.8357 };

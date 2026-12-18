@@ -15,8 +15,18 @@ const { config, onRailway } = await import('./config.js');
 const { createApp, OWNER } = await import('./app.js');
 const { overpassProvider } = await import('./neighbourhoods.js');
 const { nominatim } = await import('./places.js');
-const { LEGACY_DB_PATH, backupDatabase, copyDatabaseOnce } = await import('./storage.js');
+const { LEGACY_DB_PATH, backupDatabase, copyDatabaseOnce, moveRenamedDatabase, oldDefaultDbPath } = await import('./storage.js');
 
+// The game was called Colorland, and so was its database.
+const oldDbPath = oldDefaultDbPath();
+if (oldDbPath) {
+  const db = moveRenamedDatabase(oldDbPath, config.dbPath);
+  if (db.moved) console.log(`Renamed the game data: ${oldDbPath} → ${config.dbPath}`);
+  else if (db.path !== config.dbPath) {
+    console.warn(`The game data stays in ${oldDbPath} for now: it couldn't be renamed (is another server using it?).`);
+    config.dbPath = db.path;
+  }
+}
 if (copyDatabaseOnce(LEGACY_DB_PATH, config.dbPath)) {
   console.log(`Moved the game data to ${config.dbPath} (the old copy in ${LEGACY_DB_PATH} is kept as a backup).`);
 }
@@ -33,7 +43,7 @@ const app = createApp({
 });
 const port = await app.listen();
 console.log(
-  `Colorland server on http://localhost:${port}  (grid level ${config.gridLevel}, ` +
+  `paper.irl server on http://localhost:${port}  (grid level ${config.gridLevel}, ` +
     `${config.isProd ? 'production' : 'development'}, testing tools ${
       config.devLocationAllowed ? 'ON' : config.localTools ? 'on this computer only' : 'OFF'
     })`,

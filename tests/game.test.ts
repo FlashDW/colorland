@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { io as connect, type Socket } from 'socket.io-client';
 import { clientIp, createApp, isDirectLocal, OWNER, type AppOptions } from '../server/app.js';
 import { Store } from '../server/db.js';
-import { backupDatabase, copyDatabaseOnce, defaultDbPath } from '../server/storage.js';
+import { backupDatabase, copyDatabaseOnce, defaultDbPath, moveRenamedDatabase, oldDefaultDbPath } from '../server/storage.js';
 import { TileRenderer } from '../server/tiles.js';
 import { assembleRings, hoodOutline, makeHood, Neighbourhoods, overpassProvider, parseOverpass, pointInRings, TooBigError, type Hood } from '../server/neighbourhoods.js';
 import { createServer, get } from 'node:http';
@@ -35,7 +35,7 @@ import {
 } from '../shared/protocol.js';
 
 const LEVEL = 21;
-const dir = mkdtempSync(join(tmpdir(), 'colorland-'));
+const dir = mkdtempSync(join(tmpdir(), 'paperirl-'));
 const LAT = 48.8584, LNG = 2.2945; // Paris
 const home = lngLatToCell(LNG, LAT, LEVEL);
 /** Where most drawing tests walk: about 5 km from home, so home's neighbourhood boards stay as set up. */
@@ -1645,7 +1645,7 @@ test('a big loop still filling in when its player deletes the account stops, and
 test('a first-version database starts the new game afresh, keeping accounts and sign-ins, and a copy', () => {
   const folder = join(dir, 'v0');
   mkdirSync(folder);
-  const path = join(folder, 'colorland.db');
+  const path = join(folder, 'paperirl.db');
   const old = new DatabaseSync(path);
   old.exec(`
     CREATE TABLE players (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -1670,7 +1670,7 @@ test('a first-version database starts the new game afresh, keeping accounts and 
   assert.equal(store.chunk(0, 0, 10, 10).length, 0, 'the old pixels are gone');
   assert.equal(store.edits(0, 0, 10, 10, 100).length, 0);
   store.close();
-  const saved = join(folder, 'backups', 'colorland-before-four-teams.db');
+  const saved = join(folder, 'backups', 'paperirl-before-four-teams.db');
   assert.ok(existsSync(saved), 'a copy of the old game is kept');
   const copy = new DatabaseSync(saved);
   assert.equal((copy.prepare('SELECT COUNT(*) AS n FROM pixels').get() as { n: number }).n, 2);
@@ -1793,13 +1793,13 @@ test('overview tiles: only tiles containing an edit are re-rendered, and the cac
 
 test('on Windows the database moves out of the project folder (OneDrive) once, keeping the old copy', () => {
   assert.equal(defaultDbPath({ DB_PATH: 'x.db' }, 'win32'), 'x.db');
-  assert.equal(defaultDbPath({ LOCALAPPDATA: 'C:\\Users\\a\\AppData\\Local' }, 'win32').endsWith('colorland.db'), true);
-  assert.equal(defaultDbPath({}, 'linux'), join('data', 'colorland.db'));
-  assert.equal(defaultDbPath({ RAILWAY_VOLUME_MOUNT_PATH: '/data' }, 'linux'), join('/data', 'colorland.db'));
+  assert.equal(defaultDbPath({ LOCALAPPDATA: 'C:\\Users\\a\\AppData\\Local' }, 'win32').endsWith(join('paper.irl', 'paperirl.db')), true);
+  assert.equal(defaultDbPath({}, 'linux'), join('data', 'paperirl.db'));
+  assert.equal(defaultDbPath({ RAILWAY_VOLUME_MOUNT_PATH: '/data' }, 'linux'), join('/data', 'paperirl.db'));
   assert.equal(defaultDbPath({ RAILWAY_VOLUME_MOUNT_PATH: '/data', DB_PATH: '/x/y.db' }, 'linux'), '/x/y.db');
 
   const from = join(dir, 'legacy', 'colorland.db');
-  const to = join(dir, 'appdata', 'Colorland', 'colorland.db');
+  const to = join(dir, 'appdata', 'paper.irl', 'paperirl.db');
   const store = new Store(from);
   const { id, token } = store.createPlayer('mover', 'scrypt$x$y');
   store.paint(1, 2, 'blue', id);
@@ -1815,8 +1815,61 @@ test('on Windows the database moves out of the project folder (OneDrive) once, k
   assert.equal(copyDatabaseOnce(join(dir, 'missing.db'), join(dir, 'other.db')), false);
 });
 
+test("the database kept under the game's old name moves to the new one once, with its copies", () => {
+  assert.equal(oldDefaultDbPath({ DB_PATH: 'x.db' }, 'linux'), null, 'a database set by hand stays where it is');
+  assert.equal(oldDefaultDbPath({}, 'linux'), join('data', 'colorland.db'));
+  assert.equal(oldDefaultDbPath({ RAILWAY_VOLUME_MOUNT_PATH: '/data' }, 'linux'), join('/data', 'colorland.db'));
+  assert.equal(oldDefaultDbPath({ LOCALAPPDATA: 'C:\\Users\\a\\AppData\\Local' }, 'win32')?.endsWith(join('Colorland', 'colorland.db')), true);
+
+  // On the server's volume: the same folder.
+  const folder = join(dir, 'volume');
+  const from = join(folder, 'colorland.db');
+  const to = join(folder, 'paperirl.db');
+  const store = new Store(from);
+  const { id, token } = store.createPlayer('renamed', 'scrypt$x$y');
+  store.paint(3, 4, 'green', id);
+  assert.ok(backupDatabase(from, 3, new Date(Date.UTC(2026, 11, 17, 12))));
+  writeFileSync(join(folder, 'backups', 'colorland-before-blocks.db'), '');
+  writeFileSync(join(folder, 'backups', 'notes.txt'), '');
+  // Still open (a server that hasn't stopped yet): it stays where it is, and goes on working.
+  assert.deepEqual(moveRenamedDatabase(from, to), { path: from, moved: false });
+  assert.equal(existsSync(to), false);
+  store.paint(3, 5, 'green', id);
+  store.close();
+  assert.deepEqual(moveRenamedDatabase(from, to), { path: to, moved: true });
+  assert.deepEqual(readdirSync(folder).sort(), ['backups', 'paperirl.db']);
+  assert.deepEqual(readdirSync(join(folder, 'backups')).sort(), ['notes.txt', 'paperirl-2026-12-17.db', 'paperirl-before-blocks.db']);
+  const moved = new Store(to);
+  assert.equal(moved.playerByToken(token)?.username, 'renamed', 'devices stay signed in');
+  assert.equal(moved.pixel(3, 5)?.team, 'green', 'nothing is lost');
+  moved.close();
+  assert.deepEqual(moveRenamedDatabase(from, to), { path: to, moved: false }, 'only once');
+
+  // On Windows: from a folder of the old name to one of the new name, and the old folder goes.
+  const local = join(dir, 'local');
+  const winFrom = join(local, 'Colorland', 'colorland.db');
+  const winTo = join(local, 'paper.irl', 'paperirl.db');
+  const win = new Store(winFrom);
+  const player = win.createPlayer('windows', 'scrypt$x$y');
+  backupDatabase(winFrom, 3, new Date(Date.UTC(2026, 11, 17, 12)));
+  win.close();
+  assert.deepEqual(moveRenamedDatabase(winFrom, winTo), { path: winTo, moved: true });
+  assert.deepEqual(readdirSync(local), ['paper.irl']);
+  assert.deepEqual(readdirSync(join(local, 'paper.irl', 'backups')), ['paperirl-2026-12-17.db']);
+  const winMoved = new Store(winTo);
+  assert.equal(winMoved.playerByToken(player.token)?.username, 'windows');
+  winMoved.close();
+
+  // If it can't be moved, the game goes on using it where it is.
+  const stuck = join(dir, 'stuck', 'colorland.db');
+  new Store(stuck).close();
+  writeFileSync(join(dir, 'not-a-folder'), '');
+  assert.deepEqual(moveRenamedDatabase(stuck, join(dir, 'not-a-folder', 'paperirl.db')), { path: stuck, moved: false });
+  assert.ok(existsSync(stuck));
+});
+
 test('a copy of the database is kept each day, and only the newest few', () => {
-  const path = join(dir, 'backed', 'colorland.db');
+  const path = join(dir, 'backed', 'paperirl.db');
   const store = new Store(path);
   const { id } = store.createPlayer('keeper', 'scrypt$x$y');
   store.paint(5, 6, 'yellow', id);
@@ -1827,7 +1880,7 @@ test('a copy of the database is kept each day, and only the newest few', () => {
     assert.equal(backupDatabase(path, 2, day(1)), null, 'one per day');
     // Copies saved before upgrades are kept for 30 days.
     const oneOff = (name: string, d: number) => {
-      const f = join(dir, 'backed', 'backups', `colorland-before-${name}.db`);
+      const f = join(dir, 'backed', 'backups', `paperirl-before-${name}.db`);
       writeFileSync(f, '');
       utimesSync(f, day(d), day(d));
     };
@@ -1836,15 +1889,15 @@ test('a copy of the database is kept each day, and only the newest few', () => {
     backupDatabase(path, 2, day(2));
     backupDatabase(path, 2, day(3));
     assert.deepEqual(readdirSync(join(dir, 'backed', 'backups')).sort(), [
-      'colorland-2026-12-02.db',
-      'colorland-2026-12-03.db',
-      'colorland-before-recent.db',
+      'paperirl-2026-12-02.db',
+      'paperirl-2026-12-03.db',
+      'paperirl-before-recent.db',
     ]);
     assert.equal(backupDatabase(path, 0, day(4)), null, 'off');
   } finally {
     store.close();
   }
-  const copy = new Store(join(dir, 'backed', 'backups', 'colorland-2026-12-03.db'));
+  const copy = new Store(join(dir, 'backed', 'backups', 'paperirl-2026-12-03.db'));
   assert.equal(copy.pixel(5, 6)?.team, 'yellow');
   copy.close();
 });

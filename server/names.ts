@@ -20,8 +20,8 @@ const WHOLE = [
   'fag', 'ass', 'arse', 'piss', 'rape', 'raped', 'rapist', 'coon', 'gook', 'wetback', 'porn', 'wank', 'kkk',
 ];
 /** Passing for the game's own staff. */
-const STAFF = ['admin', 'administrator', 'moderator', 'mod', 'colorland', 'official', 'support', 'staff', 'system', 'owner'];
-const STAFF_START = ['admin', 'moderator', 'colorland', 'official'];
+const STAFF = ['admin', 'administrator', 'moderator', 'mod', 'paperirl', 'official', 'support', 'staff', 'system', 'owner'];
+const STAFF_START = ['admin', 'moderator', 'paperirl', 'official'];
 
 // Letters and digits players use to spell around a list (n1gger, 4ss).
 const LOOKALIKE: Record<string, string> = { 0: 'o', 1: 'i', 3: 'e', 4: 'a', 5: 's', 7: 't', 8: 'b', 9: 'g' };

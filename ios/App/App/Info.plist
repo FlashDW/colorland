@@ -7,7 +7,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>Colorland</string>
+	<string>paper.irl</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -62,9 +62,9 @@
 		<string>UIInterfaceOrientationPortrait</string>
 	</array>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>Colorland colors the map for your team where you walk. It uses your location while the app is open, and while you are drawing it carries on with the screen locked, until you stop drawing. Other players see your team's color on the pixels you pass, never your name.</string>
+	<string>paper.irl colors the map for your team where you walk. It uses your location while the app is open, and while you are drawing it carries on with the screen locked, until you stop drawing. Other players see your team's color on the pixels you pass, never your name.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-	<string>Colorland colors the map for your team where you walk. It uses your location while the app is open, and while you are drawing it carries on with the screen locked, until you stop drawing. Other players see your team's color on the pixels you pass, never your name.</string>
+	<string>paper.irl colors the map for your team where you walk. It uses your location while the app is open, and while you are drawing it carries on with the screen locked, until you stop drawing. Other players see your team's color on the pixels you pass, never your name.</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>UIViewControllerBasedStatusBarAppearance</key>

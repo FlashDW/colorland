@@ -7,6 +7,6 @@ data
 *.db-*
 .env
 *.zip
-colorland*log.txt
+paperirl*log.txt
 ios
 .github

@@ -7,4 +7,6 @@ data
 *.db-shm
 .env
 *.zip
+paperirl*log.txt
+# (From when the game was called Colorland.)
 colorland*log.txt

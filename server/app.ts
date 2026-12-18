@@ -974,7 +974,7 @@ export function createApp(opts: AppOptions) {
     if (!id) return;
     const label = id.provider === 'google' ? 'Google' : 'Apple';
     if (!store.addLogin(id.provider, id.subject, player.id)) {
-      return res.status(409).json({ error: `That ${label} account already opens another Colorland account.` });
+      return res.status(409).json({ error: `That ${label} account already opens another paper.irl account.` });
     }
     adoptEmail(player.id, id.email);
     accountChanged(player.id);
@@ -1319,7 +1319,7 @@ export function createApp(opts: AppOptions) {
     app.use(express.static(dir, { index: false, maxAge: 0 }));
     app.get(/^\/(?!api\/|tiles\/|socket\.io\/).*/, (_req, res) => {
       const index = resolve(dir, 'index.html');
-      if (!existsSync(index)) return res.status(503).type('text').send('Colorland has not been built yet. Run: npm run build');
+      if (!existsSync(index)) return res.status(503).type('text').send('paper.irl has not been built yet. Run: npm run build');
       res.set('Cache-Control', 'no-cache');
       res.sendFile(index);
     });

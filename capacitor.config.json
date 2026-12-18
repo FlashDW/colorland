@@ -1,6 +1,6 @@
 {
-  "appId": "io.github.flashdw.colorland",
-  "appName": "Colorland",
+  "appId": "io.github.flashdw.paperirl",
+  "appName": "paper.irl",
   "webDir": "dist-app",
   "ios": {
     "contentInset": "never",

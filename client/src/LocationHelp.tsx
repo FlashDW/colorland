@@ -16,7 +16,7 @@ function thisDevice(): Device {
 }
 
 const LABEL: Record<Device, string> = {
-  app: 'The Colorland app (iPhone)',
+  app: 'The paper.irl app (iPhone)',
   'iphone-safari': 'iPhone or iPad (Safari)',
   'iphone-other': 'iPhone or iPad (Chrome, Firefox or Edge)',
   android: 'Android',
@@ -33,7 +33,7 @@ function Steps({ device }: { device: Device }) {
             Open the <b>Settings</b> app, then <b>Privacy &amp; Security</b> → <b>Location Services</b>, and make sure it is on.
           </li>
           <li>
-            Then {isApp ? <a className="link inline" href="app-settings:">open Colorland’s settings</a> : <>open <b>Settings</b> → <b>Apps</b> → <b>Colorland</b></>}{' '}
+            Then {isApp ? <a className="link inline" href="app-settings:">open paper.irl’s settings</a> : <>open <b>Settings</b> → <b>Apps</b> → <b>paper.irl</b></>}{' '}
             → <b>Location</b>: choose <b>While Using the App</b>, and turn on <b>Precise Location</b> (the map needs to know
             which street you are on).
           </li>
@@ -131,7 +131,7 @@ export function LocationHelp({
     <Sheet title={status === 'denied' ? 'Turn on location' : 'Can’t find your location'} onClose={onClose}>
       <div className="location-help">
         <p className="small">
-          Colorland draws where you go, so it needs your location while it is open. It is only used to color the map: nobody can
+          paper.irl draws where you go, so it needs your location while it is open. It is only used to color the map: nobody can
           see which pixels are yours.
         </p>
         {status === 'unavailable' && (
@@ -143,7 +143,7 @@ export function LocationHelp({
         </button>
         {failed && (
           <p className="small help-failed" role="status">
-            Still off. Check the steps above, then try again. {isApp ? 'Closing and opening Colorland again' : 'Reloading the page'} can help too.
+            Still off. Check the steps above, then try again. {isApp ? 'Closing and opening paper.irl again' : 'Reloading the page'} can help too.
           </p>
         )}
         {!isApp && <details className="help-other">

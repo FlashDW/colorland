@@ -11,7 +11,7 @@ export type GeoState =
       accuracy: number;
       simulated: boolean;
       /**
-       * In the app: where you were when Colorland went to the background, and no fix has come since.
+       * In the app: where you were when paper.irl went to the background, and no fix has come since.
        * Still shown, but no longer where you are, so it isn't sent as that.
        */
       stale?: boolean;
@@ -137,7 +137,7 @@ export function useLocation(
   const [real, setReal] = useState<GeoState>({ status: 'idle' });
   const [watchRun, setWatchRun] = useState(0);
   const stopWatch = useRef<(() => void) | null>(null);
-  // In the app, the watch stops while Colorland is in the background, where the page is paused and
+  // In the app, the watch stops while paper.irl is in the background, where the page is paused and
   // can't take fixes anyway, and starts again on coming back. (A walk with the screen locked is drawn
   // from what the app's own recorder took meanwhile: see backgroundTrip.ts.)
   const [inView, setInView] = useState(() => !isApp || document.visibilityState !== 'hidden');

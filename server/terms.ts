@@ -4,7 +4,7 @@
  * Served by the server like the privacy policy (see privacy.ts).
  */
 
-const UPDATED = 'December 15, 2026';
+const UPDATED = 'December 18, 2026';
 
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
@@ -17,7 +17,7 @@ export function termsPage({ contact }: { contact?: string }): string {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Terms of use · Colorland</title>
+<title>Terms of use · paper.irl</title>
 <style>
   :root { color-scheme: light; font-family: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; color: #141414; }
   body { margin: 0; background: #f4f4f3; }
@@ -34,11 +34,11 @@ export function termsPage({ contact }: { contact?: string }): string {
 </head>
 <body>
 <main>
-<a class="back" href="/">← Back to Colorland</a>
+<a class="back" href="/">← Back to paper.irl</a>
 <h1>Terms of use</h1>
 <p class="updated">Last updated ${UPDATED}</p>
 
-<p>Colorland is a game played outdoors: you color the map for your team by walking, running or
+<p>paper.irl is a game played outdoors: you color the map for your team by walking, running or
 riding with the game open. By making an account you agree to these rules. If you don't, please
 don't make an account.</p>
 
@@ -73,10 +73,10 @@ closes down. What the game keeps about you is explained in the
 <a href="/privacy">privacy policy</a>.</p>
 
 <h2>The game</h2>
-<p>Colorland is free, and provided as it is, without any promise that it will always be available,
+<p>paper.irl is free, and provided as it is, without any promise that it will always be available,
 free of mistakes, or that what you've drawn will stay on the map: other players can take it, and
 the map may be cleared, for example after testing. To the extent the law allows, the people who
-run Colorland are not liable for any loss or harm from using it.</p>
+run paper.irl are not liable for any loss or harm from using it.</p>
 
 <h2>Contact</h2>
 <p>Questions, or something to report that the game doesn't cover? ${reach}.</p>

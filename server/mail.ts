@@ -33,10 +33,10 @@ const escape = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)}
 
 /** An email with one button: a few lines of text, then the link. */
 function linkMail(to: string, subject: string, lines: string[], button: string, url: string, after: string): Mail {
-  const text = `${lines.join('\n\n')}\n\n${button}: ${url}\n\n${after}\n\n— Colorland`;
+  const text = `${lines.join('\n\n')}\n\n${button}: ${url}\n\n${after}\n\n— paper.irl`;
   const html = `<!doctype html><html><body style="margin:0;padding:24px;background:#f4f3f0;font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#111">
 <div style="max-width:460px;margin:0 auto;background:#fff;border-radius:14px;padding:28px">
-<p style="margin:0 0 18px;font-weight:700;font-size:18px">Colorland</p>
+<p style="margin:0 0 18px;font-weight:700;font-size:18px">paper.irl</p>
 ${lines.map((l) => `<p style="margin:0 0 14px;font-size:15px;line-height:1.5">${escape(l)}</p>`).join('')}
 <p style="margin:22px 0"><a href="${escape(url)}" style="display:inline-block;background:#111;color:#fff;text-decoration:none;font-weight:600;padding:12px 20px;border-radius:10px">${escape(button)}</a></p>
 <p style="margin:0;font-size:13px;line-height:1.5;color:#666">${escape(after)}</p>
@@ -47,7 +47,7 @@ ${lines.map((l) => `<p style="margin:0 0 14px;font-size:15px;line-height:1.5">${
 export const confirmMail = (to: string, username: string, url: string) =>
   linkMail(
     to,
-    'Confirm your email for Colorland',
+    'Confirm your email for paper.irl',
     [`Hi ${username}, confirm this address to log in with it and to reset your password if you forget it.`],
     'Confirm my email',
     url,
@@ -62,12 +62,12 @@ export const confirmMail = (to: string, username: string, url: string) =>
 export const takenMail = (to: string, url: string) =>
   linkMail(
     to,
-    'Your email and Colorland',
+    'Your email and paper.irl',
     [
-      'Someone asked to use this email address for a Colorland account, but it already belongs to your account, so nothing changed.',
+      'Someone asked to use this email address for a paper.irl account, but it already belongs to your account, so nothing changed.',
       "If that was you, log in to your account instead. Forgot your password? Use \"Forgot password?\" on the Log in tab.",
     ],
-    'Go to Colorland',
+    'Go to paper.irl',
     url,
     "If it wasn't you, you can ignore this email.",
   );
@@ -75,8 +75,8 @@ export const takenMail = (to: string, url: string) =>
 export const resetMail = (to: string, username: string, url: string) =>
   linkMail(
     to,
-    'Reset your Colorland password',
-    [`Hi ${username}, someone (hopefully you) asked to reset the password of your Colorland account.`],
+    'Reset your paper.irl password',
+    [`Hi ${username}, someone (hopefully you) asked to reset the password of your paper.irl account.`],
     'Choose a new password',
     url,
     "The link works for an hour. If you didn't ask for this, ignore this email: your password stays as it is.",

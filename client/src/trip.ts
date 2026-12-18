@@ -222,17 +222,17 @@ export function afterRecorded(held: Fix[], last: Fix | null, r: Recorded): { hel
 export function stoppedText(reason: StopReason): string {
   switch (reason) {
     case 'still':
-      return 'Drawing stopped: you hadn’t moved for an hour while Colorland was in the background.';
+      return 'Drawing stopped: you hadn’t moved for an hour while paper.irl was in the background.';
     case 'time':
       return 'Drawing stopped after 10 hours in the background.';
     case 'denied':
-      return 'Drawing stopped: Colorland can no longer use your location.';
+      return 'Drawing stopped: paper.irl can no longer use your location.';
     default:
-      return 'Drawing stopped while Colorland was in the background.';
+      return 'Drawing stopped while paper.irl was in the background.';
   }
 }
 
-const TRIP_KEY = 'colorland.trip';
+const TRIP_KEY = 'paperirl.trip';
 
 export function saveTrip(t: SavedTrip) {
   try {

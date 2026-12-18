@@ -260,7 +260,7 @@ out geom;`;
     method: 'POST',
     headers: {
       'content-type': 'application/x-www-form-urlencoded',
-      'user-agent': 'Colorland/0.1 (prototype game; neighbourhood leaderboards)',
+      'user-agent': 'paper.irl/0.1 (prototype game; neighbourhood leaderboards)',
     },
     body: 'data=' + encodeURIComponent(query),
     // A busy server can take a minute to answer even a modest query.

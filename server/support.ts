@@ -24,7 +24,7 @@ export function supportPage({ contact, email }: { contact?: string; email: boole
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Help · Colorland</title>
+<title>Help · paper.irl</title>
 <style>
   :root { color-scheme: light; font-family: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; color: #141414; }
   body { margin: 0; background: #f4f4f3; }
@@ -40,7 +40,7 @@ export function supportPage({ contact, email }: { contact?: string; email: boole
 </head>
 <body>
 <main>
-<a class="back" href="/">← Back to Colorland</a>
+<a class="back" href="/">← Back to paper.irl</a>
 <h1>Help</h1>
 
 <h2>How to play</h2>
@@ -52,18 +52,18 @@ it keeps the screen on while you draw.</p>
 
 <h2>Drawing with the phone locked</h2>
 <p>In the iPhone app, drawing goes on when you lock your phone or switch to another app, until you
-tap <strong>Stop</strong>. Meanwhile your iPhone shows that Colorland is using your location (a blue
+tap <strong>Stop</strong>. Meanwhile your iPhone shows that paper.irl is using your location (a blue
 bubble or a location arrow at the top of the screen). Your trail is drawn as you walk, every 10
 seconds or so, and other players see it as it happens. Where you have no signal, it's drawn once you
-do, or when you open Colorland again; back in the app, the bar counts what you drew meanwhile. It
-stops by itself after an hour without moving or after 10 hours, and if you swipe Colorland away in
+do, or when you open paper.irl again; back in the app, the bar counts what you drew meanwhile. It
+stops by itself after an hour without moving or after 10 hours, and if you swipe paper.irl away in
 the app switcher. Location allowed <strong>While Using the App</strong> is all it needs.</p>
 
 <h2>My location isn't working</h2>
 <p>In the iPhone app:</p>
 <ul>
   <li>Settings → Privacy &amp; Security → Location Services: on.</li>
-  <li>Settings → Apps → Colorland → Location (on older iOS, Settings → Colorland → Location):
+  <li>Settings → Apps → paper.irl → Location (on older iOS, Settings → paper.irl → Location):
     <strong>While Using the App</strong>, with <strong>Precise Location</strong> on.</li>
   <li>Go outside or near a window: indoors, your position can be off by a lot.</li>
 </ul>

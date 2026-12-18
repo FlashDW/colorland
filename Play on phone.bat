@@ -1,7 +1,7 @@
 @echo off
 rem The whole script is one block so Windows reads it fully before "git pull" can replace this file.
 (
-  title Colorland ^(phone^)
+  title paper.irl ^(phone^)
   cd /d "%~dp0"
   echo Getting the latest version...
   git pull
@@ -15,7 +15,7 @@ rem The whole script is one block so Windows reads it fully before "git pull" ca
   if errorlevel 1 (
     echo.
     echo Something went wrong. The details are opening in Notepad.
-    start "" notepad colorland-log.txt
+    start "" notepad paperirl-log.txt
   )
   echo.
   pause

@@ -493,7 +493,7 @@ export class Store {
     const hasTable = (name: string) => !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name);
     const before = versionNow();
     if (before > SCHEMA_VERSION) {
-      throw new Error(`This database was made by a newer version of Colorland (schema ${before}). Update the game.`);
+      throw new Error(`This database was made by a newer version of paper.irl (schema ${before}). Update the game.`);
     }
     // An older game is about to be erased, or its pixels converted: keep a copy of it first.
     if (before < 4 && hasTable('players')) {
@@ -526,7 +526,7 @@ export class Store {
     try {
       const version = versionNow();
       if (version > SCHEMA_VERSION) {
-        throw new Error(`This database was made by a newer version of Colorland (schema ${version}). Update the game.`);
+        throw new Error(`This database was made by a newer version of paper.irl (schema ${version}). Update the game.`);
       }
       if (version < 4 && hasTable('players')) this.resetGame(version);
       this.db.exec(SCHEMA + INDEXES);

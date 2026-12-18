@@ -4,7 +4,7 @@ import CoreLocation
 import UIKit
 
 /**
- * Keeps a walk being drawn going while Colorland is in the background: the phone locked, or another
+ * Keeps a walk being drawn going while paper.irl is in the background: the phone locked, or another
  * app open. The game's page stops running there, so this records where the player goes, and sends it
  * to the game's server itself as it goes (every 10 seconds or so), which draws it at once: other
  * players see the walk as it happens. What can't be sent yet (no signal) is kept and sent later, or
@@ -59,9 +59,9 @@ public class BackgroundTripPlugin: CAPPlugin, CAPBridgedPlugin, CLLocationManage
     private static let uploadTimeout: TimeInterval = 10
 
     private enum Keys {
-        static let trip = "colorland.backgroundTrip.trip"
-        static let stopped = "colorland.backgroundTrip.stopped"
-        static let sent = "colorland.backgroundTrip.sent"
+        static let trip = "paperirl.backgroundTrip.trip"
+        static let stopped = "paperirl.backgroundTrip.stopped"
+        static let sent = "paperirl.backgroundTrip.sent"
     }
 
     private let defaults = UserDefaults.standard
@@ -393,7 +393,7 @@ public class BackgroundTripPlugin: CAPPlugin, CAPBridgedPlugin, CLLocationManage
                 upload.finish()
             }
         }
-        upload.background = UIApplication.shared.beginBackgroundTask(withName: "Colorland trip upload") {
+        upload.background = UIApplication.shared.beginBackgroundTask(withName: "paper.irl trip upload") {
             task.cancel()
             upload.finish()
         }

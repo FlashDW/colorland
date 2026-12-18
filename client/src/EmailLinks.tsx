@@ -56,7 +56,7 @@ export function ResetPassword({ link, onDone, onClose }: { link: string; onDone:
         </button>
         <div className="brand big">
           <Logo size={28} />
-          <span>Colorland</span>
+          <span>paper.irl</span>
         </div>
         <h2 className="modal-title">Set a new password</h2>
         <p className="lead">You'll be logged in here, and logged out on your other devices until you log in again with it.</p>

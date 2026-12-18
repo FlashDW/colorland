@@ -18,14 +18,14 @@ import type {
 
 import { SERVER } from './native';
 
-const TOKEN_KEY = 'colorland.token';
+const TOKEN_KEY = 'paperirl.token';
 
 export const getToken = () => localStorage.getItem(TOKEN_KEY);
 export const setToken = (t: string) => localStorage.setItem(TOKEN_KEY, t);
 export const clearToken = () => localStorage.removeItem(TOKEN_KEY);
 
 /** What players see when the game's server doesn't answer: no connection, or the server is down. */
-export const UNREACHABLE = 'Can’t reach Colorland. Check your internet connection and try again.';
+export const UNREACHABLE = 'Can’t reach paper.irl. Check your internet connection and try again.';
 
 const unreachable = (cause: unknown) => Object.assign(new Error(UNREACHABLE), { cause });
 

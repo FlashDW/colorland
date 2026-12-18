@@ -1,4 +1,4 @@
-# Colorland
+# paper.irl
 
 > **Disclaimer:** This project was made using AI. The code was written with Claude Code, Anthropic's AI coding assistant.
 
@@ -33,11 +33,11 @@ needs permission, asked the first time you press Start drawing or the target but
 use other apps, until you press Stop. The app keeps taking your location in the background meanwhile
 (the iPhone shows that it does) and sends it to the server as you go, about every 10 seconds, so your
 trail is drawn live, loops included, and other players see it as it happens. Without signal it keeps
-the places you pass and sends them once it can, or when you open Colorland again, joined up as you
+the places you pass and sends them once it can, or when you open paper.irl again, joined up as you
 walked them. Back in the app, the bar counts what was drawn meanwhile and a message sums it up. It
 stops by itself after an hour without moving or 10 hours in the background, and says so when you're
 back. (If it can't draw in the background, it keeps
-the screen on and asks you to keep it open, as the website does.) **On the website, keep Colorland
+the screen on and asks you to keep it open, as the website does.) **On the website, keep paper.irl
 open while you draw:** phones pause web pages that are in the background or behind a locked screen,
 so drawing pauses too, and the screen stays on while you draw. A notice above the bar says so the
 whole time you draw; coming back after the page was in the background, it says for how long drawing
@@ -118,12 +118,12 @@ Each of these needs setting up on the server first (see [Sign-in](#sign-in-email
 **Upgrading from the two-canvas version** starts the game afresh: accounts, passwords and signed-in
 devices are kept (everyone is dealt out evenly to the four teams, at random), while all pixels, history,
 levels and achievements are erased. A copy of the old database is saved first, in the `backups`
-folder next to it (`colorland-before-four-teams.db`).
+folder next to it (`paperirl-before-four-teams.db`).
 
 **Upgrading from the four-team version before compact storage** keeps everything: every pixel, the
 time-lapse history, leaderboards, levels and achievements are converted to the new storage the first
 time the new server starts (a few seconds for a big map). A copy of the old database is saved first,
-in the `backups` folder (`colorland-before-blocks.db`). Browser tabs left open from before need a
+in the `backups` folder (`paperirl-before-blocks.db`). Browser tabs left open from before need a
 reload to show pixels.
 
 ## Play
@@ -148,7 +148,7 @@ and it tries again by itself, waiting a little longer each time.
 [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)
 first).
 
-If something goes wrong, the details are in `colorland-computer-log.txt` / `colorland-log.txt`.
+If something goes wrong, the details are in `paperirl-computer-log.txt` / `paperirl-log.txt`.
 
 ### Testing tools
 
@@ -166,8 +166,8 @@ fixes keep the normal precision rules. Pixels drawn this way count like any othe
 
 ### Where the game data lives
 
-On Windows: `%LOCALAPPDATA%\Colorland\colorland.db` (kept out of OneDrive, whose syncing can damage
-a database that is in use). Elsewhere: `data/colorland.db` in the project folder. Set `DB_PATH` to
+On Windows: `%LOCALAPPDATA%\paper.irl\paperirl.db` (kept out of OneDrive, whose syncing can damage
+a database that is in use). Elsewhere: `data/paperirl.db` in the project folder. Set `DB_PATH` to
 choose another place. The server prints the location when it starts. Each day it also saves a copy
 in a `backups` folder next to the database and keeps the newest 3 (`BACKUPS=0` turns this off,
 `BACKUPS=7` keeps a week).
@@ -176,13 +176,13 @@ in a `backups` folder next to the database and keeps the newest 3 (`BACKUPS=0` t
 `server/db.ts` and deploy. The next time the server starts it erases every pixel, trail, loop,
 leaderboard count, time-lapse stroke, level and achievement, once; accounts, teams, signed-in devices
 and the looked-up places and borders are kept. A copy of the map as it was is saved first, in
-`backups` (`colorland-before-map-reset-N.db`); to undo the reset, stop the server and put that copy
+`backups` (`paperirl-before-map-reset-N.db`); to undo the reset, stop the server and put that copy
 in the database's place (it is marked so it is not cleared again). Reset 1 (December 2026) cleared
 the drawing made while trying out the location simulator; reset 2 (December 2026) cleared it again.
 
 ## Put it online
 
-To have Colorland always on at a real web address (no computer left running, the same link every
+To have paper.irl always on at a real web address (no computer left running, the same link every
 time, and it updates itself whenever `main` changes), host it on [Railway](https://railway.com).
 It needs a server that stays running and a disk that keeps the database, so free "static site"
 hosts will not work. Railway's Hobby plan is $5 a month, which covers a game this size.
@@ -192,14 +192,14 @@ hosts will not work. Railway's Hobby plan is $5 a month, which covers a game thi
    if asked). It builds with the `Dockerfile`, which takes a few minutes the first time.
 3. **Add a volume, or the game data is wiped on every update:** right-click the service on the
    project canvas → **Attach volume**, and set the mount path to `/data`. The server finds it by
-   itself (the log shows `Game data: /data/colorland.db`; without a volume it prints a WARNING).
+   itself (the log shows `Game data: /data/paperirl.db`; without a volume it prints a WARNING).
 4. **Settings → Networking → Generate Domain** gives the game an address such as
    `https://colorland-production.up.railway.app`. Open it on any phone or computer.
 
 From then on every push to `main` redeploys the site, and nothing needs to be running at home.
 The Play launchers still work for trying changes locally; they use their own separate database.
 
-**Your own domain** (e.g. `colorland.fun`): buy one from a registrar such as Cloudflare, Porkbun or
+**Your own domain** (e.g. `paperirl.fun`): buy one from a registrar such as Cloudflare, Porkbun or
 Namecheap (usually $10–15 a year), then in Railway **Settings → Networking → Custom Domain**, type
 it in and add the DNS record Railway shows at your registrar. Railway sets up HTTPS by itself.
 
@@ -218,7 +218,7 @@ of it is kept longer than that. (The App Store requires deleting an account in t
 
 **Keeping it friendly** (the App Store asks this of any game where players see each other's
 names). The terms of use are at `/terms`, next to the privacy policy. Plainly offensive usernames,
-and ones passing for the game's staff (`admin`, `colorland_team`…), can't be picked (the short list
+and ones passing for the game's staff (`admin`, `paperirl_team`…), can't be picked (the short list
 is in `server/names.ts`). On another player's profile, anyone can **Block** them (their name then
 shows as "Blocked player" on that device; they aren't told) and players who are logged in can
 **Report…** them (an offensive username, cheating, or something else, with a note).
@@ -248,10 +248,10 @@ Usernames and passwords always work. The rest turn on when their settings are in
    registrar (a domain of your own is needed: emails can't come from `railway.app`).
 2. **API Keys → Create API key** (sending access is enough).
 3. In Railway add `RESEND_API_KEY` (the key) and `MAIL_FROM`, e.g.
-   `Colorland <hello@colorland.fun>` (an address on that domain).
+   `paper.irl <hello@paperirl.fun>` (an address on that domain).
 
 The links in emails go to the site's Railway address; with your own domain, also set `PUBLIC_URL`
-(e.g. `https://colorland.fun`). In development, without Resend, the links are printed in the server
+(e.g. `https://paperirl.fun`). In development, without Resend, the links are printed in the server
 window instead of being sent.
 
 **Google** (free):
@@ -260,7 +260,7 @@ window instead of being sent.
    **OAuth consent screen** (called **Google Auth Platform** in newer consoles): an External app
    with its name, a support email and your domain.
 2. **Credentials → Create credentials → OAuth client ID**, type **Web application**. Under
-   **Authorized JavaScript origins** add the site's address (e.g. `https://colorland.fun` and the
+   **Authorized JavaScript origins** add the site's address (e.g. `https://paperirl.fun` and the
    Railway one). No redirect URI is needed.
 3. In Railway add `GOOGLE_CLIENT_ID` (the client ID, ending `.apps.googleusercontent.com`).
 
@@ -268,9 +268,9 @@ window instead of being sent.
 ($99 a year):
 
 1. In **Certificates, Identifiers & Profiles → Identifiers**, make an **App ID** with **Sign in with
-   Apple** ticked, then a **Services ID** (e.g. `fun.colorland.web`). Tick **Sign in with Apple** on
-   the Services ID, **Configure**, pick the App ID, and add your domain (e.g. `colorland.fun`) and
-   the return URL `https://colorland.fun/` (the site's address with a `/` at the end; Apple doesn't
+   Apple** ticked, then a **Services ID** (e.g. `fun.paperirl.web`). Tick **Sign in with Apple** on
+   the Services ID, **Configure**, pick the App ID, and add your domain (e.g. `paperirl.fun`) and
+   the return URL `https://paperirl.fun/` (the site's address with a `/` at the end; Apple doesn't
    accept `localhost`, so try it on the real site).
 2. People who choose "Hide My Email" get an `@privaterelay.appleid.com` address; for your emails to
    reach them, add your sending domain under **Services → Sign in with Apple for Email
@@ -296,7 +296,7 @@ Store screenshots from your own (`npm run ios:screenshots`), and what to tell Ap
 The app keeps its own copy of the game's pages, so a player can go on using an old version for a
 long time. If a change to the server would stop older versions working, set `MIN_APP_VERSION` in
 Railway to the oldest version that still works with it (like `1.1`): older apps then say *This
-version of Colorland is out of date* and send the player to the App Store instead of starting the
+version of paper.irl is out of date* and send the player to the App Store instead of starting the
 game (one already open switches over when it reconnects, as it does when the server restarts with
 the new setting). `APP_STORE_URL` (the app's `https://apps.apple.com/…` address) gives that screen its button.
 Each upload builds its own version number into the app; the website is never asked.

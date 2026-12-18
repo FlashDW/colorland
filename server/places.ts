@@ -93,7 +93,7 @@ export function nominatim(base = process.env.NOMINATIM_URL || 'https://nominatim
       if (wait > 0) await new Promise((r) => setTimeout(r, wait));
       last = Date.now();
       const res = await fetch(`${root}${path}`, {
-        headers: { 'user-agent': 'Colorland/0.1 (multiplayer pixel map game; city leaderboards)' },
+        headers: { 'user-agent': 'paper.irl/0.1 (multiplayer pixel map game; city leaderboards)' },
         signal: AbortSignal.timeout(20_000),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);

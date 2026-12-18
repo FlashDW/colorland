@@ -10,7 +10,7 @@ import { nameProblem } from '../server/names.js';
 import { appVersion, httpsAddress } from '../server/config.js';
 import { versionBefore, type PlayerStats, type ReportedPlayer, type ServerConfig } from '../shared/protocol.js';
 
-const dir = mkdtempSync(join(tmpdir(), 'colorland-safety-'));
+const dir = mkdtempSync(join(tmpdir(), 'paperirl-safety-'));
 const opts: AppOptions = {
   port: 0,
   dbPath: join(dir, 'safety.db'),
@@ -23,9 +23,9 @@ const opts: AppOptions = {
   nearbyRadius: 1024,
   hoodProvider: null,
   boardCacheMs: 0,
-  contactEmail: 'help@colorland.test',
+  contactEmail: 'help@paperirl.test',
   admins: ['Boss', ' ', 'Deputy'],
-  publicUrl: 'https://colorland.test',
+  publicUrl: 'https://paperirl.test',
   minAppVersion: '1.1',
   appStoreUrl: 'https://apps.apple.com/app/id123',
 };
@@ -74,7 +74,7 @@ test('plainly offensive usernames, and ones passing for staff, are refused; ordi
     'cocksucker', 'SiegHeil',
   ];
   for (const name of offensive) assert.match(nameProblem(name) ?? '', /not allowed/, name);
-  for (const name of ['admin', 'Admin_Jo', 'colorland_team', 'Moderator', 'support', 'OFFICIAL']) {
+  for (const name of ['admin', 'Admin_Jo', 'paperirl_team', 'PaperIRL', 'Moderator', 'support', 'OFFICIAL']) {
     assert.match(nameProblem(name) ?? '', /staff/, name);
   }
 });
@@ -178,7 +178,7 @@ test('a player who forgot their password gets back in with a link from the owner
   const r = await post('/api/admin/reset-link', { username: 'KIM' }, boss);
   assert.equal(r.status, 200);
   const url = new URL(r.body.url as string);
-  assert.equal(url.origin, 'https://colorland.test');
+  assert.equal(url.origin, 'https://paperirl.test');
   const link = url.searchParams.get('reset')!;
   assert.ok(link.length >= 20);
   // Making another replaces it.
@@ -234,7 +234,7 @@ test('the terms of use are a page of their own', async () => {
   assert.equal(r.status, 200);
   const html = await r.text();
   assert.match(html, /<title>[^<]*Terms of use/);
-  assert.match(html, /help@colorland\.test/);
+  assert.match(html, /help@paperirl\.test/);
   assert.match(html, /report/i);
 });
 
@@ -244,7 +244,7 @@ test('the help page answers the usual questions and says how to get in touch', a
   assert.match(r.headers.get('content-type') ?? '', /text\/html/);
   const html = await r.text();
   assert.match(html, /<title>[^<]*Help/);
-  assert.match(html, /mailto:help@colorland\.test/);
+  assert.match(html, /mailto:help@paperirl\.test/);
   for (const topic of [/location/i, /Delete account/, /Report/, /Block/, /href="\/privacy"/, /href="\/terms"/]) assert.match(html, topic);
   // No email on this server: no "Forgot password?" to send players to, but a way back in.
   assert.doesNotMatch(html, /Forgot password\?/);
