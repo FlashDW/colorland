@@ -94,7 +94,7 @@ uploads, and every time after. Keep the file private.
 
 ## 6. Give GitHub the keys
 
-[github.com/FlashDW/colorland → Settings → Secrets and variables → Actions](https://github.com/FlashDW/colorland/settings/secrets/actions)
+[github.com/FlashDW/paper.irl → Settings → Secrets and variables → Actions](https://github.com/FlashDW/paper.irl/settings/secrets/actions)
 → **New repository secret**, four times:
 
 | Name              | Secret                                                                                                   |
@@ -109,7 +109,7 @@ of the repository on other accounts don't get them.
 
 ## 7. Build and upload
 
-[Actions → iOS app](https://github.com/FlashDW/colorland/actions/workflows/ios.yml) → **Run workflow**:
+[Actions → iOS app](https://github.com/FlashDW/paper.irl/actions/workflows/ios.yml) → **Run workflow**:
 
 - Branch: `main`
 - Tick **Build for real and upload to TestFlight**
